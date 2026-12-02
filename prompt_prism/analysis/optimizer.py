@@ -1,10 +1,14 @@
 """
-Optimal Prompt Configuration Finder based on Factorial Effects and ANOVA.
+Legacy Optimal Prompt Configuration Finder based on Factorial Effects and ANOVA.
+
+Deprecated in v2.1.0 and scheduled for removal in v3.0.0. Prefer
+`Experiment.diagnose()` and `Experiment.build_prompt_template(audit)`.
 """
 
 from __future__ import annotations
 
 import itertools
+import warnings
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -39,9 +43,21 @@ class OptimalPromptRecommendation(BaseModel):
 
 
 class OptimalPromptFinder:
-    """Finds the statistically optimal combination of prompt factors from ANOVA and effects."""
+    """Legacy candidate prompt configuration finder from exploratory ANOVA and effects.
+
+    Deprecated in v2.1.0 and scheduled for removal in v3.0.0; prefer
+    `Experiment.diagnose()` and `Experiment.build_prompt_template(audit)`.
+    """
 
     VALID_STRATEGIES = ("additive", "screen_best", "interaction_2fi", "auto")
+
+    def __init__(self) -> None:
+        warnings.warn(
+            "OptimalPromptFinder is deprecated and scheduled for removal in v3.0.0; "
+            "use Experiment.diagnose() and Experiment.build_prompt_template(audit) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
 
     @classmethod
     def _compute_screen_best(
@@ -180,6 +196,14 @@ class OptimalPromptFinder:
             raise ValueError(
                 f"Unknown strategy '{strategy}'. Must be one of {cls.VALID_STRATEGIES}."
             )
+
+        warnings.warn(
+            "OptimalPromptFinder.find_optimal_prompt() is deprecated and scheduled for "
+            "removal in v3.0.0; use Experiment.diagnose() and "
+            "Experiment.build_prompt_template(audit) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
 
         factor_names_map = factor_names_map or {}
         pos_drivers: List[FactorEffect] = []
@@ -468,15 +492,13 @@ class OptimalPromptFinder:
                 ]
             )
 
-        # Positive Drivers
+        # Positive Drivers (exploratory wording; avoid imperative directives)
         if resolution >= 5:
-            header_pos = "#### 🏆 Statistically Significant Boosters (MUST ENABLE):"
+            header_pos = "#### Exploratory Significant Boosters (Candidate Enable — confirm on held-out split):"
         elif resolution == 4:
-            header_pos = "#### 🏆 Statistically Significant Boosters (ENABLE - Res IV clean main effects):"
+            header_pos = "#### Exploratory Significant Boosters (Candidate Enable — Res IV screening, confirm on held-out split):"
         else:
-            header_pos = (
-                "#### 🔍 Candidate Positive Drivers (CONFIRMATION RECOMMENDED):"
-            )
+            header_pos = "#### Candidate Positive Drivers (Confirmation Required — Res III confounded):"
 
         lines.append(header_pos)
         if pos_drivers:
@@ -495,11 +517,11 @@ class OptimalPromptFinder:
 
         lines.append("")
 
-        # Negative Factors
+        # Negative Factors (exploratory wording; avoid imperative directives)
         if resolution >= 5:
-            header_neg = "#### ⚠️ Harmful Factors (MUST REMOVE/DISABLE):"
+            header_neg = "#### Exploratory Harmful Factors (Candidate Disable — confirm on held-out split):"
         else:
-            header_neg = "#### ⚠️ Candidate Harmful Factors (RECOMMENDED TO DISABLE):"
+            header_neg = "#### Candidate Harmful Factors (Consider Disabling — confirmation recommended):"
 
         lines.append(header_neg)
         if neg_factors:
@@ -518,9 +540,9 @@ class OptimalPromptFinder:
 
         lines.append("")
 
-        # Neutral Factors
+        # Neutral Factors (non-significance is NOT equivalence; do not recommend omission)
         lines.append(
-            "#### ℹ️ Neutral / Non-Significant Factors (Recommended to Omit to Save Tokens):"
+            "#### Exploratory Non-Significant Factors (Inconclusive under ANOVA — run exp.diagnose() TOST before pruning):"
         )
         if neutral_factors:
             for d in neutral_factors:

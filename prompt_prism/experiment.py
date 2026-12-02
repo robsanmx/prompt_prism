@@ -1,11 +1,26 @@
 """
-Top-Level Experiment Orchestrator for Prompt Optimization using Fractional Factorial DoE & ANOVA.
+Top-Level Experiment Orchestrator for Prompt Optimization, Calibrated Clause Attribution,
+and Safe Token Pruning using Fractional Factorial & Plackett-Burman Design of Experiments.
 """
 
 from __future__ import annotations
 
+import ast
+import json
 import warnings
-from typing import Any, Callable, Collection, Dict, Mapping, Optional, Sequence, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Collection,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Union,
+)
 
 import pandas as pd
 
@@ -18,19 +33,125 @@ from .core.models import (
     PromptSelectionReport,
     PromptStabilityCertificate,
 )
-from .design.generators import FractionalFactorialGenerator
+from .core.schema import CoverageSpec
+from .design.generators import (
+    FractionalFactorialGenerator,
+    FullFactorialGenerator,
+    PlackettBurmanGenerator,
+)
 from .design.recommender import recommend_design
 from .evaluation.evaluator import Evaluator
 from .evaluation.metrics import ExactMatch, F1Score, Metric
-from .reporting.reporter import AnalysisReport
 from .runner.runner import ExperimentRunner
-from .template.composer import PromptComposer, PromptTemplate
+from .template.composer import (
+    PromptComposer,
+    PromptSection,
+    PromptTemplate,
+    _compile_template,
+)
 from .testgen.models import SplitSelector, TestSet
+
+if TYPE_CHECKING:
+    from .analysis.diagnostics import CalibratedAttributionAudit
+    from .reporting.reporter import AnalysisReport
+
+
+def _content_char_length(content: Any) -> int:
+    """Count visible text characters in a Factor level's content.
+
+    For multi-turn chat demo payloads (lists of ``{"role": ..., "content": ...}`` dicts),
+    sums the character lengths of each message's ``"content"`` field rather than Python's
+    dict-list ``str(...)`` representation.
+    """
+    if content is None:
+        return 0
+    if isinstance(content, list):
+        total = 0
+        for item in content:
+            if isinstance(item, dict):
+                val = item.get("content")
+                if val is not None:
+                    total += len(str(val))
+            elif item is not None:
+                total += len(str(item))
+        return total
+    return len(str(content))
+
+
+def _parse_targets_cell(val: Any) -> List[str]:
+    """Parse one cell of a ``targets_factors`` column into raw factor tags."""
+    if val is None:
+        return []
+    if isinstance(val, (list, tuple, set)):
+        return [str(x).strip() for x in val if x is not None and str(x).strip()]
+    try:
+        if pd.isna(val):
+            return []
+    except (TypeError, ValueError):
+        pass
+    s = str(val).strip()
+    if not s or s.lower() in {"nan", "none", "[]"}:
+        return []
+    if s.startswith("["):
+        for loader in (json.loads, ast.literal_eval):
+            try:
+                parsed = loader(s)
+                if isinstance(parsed, (list, tuple, set)):
+                    return [
+                        str(x).strip()
+                        for x in parsed
+                        if x is not None and str(x).strip()
+                    ]
+            except Exception:
+                continue
+    sep = ";" if ";" in s else ","
+    return [part.strip() for part in s.split(sep) if part.strip()]
+
+
+def _build_design_from_str(design_id: str, factors: FactorSet) -> DesignMatrix:
+    """Construct a DesignMatrix bound to ``factors.ids`` from a plan string ID."""
+    cleaned = design_id.strip()
+    normalized = cleaned.lower().replace("-", "_").replace(" ", "_")
+    if normalized in {"fullfactorial", "full_factorial"}:
+        level_counts = [len(f.levels) for f in factors]
+        if all(n == 2 for n in level_counts):
+            return FullFactorialGenerator.create(
+                factor_ids=factors.ids,
+                factor_names=factors.names,
+            )
+        return FullFactorialGenerator.create(
+            factor_ids=factors.ids,
+            factor_names=factors.names,
+            levels_per_factor=level_counts,
+        )
+
+    if cleaned.upper().startswith("PB-"):
+        runs_part = cleaned[3:]
+        try:
+            pb_runs = int(runs_part)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid Plackett-Burman design ID {design_id!r}. "
+                "Expected 'PB-8', 'PB-12', 'PB-16', 'PB-20', or 'PB-24'."
+            ) from exc
+        return PlackettBurmanGenerator.create(
+            num_factors=len(factors),
+            factor_ids=factors.ids,
+            factor_names=factors.names,
+            runs=pb_runs,
+        )
+
+    return FractionalFactorialGenerator.from_plan_id(
+        cleaned,
+        factor_ids=factors.ids,
+        factor_names=factors.names,
+    )
 
 
 class Experiment:
     """
-    All-in-one Experiment Manager for Prompt Optimization using Fractional Factorial Design of Experiments & ANOVA.
+    Experiment orchestrator for fractional factorial DoE, calibrated clause attribution,
+    safe token pruning, and prompt template materialization.
     """
 
     def __init__(
@@ -43,9 +164,15 @@ class Experiment:
         target_metric: str = "f1_score",
         title: str = "PromptPrism Experiment",
     ):
-        self.factors = (
-            FactorSet(factors) if isinstance(factors, (list, tuple)) else factors
-        )
+        if isinstance(factors, FactorSet):
+            self.factors = factors
+        elif isinstance(factors, Sequence) and not isinstance(factors, (str, bytes)):
+            self.factors = FactorSet(factors)
+        else:
+            raise TypeError(
+                f"factors must be a FactorSet or Sequence[Factor], got {type(factors).__name__}."
+            )
+
         self.template = template
         self.composer = PromptComposer(template=self.template, factors=self.factors)
         self.title = title
@@ -55,11 +182,34 @@ class Experiment:
         if isinstance(design, DesignMatrix):
             self.design = design
         elif isinstance(design, str):
-            self.design = FractionalFactorialGenerator.from_plan_id(
-                design, factor_names=self.factors.names
-            )
-        else:
+            self.design = _build_design_from_str(design, self.factors)
+        elif design is None:
             self.design = recommend_design(factors=self.factors, max_runs=max_runs)
+        else:
+            raise TypeError(
+                f"design must be a DesignMatrix, plan ID string, or None, got {type(design).__name__}."
+            )
+
+        # Fail fast if custom factor IDs or factor count disagree with the design matrix
+        if len(self.factors) != self.design.num_factors:
+            raise ValueError(
+                f"Factor count mismatch: Experiment has {len(self.factors)} factor(s) "
+                f"({self.factors.ids}), but design '{self.design.plan_id}' has "
+                f"{self.design.num_factors} factor(s) ({self.design.factor_ids})."
+            )
+        if set(self.factors.ids) != set(self.design.factor_ids):
+            missing_in_design = sorted(
+                set(self.factors.ids) - set(self.design.factor_ids)
+            )
+            extra_in_design = sorted(
+                set(self.design.factor_ids) - set(self.factors.ids)
+            )
+            raise ValueError(
+                f"Factor ID mismatch between factors ({self.factors.ids}) and design "
+                f"'{self.design.plan_id}' ({self.design.factor_ids}): "
+                f"missing_in_design={missing_in_design}, extra_in_design={extra_in_design}. "
+                "Pass matching factor_ids when constructing DesignMatrix or let Experiment build the design."
+            )
 
         if isinstance(evaluator, Evaluator):
             self.evaluator = evaluator
@@ -69,6 +219,7 @@ class Experiment:
             self.evaluator = Evaluator([ExactMatch(), F1Score()])
 
         self.last_results: Optional[ExperimentResults] = None
+        self.last_audit: Optional[CalibratedAttributionAudit] = None
         self.last_report: Optional[AnalysisReport] = None
         self._last_test_set: Optional[TestSet] = None
         self._last_split: Optional[SplitSelector] = None
@@ -86,13 +237,17 @@ class Experiment:
         title: str = "PromptPrism Experiment",
     ) -> Experiment:
         """
-        Create an Experiment directly from a list of Factors and templates.
+        Create an Experiment directly from a sequence of Factors and optional prompt templates.
 
-        Note: Supplying `system_prompt` assigns `role="system"` and configures the runner
-        to pass structured chat messages (`List[Dict[str, str]]`) to the LLM client rather
-        than a single formatted text string.
+        Note: Supplying ``system_prompt`` assigns ``role="system"`` only to that static
+        ``system_static`` section (factor sections and ``data_payload`` remain on the
+        template's ``default_role="user"``). Under default ``PromptTemplate.mode="auto"``,
+        having any role-tagged section causes the runner to pass structured chat messages
+        (``List[Dict[str, str]]``) to the LLM client instead of a single text string.
+        To place instruction factors in ``role="system"`` as well, construct the template
+        with ``PromptTemplate.structured_chat(...)``.
         """
-        factor_set = FactorSet(factors)
+        factor_set = factors if isinstance(factors, FactorSet) else FactorSet(factors)
         template = PromptTemplate.from_factors(
             factors=factor_set,
             system_prompt=system_prompt,
@@ -107,6 +262,42 @@ class Experiment:
             target_metric=target_metric,
             title=title,
         )
+
+    def _resolve_maximize(self, metric_name: str, maximize: Optional[bool]) -> bool:
+        """Resolve optimization direction, defaulting ``latency_ms`` to minimize (False)."""
+        if maximize is not None:
+            return bool(maximize)
+        for m in self.evaluator.metrics:
+            if m.name == metric_name:
+                return bool(getattr(m, "higher_is_better", True))
+        if metric_name == "latency_ms":
+            return False
+        return True
+
+    def _estimate_per_run_judge_calls(
+        self,
+        items: Union[pd.DataFrame, Sequence[Dict[str, Any]]],
+    ) -> tuple[int, bool]:
+        """Return ``(per_run_judge_calls, has_uncached_judge_metric)``."""
+        n_samples = len(items)
+        per_run_calls = 0
+        has_uncached = False
+        for m in self.evaluator.metrics:
+            if hasattr(m, "estimate_judge_calls"):
+                m_calls = int(m.estimate_judge_calls(items))
+            elif getattr(m, "is_llm_judge", False):
+                m_calls = n_samples
+            else:
+                m_calls = 0
+            if m_calls > 0:
+                per_run_calls += m_calls
+                has_cache = (
+                    getattr(m, "judge_cache", None) is not None
+                    or getattr(m, "cache", None) is not None
+                )
+                if not has_cache:
+                    has_uncached = True
+        return per_run_calls, has_uncached
 
     def estimate_judge_calls(
         self,
@@ -123,15 +314,8 @@ class Experiment:
             if isinstance(raw_items, (list, tuple, pd.DataFrame))
             else list(raw_items)
         )
-        n_samples = len(items)
-        n_runs = len(self.design.runs)
-        per_run_calls = 0
-        for m in self.evaluator.metrics:
-            if hasattr(m, "estimate_judge_calls"):
-                per_run_calls += int(m.estimate_judge_calls(items))
-            elif getattr(m, "is_llm_judge", False):
-                per_run_calls += n_samples
-        return n_runs * per_run_calls
+        per_run_calls, _ = self._estimate_per_run_judge_calls(items)
+        return len(self.design.runs) * per_run_calls
 
     def run(
         self,
@@ -168,17 +352,17 @@ class Experiment:
             )
         )
 
-        judge_calls = self.estimate_judge_calls(run_items)
-        if judge_calls > 0:
-            n_samples = (
-                len(run_items)
-                if isinstance(run_items, (list, tuple, pd.DataFrame))
-                else len(list(run_items))
-            )
+        per_run_calls, has_uncached_judge = self._estimate_per_run_judge_calls(
+            run_items
+        )
+        n_runs = len(self.design.runs)
+        judge_calls = n_runs * per_run_calls
+        if judge_calls > 0 and has_uncached_judge:
             warnings.warn(
-                f"[PromptPrism] Notice: This experiment includes LLM Judge metric(s). "
-                f"Estimated judge calls: {judge_calls} ({len(self.design.runs)} runs × {n_samples} samples). "
-                "Ensure caching is enabled to minimize repeated judge costs.",
+                f"[PromptPrism] Notice: This experiment includes LLM Judge metric(s) "
+                f"without a JudgeCache configured. Estimated judge calls: {judge_calls} "
+                f"({n_runs} runs x {per_run_calls} judge check(s)/run). "
+                "Pass a JudgeCache to your judge metric(s) to minimize repeated judge costs.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -238,8 +422,13 @@ class Experiment:
         strategy: str = "additive",
     ) -> AnalysisReport:
         """
-        Perform ANOVA and Main Effects analysis on the experiment results using RCBD blocking.
+        Perform legacy exploratory ANOVA and Main Effects analysis using RCBD blocking.
+
+        Deprecated in v2.1.0 (requires optional `'prompt-prism[legacy]'` extra);
+        prefer ``Experiment.diagnose()`` for calibrated item-clustered attribution and TOST pruning.
         """
+        from .reporting.reporter import AnalysisReport
+
         exp_res = results or self.last_results
         if exp_res is None:
             raise ValueError(
@@ -248,13 +437,7 @@ class Experiment:
 
         metric_name = target_metric or self.target_metric
         name_map = dict(zip(self.factors.ids, self.factors.names))
-
-        if maximize is None:
-            maximize = True
-            for m in self.evaluator.metrics:
-                if m.name == metric_name:
-                    maximize = getattr(m, "higher_is_better", True)
-                    break
+        eff_maximize = self._resolve_maximize(metric_name, maximize)
 
         self.last_report = AnalysisReport.generate(
             experiment_results=exp_res,
@@ -264,7 +447,7 @@ class Experiment:
             include_interactions=include_interactions,
             alpha=alpha,
             title=f"{self.title} - ANOVA Analysis ({metric_name})",
-            maximize=maximize,
+            maximize=eff_maximize,
             strategy=strategy,
         )
         return self.last_report
@@ -285,6 +468,8 @@ class Experiment:
         split: Optional[SplitSelector] = None,
         allow_unfrozen: bool = False,
         coverage: Optional[Mapping[str, Collection[str]]] = None,
+        coverage_spec: Optional[CoverageSpec] = None,
+        require_tag_agreement: bool = True,
         baseline_sample_ids: Optional[Collection[str]] = None,
         min_targeted_items: int = 20,
         targeted_margin: Optional[float] = None,
@@ -295,21 +480,20 @@ class Experiment:
         model_id: Optional[str] = None,
         env_col: Optional[str] = None,
         ref_env: str = "ref",
-    ):
-        """Run PromptPrism 2.0 calibrated item-clustered attribution, noise-floor, TOST token-pruning, and coverage-gate audit.
+    ) -> CalibratedAttributionAudit:
+        """Run calibrated item-clustered attribution, noise-floor, TOST pruning, and coverage-gate audit.
 
-        When `token_costs` is omitted, estimates incremental token count per binary factor
-        (`max(0, ceil((len(lvl1) - len(lvl0)) / 4))`) from the configured Factor definitions.
-        When `test_set` is passed (or automatically retained from `exp.run(test_set, ...)`),
-        verifies frozen integrity, supplies coverage/baseline splits, checks for split leakage,
-        and attaches manifest provenance. Factor names in `coverage`, `targets_factors`, or
-        `token_costs` are automatically resolved against `self.factors` to match `design.factor_ids`.
+        When ``token_costs`` is omitted, estimates incremental token count per binary factor
+        (``max(0, ceil((len(lvl1) - len(lvl0)) / 4))``) from the configured Factor definitions,
+        counting message ``"content"`` text for multi-turn ``Factor.demo`` payloads.
+        When ``test_set`` is passed (or automatically retained from ``exp.run(test_set, ...)``),
+        verifies frozen integrity, constructs a ``CoverageSpec`` via
+        ``test_set.to_coverage_spec(split=..., require_tag_agreement=...)``, checks for split
+        leakage, and attaches manifest provenance. Factor names in ``coverage``,
+        ``coverage_spec``, ``targets_factors``, or ``token_costs`` are automatically resolved
+        against ``self.factors`` to match ``design.factor_ids``.
         """
-        from .analysis.diagnostics import (
-            _normalize_id_collection,
-            _parse_targets_factors_cell,
-            run_calibrated_attribution_audit,
-        )
+        from .analysis.diagnostics import run_calibrated_attribution_audit
 
         exp_res = results or self.last_results
         if exp_res is None:
@@ -322,33 +506,16 @@ class Experiment:
             if test_set is not None
             else (self._last_test_set if results is None else None)
         )
+        recorded_split = exp_res.metadata.get("test_set_split")
         eff_split: SplitSelector = (
             split
             if split is not None
-            else exp_res.metadata.get("test_set_split")
+            else recorded_split
             or (self._last_split if results is None else None)
             or "discovery"
         )
 
-        eff_coverage = coverage
-        eff_baseline_ids = baseline_sample_ids
-        eff_coverage_source = coverage_source
-        eff_test_set_sha = (
-            test_set_sha256
-            if test_set_sha256 is not None
-            else exp_res.metadata.get("test_set_sha256")
-        )
-        eff_judge_frac = (
-            judge_scored_fraction
-            if judge_scored_fraction is not None
-            else exp_res.metadata.get("judge_scored_fraction")
-        )
-        eff_gen_model = (
-            generator_model_id
-            if generator_model_id is not None
-            else exp_res.metadata.get("generator_model_id")
-        )
-
+        eff_coverage_spec = coverage_spec
         if eff_test_set is not None:
             if not eff_test_set.is_frozen and not allow_unfrozen:
                 raise ValueError(
@@ -357,30 +524,75 @@ class Experiment:
                 )
             if eff_test_set.is_frozen:
                 eff_test_set.verify_integrity()
-            if eff_coverage is None:
-                eff_coverage = eff_test_set.coverage(split=eff_split)
-            if eff_baseline_ids is None:
-                eff_baseline_ids = eff_test_set.baseline_sample_ids(split=eff_split)
-            if eff_coverage_source is None:
-                eff_coverage_source = eff_test_set.provenance
-            if eff_test_set_sha is None:
-                eff_test_set_sha = eff_test_set.manifest.cases_sha256
-            if eff_judge_frac is None:
-                eff_judge_frac = eff_test_set.judge_scored_fraction(split=eff_split)
-            if eff_gen_model is None:
-                gen_m = eff_test_set.manifest.generator.get("model_id")
-                if gen_m:
-                    eff_gen_model = str(gen_m)
-        elif eff_coverage_source is None:
-            eff_coverage_source = exp_res.metadata.get("coverage_source")
+            if eff_coverage_spec is None:
+                eff_coverage_spec = eff_test_set.to_coverage_spec(
+                    split=eff_split,
+                    require_tag_agreement=require_tag_agreement,
+                )
+
+        factor_name_map = {f.id: f.name for f in self.factors}
+        if eff_coverage_spec is not None:
+            merged_names = {
+                **factor_name_map,
+                **eff_coverage_spec.factor_id_to_name,
+            }
+            if merged_names != eff_coverage_spec.factor_id_to_name:
+                eff_coverage_spec = eff_coverage_spec.model_copy(
+                    update={"factor_id_to_name": merged_names}
+                )
+
+        eff_coverage_source = (
+            coverage_source
+            if coverage_source is not None
+            else (
+                None
+                if eff_coverage_spec is not None
+                and eff_coverage_spec.source is not None
+                else exp_res.metadata.get("coverage_source")
+            )
+        )
+        eff_test_set_sha = (
+            test_set_sha256
+            if test_set_sha256 is not None
+            else (
+                None
+                if eff_coverage_spec is not None
+                and eff_coverage_spec.test_set_sha256 is not None
+                else exp_res.metadata.get("test_set_sha256")
+            )
+        )
+        eff_judge_frac = (
+            judge_scored_fraction
+            if judge_scored_fraction is not None
+            else (
+                None
+                if eff_coverage_spec is not None
+                and eff_coverage_spec.judge_scored_fraction is not None
+                else exp_res.metadata.get("judge_scored_fraction")
+            )
+        )
+        eff_gen_model = (
+            generator_model_id
+            if generator_model_id is not None
+            else (
+                None
+                if eff_coverage_spec is not None
+                and eff_coverage_spec.generator_model_id is not None
+                else exp_res.metadata.get("generator_model_id")
+            )
+        )
+        eff_split_arg: Optional[str] = (
+            split
+            if split is not None
+            else (
+                eff_coverage_spec.split
+                if eff_coverage_spec is not None and eff_coverage_spec.split is not None
+                else recorded_split
+            )
+        )
 
         metric_name = target_metric or self.target_metric
-        if maximize is None:
-            maximize = True
-            for m in self.evaluator.metrics:
-                if m.name == metric_name:
-                    maximize = getattr(m, "higher_is_better", True)
-                    break
+        eff_maximize = self._resolve_maximize(metric_name, maximize)
 
         factor_ids = [str(fid) for fid in exp_res.design.factor_ids]
         factor_id_set = set(factor_ids)
@@ -398,23 +610,29 @@ class Experiment:
         else:
             for factor in self.factors:
                 if len(factor.levels) >= 2:
-                    c0 = len(str(factor.get_level(0).content))
-                    c1 = len(str(factor.get_level(1).content))
+                    c0 = _content_char_length(factor.get_level(0).content)
+                    c1 = _content_char_length(factor.get_level(1).content)
                     key = alias_to_col.get(factor.id, factor.id)
                     eff_token_costs[key] = max(0, (c1 - c0 + 3) // 4)
 
         df = exp_res.to_dataframe()
-        resolved_coverage: Optional[Dict[str, set]] = None
-        if eff_coverage is not None:
+        resolved_coverage: Optional[Dict[str, Set[str]]] = None
+        if coverage is not None:
             resolved_coverage = {}
-            for k, sids in eff_coverage.items():
+            for k, sids in coverage.items():
+                if isinstance(sids, (str, bytes)):
+                    raise TypeError(
+                        f"coverage[{k!r}] must be a collection of sample IDs, "
+                        f"not a bare {type(sids).__name__}: {sids!r}"
+                    )
                 target_key = alias_to_col.get(str(k), str(k))
-                norm_ids = _normalize_id_collection(sids, param_name=f"coverage[{k!r}]")
-                resolved_coverage.setdefault(target_key, set()).update(norm_ids)
-        elif "targets_factors" in df.columns:
+                resolved_coverage.setdefault(target_key, set()).update(
+                    str(v) for v in sids
+                )
+        elif eff_coverage_spec is None and "targets_factors" in df.columns:
             df = df.copy()
             df["targets_factors"] = [
-                [alias_to_col.get(tag, tag) for tag in _parse_targets_factors_cell(val)]
+                [alias_to_col.get(tag, tag) for tag in _parse_targets_cell(val)]
                 for val in df["targets_factors"]
             ]
 
@@ -428,13 +646,14 @@ class Experiment:
             target_col=metric_name,
             sample_col=sample_col,
             alpha=alpha,
-            maximize=maximize,
+            maximize=eff_maximize,
             equivalence_margin=equivalence_margin,
             token_costs=eff_token_costs or None,
             n_sign_flip=n_sign_flip,
             seed=seed,
             coverage=resolved_coverage,
-            baseline_sample_ids=eff_baseline_ids,
+            coverage_spec=eff_coverage_spec,
+            baseline_sample_ids=baseline_sample_ids,
             min_targeted_items=min_targeted_items,
             targeted_margin=targeted_margin,
             coverage_source=eff_coverage_source,
@@ -444,6 +663,8 @@ class Experiment:
             model_id=eff_model_id,
             env_col=env_col,
             ref_env=ref_env,
+            factor_name_map=factor_name_map,
+            split=eff_split_arg,
         )
 
         if (
@@ -456,46 +677,281 @@ class Experiment:
                 "'confirmation' items from the TestSet."
             )
 
+        if (
+            split is not None
+            and recorded_split is not None
+            and str(split) != str(recorded_split)
+        ):
+            audit.warnings.append(
+                f"Split mismatch: diagnose() requested split={split!r}, "
+                f"but ExperimentResults recorded split={recorded_split!r}."
+            )
+
+        design_res = exp_res.design.resolution
+        if design_res is not None and design_res <= 3:
+            audit.warnings.append(
+                f"Resolution {design_res} screening design ({exp_res.design.plan_id}): "
+                "main effects are confounded with 2-factor interactions. "
+                "Treat attribution verdicts as screening candidates and confirm with a "
+                "Resolution >= IV/V or fold-over design before deployment."
+            )
+
+        self.last_audit = audit
         return audit
+
+    def _materialize_static_template(
+        self, factor_levels: Mapping[str, int]
+    ) -> PromptTemplate:
+        """Build a deep-copied static PromptTemplate for fixed ``factor_levels``.
+
+        Never mutates ``self.template``. Clears ``factor_id = None`` on every section
+        and expands multi-turn ``Factor.demo`` list payloads into role-tagged sections.
+        """
+        if self.template.master_template is not None:
+            req_vars = self.template.required_data_variables(self.factors)
+            context: Dict[str, Any] = {var: f"{{{{ {var} }}}}" for var in req_vars}
+            for factor in self.factors:
+                lvl_code = factor_levels.get(
+                    factor.id,
+                    factor_levels.get(factor.name, factor.default_level_code),
+                )
+                lvl = factor.get_level(lvl_code)
+                context[factor.name] = lvl.content
+                context[f"{factor.name}_level"] = lvl_code
+                context[f"{factor.name}_name"] = lvl.name
+                if factor.id:
+                    context[factor.id] = lvl.content
+                    context[f"{factor.id}_level"] = lvl_code
+            try:
+                rendered_master = _compile_template(
+                    self.template.master_template
+                ).render(**context)
+            except Exception:
+                warnings.warn(
+                    "Could not statically fold master_template expressions; "
+                    "returning an unmutated copy of master_template.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+                rendered_master = self.template.master_template
+            return PromptTemplate(
+                master_template=rendered_master,
+                default_role=self.template.default_role,
+                delimiter=self.template.delimiter,
+                mode=self.template.mode,
+            )
+
+        new_sections: List[PromptSection] = []
+        next_pos = 0
+        for sec in sorted(self.template.sections, key=lambda s: s.position):
+            if not sec.factor_id:
+                new_sections.append(
+                    sec.model_copy(deep=True, update={"position": next_pos})
+                )
+                next_pos += 1
+                continue
+
+            factor = self.factors.get(sec.factor_id)
+            if factor is None:
+                new_sections.append(
+                    sec.model_copy(
+                        deep=True,
+                        update={"factor_id": None, "position": next_pos},
+                    )
+                )
+                next_pos += 1
+                continue
+
+            lvl_code = factor_levels.get(
+                factor.id,
+                factor_levels.get(factor.name, factor.default_level_code),
+            )
+            lvl = factor.get_level(lvl_code)
+            lvl_content = lvl.content
+
+            if isinstance(lvl_content, list):
+                for turn_idx, turn in enumerate(lvl_content):
+                    if not isinstance(turn, dict):
+                        continue
+                    turn_text = (
+                        "" if turn.get("content") is None else str(turn.get("content"))
+                    )
+                    if not turn_text.strip():
+                        continue
+                    turn_role = str(
+                        turn.get("role") or sec.role or self.template.default_role
+                    )
+                    new_sections.append(
+                        sec.model_copy(
+                            deep=True,
+                            update={
+                                "id": f"{sec.id}_turn_{turn_idx}",
+                                "factor_id": None,
+                                "content": turn_text,
+                                "role": turn_role,
+                                "position": next_pos,
+                            },
+                        )
+                    )
+                    next_pos += 1
+                continue
+
+            content_str = "" if lvl_content is None else str(lvl_content)
+            if not content_str.strip():
+                # Pruned / empty factor level contributes no text; omit from static template.
+                continue
+
+            new_sections.append(
+                sec.model_copy(
+                    deep=True,
+                    update={
+                        "factor_id": None,
+                        "content": content_str,
+                        "position": next_pos,
+                    },
+                )
+            )
+            next_pos += 1
+
+        return PromptTemplate(
+            sections=new_sections,
+            default_role=self.template.default_role,
+            delimiter=self.template.delimiter,
+            mode=self.template.mode,
+        )
+
+    def build_prompt_template(
+        self,
+        audit: Optional[CalibratedAttributionAudit] = None,
+        *,
+        prune_harmful: bool = True,
+        prune_safe: bool = True,
+        keep_inconclusive: bool = True,
+    ) -> PromptTemplate:
+        """Build a deep-copied static ``PromptTemplate`` directly from a ``CalibratedAttributionAudit``.
+
+        Never mutates ``self.template``. Every returned section has ``factor_id=None``,
+        and multi-turn ``Factor.demo`` list payloads are expanded into individual
+        role-tagged sections.
+
+        Verdict-to-level mapping:
+          - ``KEEP``, ``KEEP_TARGETED``, ``CONFLICT_REVIEW``: kept at Level ``1``
+            (``CONFLICT_REVIEW`` is retained conservatively for manual review).
+          - ``REMOVE_HARMFUL``: pruned to Level ``0`` when ``prune_harmful=True``, else ``1``.
+          - ``SAFE_TO_PRUNE``: pruned to Level ``0`` when ``prune_safe=True``, else ``1``.
+          - ``UNTESTED``, ``INCONCLUSIVE_NEED_MORE_ITEMS`` (and factors absent from ``audit``):
+            kept at Level ``1`` when ``keep_inconclusive=True`` (conservative default), else ``0``.
+        """
+        eff_audit = audit if audit is not None else self.last_audit
+        if eff_audit is None:
+            eff_audit = self.diagnose()
+
+        verdict_by_key: Dict[str, str] = {}
+        for diag in eff_audit.factors:
+            verdict_by_key[str(diag.factor_id)] = diag.pruning_verdict
+            if diag.factor_name and str(diag.factor_name) not in verdict_by_key:
+                verdict_by_key[str(diag.factor_name)] = diag.pruning_verdict
+
+        chosen_levels: Dict[str, int] = {}
+        for factor in self.factors:
+            verdict = verdict_by_key.get(
+                factor.id, verdict_by_key.get(factor.name, "UNTESTED")
+            )
+            if verdict in ("KEEP", "KEEP_TARGETED", "CONFLICT_REVIEW"):
+                chosen_levels[factor.id] = 1
+            elif verdict == "REMOVE_HARMFUL":
+                chosen_levels[factor.id] = 0 if prune_harmful else 1
+            elif verdict == "SAFE_TO_PRUNE":
+                chosen_levels[factor.id] = 0 if prune_safe else 1
+            else:
+                # UNTESTED / INCONCLUSIVE_NEED_MORE_ITEMS -> conservative keep by default
+                chosen_levels[factor.id] = 1 if keep_inconclusive else 0
+
+        return self._materialize_static_template(chosen_levels)
 
     def suggest_confirmation_design(
         self,
+        audit: Optional[CalibratedAttributionAudit] = None,
         report: Optional[AnalysisReport] = None,
         max_runs: Optional[int] = 16,
     ) -> DesignMatrix:
+        """Suggest a Resolution >= V or Full Factorial confirmation design over surviving factors.
+
+        Accepts a ``CalibratedAttributionAudit`` directly (recommended) or a legacy
+        ``AnalysisReport`` for backward compatibility.
+
+        Selection and fallback behavior:
+          - **Audit mode (default):** Selects every factor in ``self.factors`` whose
+            ``pruning_verdict`` is not ``SAFE_TO_PRUNE`` or ``REMOVE_HARMFUL``, preserving
+            deterministic ``self.factors`` ordering. If every factor was pruned, falls back
+            to all factors in ``self.factors``.
+          - **Legacy report mode:** Selects significant positive and negative drivers from
+            ``report.optimal_recommendation`` (padding up to 3 factors with top neutral
+            main effects if fewer than 3 are significant, or falling back to all factors in
+            ``self.factors`` if none are selected), preserving ``self.factors`` order.
+          - Delegates to ``recommend_design(factors=surviving_factors, max_runs=max_runs,
+            min_resolution=5)``, which raises ``ValueError`` if ``max_runs`` cannot fit a
+            Resolution >= V or Full Factorial design for the surviving factor count.
         """
-        Given a screening experiment result, suggests an unaliased Resolution V or Full Factorial
-        confirmation design over the surviving/candidate factors.
-        """
-        rep = report or self.last_report
-        if rep is None:
-            rep = self.analyze()
+        # Backward compatibility: accept legacy AnalysisReport passed positionally as first arg
+        if (
+            audit is not None
+            and report is None
+            and hasattr(audit, "anova_result")
+            and hasattr(audit, "optimal_recommendation")
+        ):
+            report = audit  # type: ignore[assignment]
+            audit = None
 
-        opt = rep.optimal_recommendation
-        if not opt:
-            raise ValueError("No optimal recommendation available in report.")
+        eff_audit = audit
+        eff_report = report
+        if eff_audit is None and eff_report is None:
+            if self.last_audit is not None:
+                eff_audit = self.last_audit
+            elif self.last_report is not None:
+                eff_report = self.last_report
+            else:
+                eff_audit = self.diagnose()
 
-        # Identify candidate factors that had non-zero/significant effects
-        candidate_fids = set()
-        for d in opt.significant_positive_drivers:
-            candidate_fids.add(d.factor_id)
-        for d in opt.harmful_negative_factors:
-            candidate_fids.add(d.factor_id)
+        if eff_audit is not None:
+            pruned_keys: Set[str] = set()
+            for diag in eff_audit.factors:
+                if diag.pruning_verdict in {"SAFE_TO_PRUNE", "REMOVE_HARMFUL"}:
+                    pruned_keys.add(str(diag.factor_id))
+                    if diag.factor_name:
+                        pruned_keys.add(str(diag.factor_name))
 
-        # If too few, include top neutral factors
-        if len(candidate_fids) < 3 and rep.anova_result:
-            for eff in rep.anova_result.main_effects:
-                candidate_fids.add(eff.factor_id)
-                if len(candidate_fids) >= 3:
-                    break
+            surviving_factors = [
+                f
+                for f in self.factors
+                if f.id not in pruned_keys and f.name not in pruned_keys
+            ]
+            if not surviving_factors:
+                surviving_factors = list(self.factors)
+        else:
+            assert eff_report is not None
+            opt = eff_report.optimal_recommendation
+            if not opt:
+                raise ValueError("No optimal recommendation available in report.")
 
-        surviving_factors = [
-            self.factors[fid] for fid in candidate_fids if fid in self.factors.ids
-        ]
-        if not surviving_factors:
-            surviving_factors = list(self.factors)
+            candidate_fids: Set[str] = set()
+            for d in opt.significant_positive_drivers:
+                candidate_fids.add(d.factor_id)
+            for d in opt.harmful_negative_factors:
+                candidate_fids.add(d.factor_id)
 
-        # Recommends Resolution V or Full Factorial
+            # If too few, include top neutral factors
+            if len(candidate_fids) < 3 and eff_report.anova_result:
+                for eff in eff_report.anova_result.main_effects:
+                    candidate_fids.add(eff.factor_id)
+                    if len(candidate_fids) >= 3:
+                        break
+
+            # Preserve deterministic self.factors ordering (never set() hash order)
+            surviving_factors = [f for f in self.factors if f.id in candidate_fids]
+            if not surviving_factors:
+                surviving_factors = list(self.factors)
+
         return recommend_design(
             factors=surviving_factors,
             max_runs=max_runs,
@@ -509,24 +965,30 @@ class Experiment:
         maximize: Optional[bool] = None,
     ) -> PromptTemplate:
         """
-        Returns a new PromptTemplate pre-configured with the statistically optimal factor levels.
+        Return a deep-copied static PromptTemplate configured from a legacy ANOVA AnalysisReport.
+
+        Deprecated in v2.1.0 and scheduled for removal in v3.0.0; use
+        ``Experiment.build_prompt_template(audit)`` instead.
 
         Args:
             report: An existing report to read. Defaults to the last one analyzed.
-            target_metric: Re-analyze for this metric. Ignored when `report` is passed
+            target_metric: Re-analyze for this metric. Ignored when ``report`` is passed
                 explicitly, since that report is the caller's chosen input.
             maximize: Re-analyze in this direction. As above.
-
-        Passing `target_metric` or `maximize` re-runs `analyze()` when they disagree with the
-        cached report, rather than silently returning a recommendation computed for a
-        different metric or the opposite direction.
         """
+        warnings.warn(
+            "Experiment.get_optimal_prompt_template() is deprecated and scheduled for "
+            "removal in v3.0.0; use Experiment.build_prompt_template(audit) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         rep = report or self.last_report
 
         # An explicit override must not be silently dropped just because a report is cached.
         if (
             report is None
             and rep is not None
+            and rep.anova_result is not None
             and (target_metric or maximize is not None)
         ):
             wanted_metric = target_metric or rep.anova_result.target_metric
@@ -548,23 +1010,7 @@ class Experiment:
         if not opt_rec:
             raise ValueError("Could not find optimal recommendation in report.")
 
-        # Create configured template
-        configured_template = PromptTemplate(
-            sections=list(self.template.sections),
-            master_template=self.template.master_template,
-            default_role=self.template.default_role,
-            delimiter=self.template.delimiter,
-        )
-
-        for sec in configured_template.sections:
-            if sec.factor_id:
-                factor = self.factors.get(sec.factor_id)
-                if factor:
-                    opt_level_code = opt_rec.optimal_factor_levels.get(factor.id, 0)
-                    lvl = factor.get_level(opt_level_code)
-                    sec.content = str(lvl.content)
-
-        return configured_template
+        return self._materialize_static_template(opt_rec.optimal_factor_levels)
 
     def selection_report(
         self,
@@ -576,12 +1022,11 @@ class Experiment:
         stability_certificate: Optional[PromptStabilityCertificate] = None,
         request_envelope: Optional[OperatingEnvelopeSpec] = None,
     ) -> PromptSelectionReport:
-        """Return a `PromptSelectionReport` explicitly distinguishing `predicted`,
-        `confirmation-validated`, and `stability-certified` evidence states.
+        """Return a legacy ``PromptSelectionReport`` distinguishing ``predicted``,
+        ``confirmation-validated``, and ``stability-certified`` evidence states.
 
-        Existing `additive`, `screen_best`, and `interaction_2fi` callers default strictly to
-        `evidence_state="predicted"` (`can_display_passing_stability_badge=False`) unless
-        untouched confirmation outcomes and matching envelope/certificate metadata are provided.
+        Deprecated in v2.1.0 and scheduled for removal in v3.0.0; prefer
+        ``Experiment.diagnose()`` and ``evaluate_simultaneous_perturbation_certificate()``.
         """
         from .analysis.selection import build_selection_report_from_recommendation
 
@@ -625,10 +1070,9 @@ class Experiment:
         request_envelope: Optional[OperatingEnvelopeSpec] = None,
         max_candidates: int = 4,
     ) -> PromptSelectionReport:
-        """Experimental opt-in two-stage screen -> multi-environment validation selector.
+        """Deprecated experimental opt-in two-stage screen -> multi-environment validation selector.
 
-        Requires `experimental_opt_in=True` because the prospective Real-v4 promotion gate
-        (`PASS_BOTH`) was not met (`FAIL_BOTH`); does not claim a default stability assurance.
+        Scheduled for removal in v3.0.0; requires ``experimental_opt_in=True``.
         """
         from .analysis.selection import ExperimentalTwoStageSelector
 
@@ -643,11 +1087,7 @@ class Experiment:
             )
 
         metric_name = target_metric or self.target_metric
-        maximize = True
-        for m in self.evaluator.metrics:
-            if m.name == metric_name:
-                maximize = getattr(m, "higher_is_better", True)
-                break
+        eff_maximize = self._resolve_maximize(metric_name, None)
 
         df = exp_res.to_dataframe()
         run_levels = {int(r.run_id): dict(r.factor_levels) for r in exp_res.design.runs}
@@ -659,13 +1099,13 @@ class Experiment:
             factor_ids=self.factors.ids,
             run_factor_levels=run_levels,
             screen_scores_by_run=screen_scores,
-            maximize=maximize,
+            maximize=eff_maximize,
         )
         return selector.select_on_validation(
             candidates=cands,
             validation_scores_by_env=validation_scores_by_env,
             group_ids=group_ids,
-            maximize=maximize,
+            maximize=eff_maximize,
             confirmation_scores=confirmation_scores,
             confirmation_envelope=confirmation_envelope,
             stability_certificate=stability_certificate,

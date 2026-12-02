@@ -1,9 +1,14 @@
 """
-Automated Reporting: Generates rich Markdown, HTML, and JSON reports from DoE & ANOVA results.
+Legacy Automated Reporting: Generates Markdown and HTML reports from exploratory DoE ANOVA results.
+
+Deprecated in v2.1.0 and scheduled for removal in v3.0.0. Prefer
+`CalibratedAttributionAudit.to_markdown()` from `Experiment.diagnose()`.
 """
 
 from __future__ import annotations
 
+import html
+import warnings
 from pathlib import Path
 from typing import Dict, Optional, Union
 
@@ -15,7 +20,11 @@ from ..design.aliasing import AliasStructure
 
 class AnalysisReport:
     """
-    Comprehensive report object containing full DoE ANOVA analysis, factor effects, and optimal prompt recipe.
+    Legacy report container for exploratory DoE ANOVA analysis, factor effects,
+    and candidate prompt configuration.
+
+    Deprecated in v2.1.0 and scheduled for removal in v3.0.0; prefer
+    `Experiment.diagnose()` (`CalibratedAttributionAudit`).
     """
 
     def __init__(
@@ -26,6 +35,29 @@ class AnalysisReport:
         alias_structure: Optional[AliasStructure] = None,
         title: str = "Prompt Design of Experiments (DoE) & ANOVA Analysis Report",
     ):
+        warnings.warn(
+            "AnalysisReport is deprecated and scheduled for removal in v3.0.0; "
+            "use Experiment.diagnose() and CalibratedAttributionAudit.to_markdown() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        self._init_fields(
+            experiment_results=experiment_results,
+            anova_result=anova_result,
+            optimal_recommendation=optimal_recommendation,
+            alias_structure=alias_structure,
+            title=title,
+        )
+
+    def _init_fields(
+        self,
+        *,
+        experiment_results: Optional[ExperimentResults],
+        anova_result: Optional[ANOVAResult],
+        optimal_recommendation: Optional[OptimalPromptRecommendation],
+        alias_structure: Optional[AliasStructure],
+        title: str,
+    ) -> None:
         self.experiment_results = experiment_results
         self.anova_result = anova_result
         self.optimal_recommendation = optimal_recommendation
@@ -46,9 +78,18 @@ class AnalysisReport:
         strategy: str = "additive",
     ) -> AnalysisReport:
         """
-        Generate a complete AnalysisReport from ExperimentResults with RCBD blocking and aliasing.
+        Generate a legacy exploratory AnalysisReport from ExperimentResults with RCBD blocking.
+
+        Deprecated in v2.1.0; scheduled for removal in v3.0.0. Prefer `Experiment.diagnose()`.
         """
         from ..analysis.anova import ANOVAEngine
+
+        warnings.warn(
+            "AnalysisReport.generate() is deprecated and scheduled for removal in v3.0.0; "
+            "use Experiment.diagnose() and CalibratedAttributionAudit.to_markdown() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
 
         df = experiment_results.to_dataframe()
         factor_cols = experiment_results.design.factor_ids
@@ -79,21 +120,33 @@ class AnalysisReport:
             strategy=strategy,
         )
 
-        return cls(
+        report = cls.__new__(cls)
+        report._init_fields(
             experiment_results=experiment_results,
             anova_result=anova_res,
             optimal_recommendation=optimal_rec,
             alias_structure=alias_struct,
             title=title,
         )
+        return report
 
     def to_markdown(self, save_path: Optional[Union[str, Path]] = None) -> str:
-        """Render report as detailed GitHub-flavored Markdown."""
+        """Render report as GitHub-flavored Markdown."""
+        r_sq_str = (
+            f"`{self.anova_result.r_squared:.4f}` (Adj. R²: `{self.anova_result.r_squared_adj:.4f}`)"
+            if self.anova_result is not None
+            else "`N/A`"
+        )
         lines = [
             f"# {self.title}",
             "",
+            "> **Evidence Tier: predicted** — Exploratory legacy pooled-RCBD ANOVA summary. "
+            "Pooled fixed-block RCBD ANOVA does not adjust for heterogeneous per-factor contrast variance "
+            "or test practical equivalence; use `exp.diagnose()` for calibrated item-clustered attribution "
+            "and TOST pruning, and confirm on an untouched confirmation split before deployment.",
+            "",
             f"**Target Metric:** `{self.anova_result.target_metric if self.anova_result else 'N/A'}`  ",
-            f"**Model R²:** `{self.anova_result.r_squared:.4f}` (Adj. R²: `{self.anova_result.r_squared_adj:.4f}`)  ",
+            f"**Model R²:** {r_sq_str}  ",
             f"**Significance Level (α):** `{self.anova_result.alpha if self.anova_result else 0.05}`  ",
         ]
 
@@ -107,7 +160,7 @@ class AnalysisReport:
                 "",
                 "---",
                 "",
-                "## 1. Executive Summary & Optimal Prompt Recipe",
+                "## 1. Executive Summary & Candidate Prompt Configuration",
                 "",
             ]
         )
@@ -122,7 +175,7 @@ class AnalysisReport:
                 "",
                 "## 2. Factor Main Effects Ranking",
                 "",
-                "| Factor ID | Factor Name | Level 0 Mean | Level 1 Mean | Effect (Δ) | Rel % | t-statistic | p-value | p (Bonf) | Cohen's d | Significant? | Action |",
+                "| Factor ID | Factor Name | Level 0 Mean | Level 1 Mean | Effect (Δ) | Rel % | t-statistic | p-value | p (Bonf) | Cohen's d | Significant? | Exploratory Signal |",
                 "|:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---|",
             ]
         )
@@ -131,11 +184,11 @@ class AnalysisReport:
             for eff in self.anova_result.main_effects:
                 sig_badge = "✅ YES" if eff.is_significant else "❌ NO"
                 if eff.action_recommendation == "ENABLE":
-                    action_badge = "🟢 ENABLE"
+                    action_badge = "🟢 ENABLE (exploratory)"
                 elif eff.action_recommendation == "DISABLE":
-                    action_badge = "🔴 DISABLE"
+                    action_badge = "🔴 DISABLE (exploratory)"
                 else:
-                    action_badge = "⚪ OMIT/DEFAULT"
+                    action_badge = "⚪ INCONCLUSIVE (run TOST)"
 
                 lines.append(
                     f"| **{eff.factor_id}** | {eff.factor_name} | {eff.mean_level_0:.4f} | {eff.mean_level_1:.4f} | "
@@ -187,17 +240,21 @@ class AnalysisReport:
 
         md_text = "\n".join(lines)
         if save_path:
-            Path(save_path).write_text(md_text, encoding="utf-8")
+            out_path = Path(save_path)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(md_text, encoding="utf-8")
         return md_text
 
     def to_html(self, save_path: Optional[Union[str, Path]] = None) -> str:
-        """Render report as standalone, styled HTML."""
+        """Render report as standalone HTML with escaped title and body content."""
         md_content = self.to_markdown()
-        html = f"""<!DOCTYPE html>
+        escaped_title = html.escape(str(self.title), quote=True)
+        escaped_md = html.escape(md_content, quote=True)
+        html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>{self.title}</title>
+<title>{escaped_title}</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; line-height: 1.6; max-width: 1000px; margin: 40px auto; padding: 0 20px; color: #333; }}
   h1, h2, h3 {{ color: #1a1a1a; }}
@@ -213,10 +270,12 @@ class AnalysisReport:
 </head>
 <body>
 <pre style="white-space: pre-wrap; font-family: inherit;">
-{md_content}
+{escaped_md}
 </pre>
 </body>
 </html>"""
         if save_path:
-            Path(save_path).write_text(html, encoding="utf-8")
-        return html
+            out_path = Path(save_path)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(html_doc, encoding="utf-8")
+        return html_doc
