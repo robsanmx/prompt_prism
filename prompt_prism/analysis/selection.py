@@ -1,22 +1,18 @@
 """
-Experimental Two-Stage Prompt Selection and Bounded Envelope Certificate Contracts.
+Bounded Operating-Envelope Stability Certification and Deprecated Experimental Two-Stage Selection.
 
-Public API Promotion Gate Status (Real-v4 Prospective Study):
-- Registered promotion gate required BOTH Claim P (equal-budget selection superiority) and
-  Claim S (8-environment simultaneous max-drop stability < 0.02) to pass.
-- Audited Real-v4 verdict (`research/results/real_v4/summary.json`): `FAIL_BOTH`
-  (Claim P: +0.22 pp vs balanced random [L95=-0.15 pp] and +0.14 pp vs Bayesian optimization
-  [L95=-0.22 pp]; Claim S: full 8-environment U95_sim=0.0433 >= 0.02 due to unpaired item-holdout
-  sampling variance and hosted HTTP 429 zero-scoring, while paired prompt/repeat/temporal
-  perturbations satisfied U95_sim=0.0048 < 0.02; supporting 6-factor main-effect RMSE fell 35.38%).
-- Consequently, `PROMOTED_TO_DEFAULT_PUBLIC_API` is `False`: existing `additive`, `screen_best`,
-  and `interaction_2fi` workflows remain unchanged and are reported strictly as `predicted`
-  unless validated on untouched confirmation data, while two-stage selection is exposed only
-  via explicit `experimental_opt_in=True` without marketing a default stability assurance.
+Provides:
+- `evaluate_simultaneous_perturbation_certificate()`: fail-closed simultaneous perturbation
+  stability certification using paired item/cluster studentized bootstrap-t inference with
+  exact Clopper-Pearson finite-sample bounds under zero-variance / sparse-flip collapse.
+- `build_selection_report_from_recommendation()` and `ExperimentalTwoStageSelector`
+  (deprecated; scheduled for removal in v3.0.0).
 """
 
 from __future__ import annotations
 
+import math
+import warnings
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -27,10 +23,12 @@ from ..core.models import (
     PromptSelectionReport,
     PromptStabilityCertificate,
 )
+from ..core.schema import validate_schema_version
 from .optimizer import OptimalPromptRecommendation
 
 PROMOTED_TO_DEFAULT_PUBLIC_API: bool = False
 REAL_V4_REGISTERED_VERDICT: str = "FAIL_BOTH"
+CERTIFICATION_ALGORITHM_VERSION: str = "promptprism_cert_v2.1.0"
 EXPERIMENTAL_TWO_STAGE_ALGORITHM_VERSION: str = (
     "promptprism_experimental_two_stage_v4.0.0"
 )
@@ -46,11 +44,22 @@ def build_selection_report_from_recommendation(
 ) -> PromptSelectionReport:
     """Build an explicit `PromptSelectionReport` from an existing `OptimalPromptRecommendation`.
 
+    Deprecated in v2.1.0 and scheduled for removal in v3.0.0; prefer
+    `run_calibrated_attribution_audit()` and
+    `evaluate_simultaneous_perturbation_certificate()` directly.
+
     Existing `additive`, `screen_best`, and `interaction_2fi` recommendations default strictly
     to `evidence_state="predicted"` (`can_display_passing_stability_badge=False`) and are never
     relabeled as confirmation-validated or stability-certified without untouched evidence and a
     matching operating envelope.
     """
+    warnings.warn(
+        "build_selection_report_from_recommendation() is deprecated and scheduled for "
+        "removal in v3.0.0; use run_calibrated_attribution_audit() and "
+        "evaluate_simultaneous_perturbation_certificate() directly.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     conf_mean: Optional[float] = None
     has_conf = False
     notes: List[str] = []
@@ -132,30 +141,88 @@ def evaluate_simultaneous_perturbation_certificate(
     reference_scores: Sequence[float],
     perturbation_scores_by_env: Mapping[str, Sequence[float]],
     group_ids: Optional[Sequence[str]] = None,
+    maximize: bool = True,
     epsilon_stability: float = 0.02,
     alpha: float = 0.05,
     n_bootstrap: int = 1000,
     seed: int = 20261118,
     observed_model_versions_by_env: Optional[Mapping[str, str]] = None,
+    min_paired_groups: int = 20,
+    bounded_unit_interval: Optional[bool] = None,
 ) -> PromptStabilityCertificate:
-    """Compute a fail-closed `PromptStabilityCertificate` across registered perturbation environments."""
-    if epsilon_stability <= 0.0:
-        raise ValueError("epsilon_stability must be > 0")
-    if n_bootstrap < 100:
-        raise ValueError("n_bootstrap must be >= 100")
+    """Compute a fail-closed `PromptStabilityCertificate` across registered perturbation environments.
+
+    Args:
+        envelope: Pinned operating envelope declaring task, model, version, dataset/parser/prompt
+            digests, optimization direction (`maximize`), and expected perturbation environments.
+        reference_scores: Clean reference item scores aligned 1:1 with each perturbation array.
+        perturbation_scores_by_env: Mapping from registered environment ID to paired item scores.
+            Unregistered extra environments fail closed as drift/integrity violations.
+        group_ids: Optional cluster/group IDs (same length as `reference_scores`) for paired
+            cluster bootstrap resampling.
+        maximize: Direction of the metric (`True` for higher-is-better such as accuracy/F1;
+            `False` for lower-is-better such as error rate or latency). Must match
+            `envelope.maximize`.
+        epsilon_stability: Maximum allowable simultaneous oriented adverse drop (> 0, finite).
+        alpha: One-sided significance level strictly in `(0, 0.5)`.
+        n_bootstrap: Paired cluster bootstrap replicates (>= 100).
+        seed: Deterministic RNG seed for bootstrap resampling.
+        observed_model_versions_by_env: Optional observed provider versions audited against
+            `envelope.model_version`.
+        min_paired_groups: Minimum number of independent paired groups/items required to issue
+            a certificate (default 20, hard floor >= 5).
+        bounded_unit_interval: Optional override indicating whether scores are bounded in `[0, 1]`
+            (auto-detected from the observed score range when `None`). Bounded zero-SE /
+            sparse-flip environments use the exact simultaneous Clopper-Pearson finite-sample
+            upper bound `1 - (alpha / E) ** (1 / n_g)`; unbounded zero-SE environments fail
+            closed to `INVALID/OUT_OF_ENVELOPE`.
+    """
+    validate_schema_version(envelope.schema_version, 1, "OperatingEnvelopeSpec")
+
+    if bool(maximize) != bool(envelope.maximize):
+        raise ValueError(
+            f"maximize={maximize!r} does not match envelope.maximize={envelope.maximize!r}. "
+            "Pass matching maximize values on OperatingEnvelopeSpec and "
+            "evaluate_simultaneous_perturbation_certificate()."
+        )
+    if not (math.isfinite(float(epsilon_stability)) and float(epsilon_stability) > 0.0):
+        raise ValueError("epsilon_stability must be a finite float > 0")
+    if not (math.isfinite(float(alpha)) and 0.0 < float(alpha) < 0.5):
+        raise ValueError("alpha must be a finite float strictly between 0 and 0.5")
+    if (
+        isinstance(n_bootstrap, bool)
+        or not isinstance(n_bootstrap, int)
+        or n_bootstrap < 100
+    ):
+        raise ValueError("n_bootstrap must be an integer >= 100")
+    if (
+        isinstance(min_paired_groups, bool)
+        or not isinstance(min_paired_groups, int)
+        or min_paired_groups < 5
+    ):
+        raise ValueError("min_paired_groups must be an integer >= 5")
 
     ref_arr = np.asarray(list(reference_scores), dtype=float)
-    n_items = ref_arr.size
+    n_items = int(ref_arr.size)
     expected_envs = sorted(set(envelope.perturbation_env_ids))
+
+    if group_ids is not None and len(group_ids) != n_items:
+        raise ValueError("group_ids length must match reference_scores length")
 
     missing_cells = 0
     drift_events: List[str] = []
 
     if n_items == 0 or not np.all(np.isfinite(ref_arr)):
         missing_cells += 1
+        drift_events.append("invalid_or_empty_reference_scores")
 
     if not expected_envs:
         drift_events.append("no_registered_perturbation_environments")
+
+    expected_env_set = set(expected_envs)
+    for raw_env in sorted(perturbation_scores_by_env.keys()):
+        if str(raw_env) not in expected_env_set:
+            drift_events.append(f"unregistered_perturbation_env:{raw_env}")
 
     aligned_pert: Dict[str, np.ndarray] = {}
     for env_id in expected_envs:
@@ -176,11 +243,40 @@ def evaluate_simultaneous_perturbation_certificate(
                     f"model_version_drift:{env_id}:expected={envelope.model_version},observed={obs_ver}"
                 )
 
+    g_lists: List[np.ndarray] = []
+    if n_items > 0:
+        if group_ids is None:
+            g_lists = [np.array([i], dtype=int) for i in range(n_items)]
+        else:
+            if any(
+                g is None or (isinstance(g, float) and not math.isfinite(g))
+                for g in group_ids
+            ):
+                raise ValueError("group_ids cannot contain None or non-finite values")
+            buckets: Dict[str, List[int]] = {}
+            for idx, g in enumerate(group_ids):
+                buckets.setdefault(str(g), []).append(idx)
+            g_lists = [np.array(buckets[k], dtype=int) for k in sorted(buckets)]
+        n_g = len(g_lists)
+        if n_g < min_paired_groups:
+            drift_events.append(
+                f"insufficient_paired_groups:n_groups={n_g}<min_paired_groups={min_paired_groups}"
+            )
+    else:
+        n_g = 0
+
     if missing_cells > 0 or drift_events:
+        reason_text = (
+            "; ".join(drift_events)
+            if drift_events
+            else f"{missing_cells} missing environment(s)"
+        )
         return PromptStabilityCertificate(
-            experimental=True,
+            experimental=False,
             envelope=envelope,
             status="INVALID/OUT_OF_ENVELOPE",
+            alpha=float(alpha),
+            n_items=n_items,
             reference_mean=(
                 float(np.mean(ref_arr))
                 if n_items > 0 and np.all(np.isfinite(ref_arr))
@@ -188,79 +284,194 @@ def evaluate_simultaneous_perturbation_certificate(
             ),
             d_stability_estimate=None,
             d_stability_upper_95_sim=None,
-            epsilon_stability=epsilon_stability,
+            epsilon_stability=float(epsilon_stability),
             missing_cells_count=missing_cells,
             drift_events=drift_events,
+            diagnostic_note=f"INVALID/OUT_OF_ENVELOPE: failed closed ({reason_text}).",
         )
 
+    sign = 1.0 if maximize else -1.0
     ref_mean = float(np.mean(ref_arr))
-    drops = {
-        e: float(ref_mean - float(np.mean(aligned_pert[e]))) for e in expected_envs
-    }
-    d_est = float(max(drops.values()))
+    n_envs = len(expected_envs)
 
-    # Paired item-group bootstrap for simultaneous studentized maximum pivot
-    if group_ids is None:
-        g_lists = [np.array([i], dtype=int) for i in range(n_items)]
+    # Oriented adverse drop matrix: positive values indicate degradation under perturbation.
+    drop_mat = np.column_stack(
+        [sign * (ref_arr - aligned_pert[e]) for e in expected_envs]
+    )
+    d_vec = np.mean(drop_mat, axis=0)
+    drops = {e: float(d_vec[i]) for i, e in enumerate(expected_envs)}
+    d_est = float(np.max(d_vec))
+
+    # Exact cluster-robust analytical SE for ratio mean sum(S_g) / sum(m_g)
+    cluster_sizes = np.array([len(idxs) for idxs in g_lists], dtype=float)
+    cluster_sums = np.vstack([np.sum(drop_mat[idxs, :], axis=0) for idxs in g_lists])
+    residuals = cluster_sums - cluster_sizes[:, None] * d_vec[None, :]
+    se_obs = np.sqrt(
+        (float(n_g) / float(n_g - 1))
+        * np.sum(residuals**2, axis=0)
+        / (float(n_items) ** 2)
+    )
+
+    if bounded_unit_interval is None:
+        is_bounded_unit = bool(
+            np.all((ref_arr >= -1e-12) & (ref_arr <= 1.0 + 1e-12))
+            and all(
+                np.all((aligned_pert[e] >= -1e-12) & (aligned_pert[e] <= 1.0 + 1e-12))
+                for e in expected_envs
+            )
+        )
     else:
-        if len(group_ids) != n_items:
-            raise ValueError("group_ids length must match reference_scores length")
-        buckets: Dict[str, List[int]] = {}
-        for idx, g in enumerate(group_ids):
-            buckets.setdefault(str(g), []).append(idx)
-        g_lists = [np.array(v, dtype=int) for v in buckets.values()]
-
-    rng = np.random.default_rng(seed)
-    boot_drops = np.zeros((n_bootstrap, len(expected_envs)), dtype=float)
-    n_g = len(g_lists)
-    for b in range(n_bootstrap):
-        picks = np.concatenate([g_lists[i] for i in rng.integers(0, n_g, size=n_g)])
-        r_b = float(np.mean(ref_arr[picks]))
-        for e_i, e_id in enumerate(expected_envs):
-            boot_drops[b, e_i] = r_b - float(np.mean(aligned_pert[e_id][picks]))
-
-    se_vec = np.std(boot_drops, axis=0, ddof=1)
-    q_alpha: float = 1.96
-    if np.all(se_vec < 1e-12):
-        u95_sim = d_est
-    else:
-        se_safe = np.maximum(se_vec, 1e-12)
-        d_vec = np.array([drops[e] for e in expected_envs], dtype=float)
-        t_max = np.max((boot_drops - d_vec[None, :]) / se_safe[None, :], axis=1)
-        q_alpha = float(np.percentile(t_max, 100.0 * (1.0 - alpha)))
-        u95_sim = float(np.max(d_vec + q_alpha * se_vec))
+        is_bounded_unit = bool(bounded_unit_interval)
 
     per_env_drops = {e: float(drops[e]) for e in expected_envs}
-    per_env_se = {e: float(se_vec[i]) for i, e in enumerate(expected_envs)}
+    per_env_se = {e: float(se_obs[i]) for i, e in enumerate(expected_envs)}
     worst_env_id = max(expected_envs, key=lambda e: drops[e])
     repeat_envs = [e for e in expected_envs if "repeat" in e.lower()]
     repeat_noise_se: Optional[float] = (
         float(max(per_env_se[e] for e in repeat_envs)) if repeat_envs else None
     )
 
-    passes = bool(u95_sim < epsilon_stability - 1e-12)
+    zero_var_mask = se_obs <= 1e-12
+    if (
+        not is_bounded_unit
+        and np.any(zero_var_mask)
+        and d_est < float(epsilon_stability)
+    ):
+        zero_envs = [expected_envs[i] for i in range(n_envs) if zero_var_mask[i]]
+        z_events = [f"zero_variance_unbounded_metric:{e}" for e in zero_envs]
+        return PromptStabilityCertificate(
+            experimental=False,
+            envelope=envelope,
+            status="INVALID/OUT_OF_ENVELOPE",
+            alpha=float(alpha),
+            n_items=n_items,
+            reference_mean=ref_mean,
+            d_stability_estimate=d_est,
+            d_stability_upper_95_sim=None,
+            epsilon_stability=float(epsilon_stability),
+            missing_cells_count=0,
+            drift_events=z_events,
+            worst_env_id=worst_env_id,
+            per_env_drops=per_env_drops,
+            per_env_se=per_env_se,
+            repeat_noise_se=repeat_noise_se,
+            recommended_min_n=None,
+            diagnostic_note=(
+                "INVALID/OUT_OF_ENVELOPE: zero paired variance on unbounded metric "
+                f"for environment(s) {', '.join(zero_envs)}; cannot certify stability "
+                "without finite-sample scale bounds."
+            ),
+        )
+
+    cp_floor_rate = 1.0 - (float(alpha) / float(n_envs)) ** (1.0 / float(n_g))
+    per_env_upper = np.empty(n_envs, dtype=float)
+    env_used_cp_floor = np.zeros(n_envs, dtype=bool)
+    for i in range(n_envs):
+        if zero_var_mask[i]:
+            if is_bounded_unit:
+                per_env_upper[i] = float(
+                    min(1.0, d_vec[i] + max(0.0, 1.0 - d_vec[i]) * cp_floor_rate)
+                )
+                env_used_cp_floor[i] = True
+            else:
+                per_env_upper[i] = float(d_vec[i])
+
+    # Paired item-cluster studentized bootstrap-t across active (non-zero-SE) environments
+    active_indices = np.where(~zero_var_mask)[0]
+    q_alpha: float = 0.0
+    if active_indices.size > 0:
+        rng = np.random.default_rng(seed)
+        act_sums = cluster_sums[:, active_indices]  # (n_g, n_act)
+        act_d = d_vec[active_indices]  # (n_act,)
+        act_se_obs = se_obs[active_indices]  # (n_act,)
+        n_act = int(active_indices.size)
+
+        t_max = np.empty(n_bootstrap, dtype=float)
+        zero_boot_counts = np.zeros(n_act, dtype=int)
+        chunk_size = max(1, min(n_bootstrap, 2_000_000 // max(1, n_g * n_act)))
+        scale_factor = float(n_g) / float(n_g - 1)
+
+        for start in range(0, n_bootstrap, chunk_size):
+            end = min(n_bootstrap, start + chunk_size)
+            b_len = end - start
+            picks = rng.integers(0, n_g, size=(b_len, n_g))
+            b_sizes = cluster_sizes[picks]
+            b_total_n = np.sum(b_sizes, axis=1, keepdims=True)
+            b_sums = act_sums[picks]
+            b_means = np.sum(b_sums, axis=1) / b_total_n
+            b_resid = b_sums - b_sizes[:, :, None] * b_means[:, None, :]
+            b_var = scale_factor * np.sum(b_resid**2, axis=1) / (b_total_n**2)
+            b_se = np.sqrt(np.maximum(b_var, 0.0))
+
+            is_zero_b = b_se <= 1e-12
+            zero_boot_counts += np.sum(is_zero_b, axis=0)
+
+            num = act_d[None, :] - b_means
+            se_b_safe = np.where(is_zero_b, act_se_obs[None, :], b_se)
+            t_mat = np.where(
+                is_zero_b & (np.abs(num) <= 1e-12),
+                0.0,
+                num / se_b_safe,
+            )
+            t_max[start:end] = np.max(t_mat, axis=1)
+
+        # Allocate simultaneous error budget across zero-SE envs (n_zero * alpha / n_envs)
+        # and the correlated active block (n_act * alpha / n_envs) so total FWER <= alpha.
+        alpha_active = float(alpha) * (float(n_act) / float(n_envs))
+        q_alpha = max(0.0, float(np.percentile(t_max, 100.0 * (1.0 - alpha_active))))
+        for local_j, global_i in enumerate(active_indices):
+            boot_upper = float(d_vec[global_i] + q_alpha * se_obs[global_i])
+            zero_frac = float(zero_boot_counts[local_j]) / float(n_bootstrap)
+            if is_bounded_unit and zero_frac >= 0.01:
+                cp_upper = float(
+                    min(
+                        1.0,
+                        d_vec[global_i]
+                        + max(0.0, 1.0 - d_vec[global_i]) * cp_floor_rate,
+                    )
+                )
+                if cp_upper > boot_upper:
+                    per_env_upper[global_i] = cp_upper
+                    env_used_cp_floor[global_i] = True
+                else:
+                    per_env_upper[global_i] = boot_upper
+            else:
+                per_env_upper[global_i] = boot_upper
+
+    u95_sim = float(np.max(per_env_upper))
+    passes = bool(math.isfinite(u95_sim) and u95_sim < float(epsilon_stability) - 1e-12)
     recommended_min_n: Optional[int] = None
-    diagnostic_note: Optional[str] = None
+    drop_str = f"{d_est * 100.0:.2f} pp" if is_bounded_unit else f"{d_est:.4f}"
+    eps_str = (
+        f"{epsilon_stability * 100.0:.2f} pp"
+        if is_bounded_unit
+        else f"{epsilon_stability:.4f}"
+    )
+
     if not passes:
-        if d_est >= epsilon_stability:
+        if d_est >= float(epsilon_stability):
             diagnostic_note = (
                 f"Genuine perturbation drop: worst environment {worst_env_id!r} dropped "
-                f"{d_est * 100.0:.2f} pp (>= epsilon {epsilon_stability * 100.0:.2f} pp)."
+                f"{drop_str} (>= epsilon {eps_str})."
             )
         else:
-            # Point drop is below epsilon, but simultaneous CI width crossed epsilon
-            binding_idx = int(
-                np.argmax(
-                    np.array([drops[e] for e in expected_envs], dtype=float)
-                    + q_alpha * se_vec
-                )
-            )
+            binding_idx = int(np.argmax(per_env_upper))
             binding_env = expected_envs[binding_idx]
-            binding_se = float(se_vec[binding_idx])
-            headroom = max(
-                1e-4, epsilon_stability - max(0.0, float(drops[binding_env]))
-            )
-            if binding_se > 1e-9:
+            binding_se = float(se_obs[binding_idx])
+            d_bind = float(d_vec[binding_idx])
+            headroom = max(1e-4, float(epsilon_stability) - max(0.0, d_bind))
+            if env_used_cp_floor[binding_idx] and is_bounded_unit:
+                h_cp = (float(epsilon_stability) - d_bind) / max(1e-9, 1.0 - d_bind)
+                if 0.0 < h_cp < 1.0:
+                    est_groups = int(
+                        math.ceil(
+                            math.log(float(alpha) / float(n_envs))
+                            / math.log(1.0 - h_cp)
+                        )
+                    )
+                    est_n = int(math.ceil(est_groups * (float(n_items) / float(n_g))))
+                    recommended_min_n = min(max(n_items + 1, est_n), 50_000)
+            elif binding_se > 1e-9 and q_alpha > 0.0:
                 est_n = int(np.ceil(n_items * ((q_alpha * binding_se) / headroom) ** 2))
                 recommended_min_n = min(max(n_items + 1, est_n), 50_000)
             rep_note = (
@@ -274,24 +485,32 @@ def evaluate_simultaneous_perturbation_certificate(
                 else ""
             )
             diagnostic_note = (
-                f"Precision-limited FAIL: worst point drop is only {d_est * 100.0:.2f} pp "
-                f"(< epsilon {epsilon_stability * 100.0:.2f} pp), but simultaneous upper bound "
+                f"Precision-limited FAIL: worst point drop is only {drop_str} "
+                f"(< epsilon {eps_str}), but simultaneous upper bound "
                 f"U95_sim={u95_sim:.4f} on {binding_env!r} exceeded epsilon.{rep_note}{n_note}"
             )
-    elif repeat_noise_se is not None:
+    else:
+        rep_suffix = (
+            f" (repeat-pass noise SE={repeat_noise_se:.4f})"
+            if repeat_noise_se is not None
+            else ""
+        )
         diagnostic_note = (
-            f"Certified PASS: max drop {d_est * 100.0:.2f} pp, U95_sim={u95_sim:.4f} < "
-            f"{epsilon_stability:.4f} (repeat-pass noise SE={repeat_noise_se:.4f})."
+            f"Certified PASS: max drop {drop_str}, U95_sim={u95_sim:.4f} < "
+            f"{epsilon_stability:.4f} across {n_envs} perturbation env(s) "
+            f"on N={n_items} paired items{rep_suffix}."
         )
 
     return PromptStabilityCertificate(
-        experimental=True,
+        experimental=False,
         envelope=envelope,
         status="PASS" if passes else "FAIL",
+        alpha=float(alpha),
+        n_items=n_items,
         reference_mean=ref_mean,
         d_stability_estimate=d_est,
         d_stability_upper_95_sim=u95_sim,
-        epsilon_stability=epsilon_stability,
+        epsilon_stability=float(epsilon_stability),
         missing_cells_count=0,
         drift_events=[],
         worst_env_id=worst_env_id,
@@ -304,10 +523,11 @@ def evaluate_simultaneous_perturbation_certificate(
 
 
 class ExperimentalTwoStageSelector:
-    """Experimental opt-in two-stage prompt selector (screen -> multi-env simultaneous-LCB validation).
+    """Deprecated experimental opt-in two-stage prompt selector (screen -> multi-env validation).
 
-    Requires `experimental_opt_in=True` because the Real-v4 prospective promotion gate (`PASS_BOTH`)
-    was not met (`FAIL_BOTH`).
+    Deprecated in v2.1.0 and scheduled for removal in v3.0.0. Requires explicit
+    `experimental_opt_in=True`; validate selected prompts on untouched confirmation items
+    and certify perturbation stability via `evaluate_simultaneous_perturbation_certificate()`.
     """
 
     def __init__(
@@ -319,19 +539,31 @@ class ExperimentalTwoStageSelector:
         n_bootstrap: int = 200,
         seed: int = 20261118,
     ) -> None:
+        warnings.warn(
+            "ExperimentalTwoStageSelector is deprecated and scheduled for removal in v3.0.0; "
+            "use run_calibrated_attribution_audit() and "
+            "evaluate_simultaneous_perturbation_certificate() directly.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if not experimental_opt_in:
             raise ValueError(
                 "ExperimentalTwoStageSelector requires `experimental_opt_in=True`. "
-                "Prospective Real-v4 evaluation resulted in `FAIL_BOTH` (no statistically significant "
-                "equal-budget selection gain over balanced random / Bayesian optimization, and full "
-                "8-environment U95_sim=0.0433 >= 0.02), so this selector is not promoted as a default assurance."
+                "Experimental opt-in selector; validate on untouched confirmation items before deployment."
             )
         if not (1 <= max_candidates <= 8):
             raise ValueError("max_candidates must be in 1..8")
+        if not (
+            math.isfinite(float(alpha_validation))
+            and 0.0 < float(alpha_validation) < 0.5
+        ):
+            raise ValueError(
+                "alpha_validation must be a finite float strictly between 0 and 0.5"
+            )
         if n_bootstrap < 50:
             raise ValueError("n_bootstrap must be >= 50")
         self.max_candidates = max_candidates
-        self.alpha_validation = alpha_validation
+        self.alpha_validation = float(alpha_validation)
         self.n_bootstrap = n_bootstrap
         self.seed = seed
 
@@ -348,10 +580,14 @@ class ExperimentalTwoStageSelector:
         k = len(f_ids)
         sign = 1.0 if maximize else -1.0
 
-        run_means = {
-            int(rid): float(np.mean(np.asarray(list(scores), dtype=float)))
-            for rid, scores in sorted(screen_scores_by_run.items())
-        }
+        run_means: Dict[int, float] = {}
+        for rid, scores in sorted(screen_scores_by_run.items()):
+            arr = np.asarray(list(scores), dtype=float)
+            if arr.size == 0 or not np.all(np.isfinite(arr)):
+                raise ValueError(
+                    f"screen_scores_by_run[{rid}] must be a non-empty sequence of finite floats"
+                )
+            run_means[int(rid)] = float(np.mean(arr))
         if not run_means:
             raise ValueError("screen_scores_by_run cannot be empty")
 
@@ -460,15 +696,53 @@ class ExperimentalTwoStageSelector:
         sign = 1.0 if maximize else -1.0
         env_ids = sorted(validation_scores_by_env.keys())
         first_rid = candidates[0][0]
+        if first_rid not in validation_scores_by_env[env_ids[0]]:
+            raise ValueError(
+                f"Candidate run_id {first_rid} missing from validation environment {env_ids[0]!r}"
+            )
         n_items = len(validation_scores_by_env[env_ids[0]][first_rid])
+        if n_items == 0:
+            raise ValueError("Validation score sequences cannot be empty")
+
+        for e in env_ids:
+            for rid, _, _, _ in candidates:
+                if rid not in validation_scores_by_env[e]:
+                    raise ValueError(
+                        f"Candidate run_id {rid} missing from validation environment {e!r}"
+                    )
+                if len(validation_scores_by_env[e][rid]) != n_items:
+                    raise ValueError(
+                        f"Validation score length mismatch for env={e!r}, run_id={rid}: "
+                        f"expected {n_items}, got {len(validation_scores_by_env[e][rid])}"
+                    )
 
         if group_ids is None:
             g_lists = [np.array([i], dtype=int) for i in range(n_items)]
         else:
+            if len(group_ids) != n_items:
+                raise ValueError(
+                    f"group_ids length ({len(group_ids)}) must match validation score length ({n_items})"
+                )
+            if any(
+                g is None or (isinstance(g, float) and not math.isfinite(g))
+                for g in group_ids
+            ):
+                raise ValueError("group_ids cannot contain None or non-finite values")
             buckets: Dict[str, List[int]] = {}
             for idx, g in enumerate(group_ids):
                 buckets.setdefault(str(g), []).append(idx)
-            g_lists = [np.array(v, dtype=int) for v in buckets.values()]
+            g_lists = [np.array(buckets[k], dtype=int) for k in sorted(buckets)]
+
+        conf_mean: Optional[float] = None
+        has_conf = False
+        if confirmation_scores is not None:
+            conf_arr = np.asarray(list(confirmation_scores), dtype=float)
+            if conf_arr.size == 0 or not np.all(np.isfinite(conf_arr)):
+                raise ValueError(
+                    "confirmation_scores must be a non-empty sequence of finite floats"
+                )
+            conf_mean = float(np.mean(conf_arr))
+            has_conf = confirmation_envelope is not None
 
         rng = np.random.default_rng(self.seed)
         n_g = len(g_lists)
@@ -478,12 +752,17 @@ class ExperimentalTwoStageSelector:
         ]
 
         best_tuple: Optional[Tuple[float, float, int, Dict[str, int], str]] = None
+        skipped_non_finite: List[int] = []
         for rid, lvls, rule, _scr in candidates:
             env_arrs = {
                 e: sign
                 * np.asarray(list(validation_scores_by_env[e][rid]), dtype=float)
                 for e in env_ids
             }
+            if not all(np.all(np.isfinite(arr)) for arr in env_arrs.values()):
+                skipped_non_finite.append(int(rid))
+                continue
+
             env_means = np.array(
                 [float(np.mean(env_arrs[e])) for e in env_ids], dtype=float
             )
@@ -504,29 +783,40 @@ class ExperimentalTwoStageSelector:
                 q_low = float(np.percentile(t_min, 100.0 * self.alpha_validation))
                 lcb = float(np.min(env_means + q_low * se_vec))
 
+            if not (math.isfinite(lcb) and math.isfinite(worst_mean)):
+                skipped_non_finite.append(int(rid))
+                continue
+
             cand_key = (lcb, worst_mean, -int(rid), lvls, rule)
             if best_tuple is None or cand_key[:3] > best_tuple[:3]:
                 best_tuple = (lcb, worst_mean, -int(rid), lvls, rule)
 
-        assert best_tuple is not None
+        if best_tuple is None:
+            raise ValueError(
+                "All candidates have non-finite validation scores; cannot select a winner."
+            )
+
         win_lcb, win_worst, neg_rid, win_lvls, win_rule = best_tuple
         win_rid = -neg_rid
         reported_val_score = sign * win_worst
 
-        conf_mean: Optional[float] = None
-        has_conf = False
         notes = [
             f"Experimental opt-in two-stage selection (winner rule={win_rule}, validation LCB={sign * win_lcb:.4f}).",
-            "Prospective Real-v4 promotion gate (`PASS_BOTH`) was not met (`FAIL_BOTH`); no universal assurance is claimed.",
+            "Experimental opt-in selector; validate on untouched confirmation items before deployment.",
         ]
-        if confirmation_scores is not None:
-            conf_arr = np.asarray(list(confirmation_scores), dtype=float)
-            conf_mean = float(np.mean(conf_arr))
-            has_conf = confirmation_envelope is not None
+        if skipped_non_finite:
+            notes.append(
+                f"Skipped candidate run_id(s) with non-finite validation scores: {skipped_non_finite}."
+            )
 
         if stability_certificate is not None:
             eff_env = request_envelope or confirmation_envelope
-            val_res = stability_certificate.validate_request(
+            cert_for_report = (
+                stability_certificate
+                if stability_certificate.experimental
+                else stability_certificate.model_copy(update={"experimental": True})
+            )
+            val_res = cert_for_report.validate_request(
                 eff_env, has_confirmation_validation=has_conf, strict=False
             )
             if val_res.mismatch_reasons:
@@ -544,8 +834,8 @@ class ExperimentalTwoStageSelector:
                 confirmation_score=conf_mean,
                 can_display_passing_stability_badge=val_res.can_display_passing_stability_badge,
                 stability_badge_label=val_res.badge_label,
-                envelope=eff_env or stability_certificate.envelope,
-                certificate=stability_certificate,
+                envelope=eff_env or cert_for_report.envelope,
+                certificate=cert_for_report,
                 notes=notes,
             )
 

@@ -323,10 +323,13 @@ def test_cli_certify_and_verify_cert_fail_closed(tmp_path):
 
     rows = []
     for s in range(40):
+        group_idx = s // 2
+        # Small non-zero paired variation across the 20 groups (mean drops 0.002 & 0.005)
+        jitter = 0.0005 * ((group_idx % 4) - 1.5)
         rows.append(
             {
                 "sample_id": f"s_{s:03d}",
-                "group_id": f"g_{s // 2:02d}",
+                "group_id": f"g_{group_idx:02d}",
                 "env_id": "ref",
                 "score": 0.90,
                 "returned_model_version": "gemini-2.5-flash",
@@ -335,18 +338,18 @@ def test_cli_certify_and_verify_cert_fail_closed(tmp_path):
         rows.append(
             {
                 "sample_id": f"s_{s:03d}",
-                "group_id": f"g_{s // 2:02d}",
+                "group_id": f"g_{group_idx:02d}",
                 "env_id": "fmt_whitespace",
-                "score": 0.898,
+                "score": round(0.898 + jitter, 6),
                 "returned_model_version": "gemini-2.5-flash",
             }
         )
         rows.append(
             {
                 "sample_id": f"s_{s:03d}",
-                "group_id": f"g_{s // 2:02d}",
+                "group_id": f"g_{group_idx:02d}",
                 "env_id": "word_paraphrase_1",
-                "score": 0.895,
+                "score": round(0.895 - jitter, 6),
                 "returned_model_version": "gemini-2.5-flash",
             }
         )
