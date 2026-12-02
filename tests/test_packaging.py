@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import re
 import tomllib
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Dict, List
 import yaml
 
 import prompt_prism
+import prompt_prism._version as version_mod
 from prompt_prism._version import __version__ as leaf_version
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -36,6 +38,47 @@ def test_version_matches_pyproject_2_1_0():
     assert declared == "2.1.0"
     assert prompt_prism.__version__ == declared
     assert leaf_version == declared
+
+
+def test_resolve_version_prefers_pyproject_over_stale_metadata(monkeypatch):
+    source_version_file = (REPO_ROOT / "prompt_prism" / "_version.py").resolve()
+    monkeypatch.setattr(version_mod, "__file__", str(source_version_file))
+
+    class _StaleDistribution:
+        def locate_file(self, rel_path: str) -> Path:
+            assert rel_path == "prompt_prism/_version.py"
+            return source_version_file
+
+    monkeypatch.setattr(
+        importlib.metadata, "distribution", lambda _name: _StaleDistribution()
+    )
+    monkeypatch.setattr(importlib.metadata, "version", lambda _name: "2.0.0")
+
+    assert version_mod._resolve_version() == "2.1.0"
+
+
+def test_resolve_version_falls_back_to_installed_metadata_without_pyproject(
+    monkeypatch, tmp_path
+):
+    wheel_version_file = tmp_path / "site-packages" / "prompt_prism" / "_version.py"
+    with monkeypatch.context() as ctx:
+        ctx.setattr(version_mod, "__file__", str(wheel_version_file))
+        assert version_mod._version_from_pyproject() is None
+
+    version_path = Path(version_mod.__file__).resolve()
+
+    class _InstalledDistribution:
+        def locate_file(self, rel_path: str) -> Path:
+            assert rel_path == "prompt_prism/_version.py"
+            return version_path
+
+    monkeypatch.setattr(version_mod, "_version_from_pyproject", lambda: None)
+    monkeypatch.setattr(
+        importlib.metadata, "distribution", lambda _name: _InstalledDistribution()
+    )
+    monkeypatch.setattr(importlib.metadata, "version", lambda _name: "2.9.9")
+
+    assert version_mod._resolve_version() == "2.9.9"
 
 
 def test_py_typed_marker_and_package_data():

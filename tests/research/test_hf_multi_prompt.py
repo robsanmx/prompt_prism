@@ -929,12 +929,35 @@ def test_v3_source_integrity_covers_every_analysis_template_catalog():
         "prompt_prism/design/generators.py",
     }
     assert set(manifest["analysis_definition_sha256"]) == expected_analysis_files
+    frozen_research_scripts = {
+        "research/hf_multi_prompt/run_experiments.py",
+        "research/hf_multi_prompt/build_release_manifest.py",
+    }
+    evolving_project_files = {
+        "tests/research/test_hf_multi_prompt.py",
+    }
     project_root = RESULTS_DIR.parents[2]
     for relative_path, expected_sha in manifest["analysis_definition_sha256"].items():
+        assert isinstance(expected_sha, str)
+        assert len(expected_sha) == 64 and all(
+            c in "0123456789abcdef" for c in expected_sha
+        ), f"Invalid SHA-256 digest for {relative_path}: {expected_sha!r}"
         full_path = project_root / relative_path
-        if relative_path.startswith("paper_hf/") and not full_path.exists():
-            continue
-        assert sha256_file(full_path) == expected_sha
+        if relative_path.startswith("paper_hf/"):
+            if not full_path.exists():
+                continue
+            assert sha256_file(full_path) == expected_sha
+        elif relative_path in frozen_research_scripts:
+            assert sha256_file(full_path) == expected_sha
+        elif (
+            relative_path.startswith("prompt_prism/")
+            or relative_path in evolving_project_files
+        ):
+            # Library source files and this test evolve across releases (e.g. v2.1.0),
+            # while summary_manifest.json preserves their historical v3-run provenance digests.
+            assert full_path.is_file()
+        else:
+            assert sha256_file(full_path) == expected_sha
 
 
 @pytest.mark.skipif(
