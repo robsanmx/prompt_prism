@@ -269,3 +269,119 @@ def test_to_dataframe_surfaces_metadata():
         target_col="exact_match",
     )
     assert anova_res.r_squared > 0.9
+
+
+def test_callable_llm_single_invoke_on_internal_typeerror_and_none_return():
+    from prompt_prism.core.llm import CallableLLM as CoreCallableLLM
+    from prompt_prism.core.llm import LLMClient as CoreLLMClient
+    from prompt_prism.core.llm import LLMResponse as CoreLLMResponse
+    from prompt_prism.runner.client import CallableLLM as RunnerCallableLLM
+    from prompt_prism.runner.client import LLMClient as RunnerLLMClient
+    from prompt_prism.runner.client import LLMResponse as RunnerLLMResponse
+
+    assert CoreCallableLLM is RunnerCallableLLM
+    assert CoreLLMClient is RunnerLLMClient
+    assert CoreLLMResponse is RunnerLLMResponse
+    assert not hasattr(CoreLLMClient, "agenerate")
+
+    # Internal TypeError must NOT cause a duplicate invocation
+    calls = 0
+
+    def buggy_fn(prompt, temperature=0.0):
+        nonlocal calls
+        calls += 1
+        return None + 1  # type: ignore[operator]
+
+    client_buggy = CoreCallableLLM(buggy_fn)
+    resp_buggy = client_buggy.generate("hello", temperature=0.5, ignored_kwarg=123)
+    assert calls == 1
+    assert resp_buggy.error is not None
+    assert resp_buggy.content == ""
+
+    # Filtered kwargs forwarded cleanly when accepted
+    seen = {}
+
+    def kw_fn(prompt, temperature=0.0):
+        seen["prompt"] = prompt
+        seen["temperature"] = temperature
+        return "ok"
+
+    resp_kw = CoreCallableLLM(kw_fn).generate("hi", temperature=0.3, extra="drop")
+    assert resp_kw.content == "ok"
+    assert seen == {"prompt": "hi", "temperature": 0.3}
+
+    # None return handled cleanly as empty string (never "None")
+    resp_none = CoreCallableLLM(lambda p: None).generate("hi")
+    assert resp_none.error is None
+    assert resp_none.content == ""
+    assert resp_none.raw is None
+    assert resp_none.token_usage["estimated_tokens"] == 0
+
+
+def test_litellm_client_in_runner_with_default_timeout(monkeypatch):
+    import sys
+    import types
+
+    import pytest
+
+    from prompt_prism.runner import LiteLLMClient as RunnerPkgLiteLLM
+    from prompt_prism.runner.client import LiteLLMClient
+    from prompt_prism.testgen.loaders import LiteLLMClient as LoadersLiteLLM
+
+    assert LiteLLMClient is RunnerPkgLiteLLM
+    assert LiteLLMClient is LoadersLiteLLM
+
+    captured = {}
+
+    def _fake_completion(**kwargs):
+        captured.update(kwargs)
+        return {
+            "choices": [{"message": {"content": "hello world"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+        }
+
+    fake_litellm = types.ModuleType("litellm")
+    fake_litellm.completion = _fake_completion  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+
+    client = LiteLLMClient("gpt-4o-mini")
+    assert client.timeout == 60.0
+    resp = client.generate("Say hi")
+    assert resp.error is None
+    assert resp.content == "hello world"
+    assert resp.token_usage == {
+        "prompt_tokens": 5,
+        "completion_tokens": 2,
+        "total_tokens": 7,
+    }
+    assert captured["model"] == "gpt-4o-mini"
+    assert captured["timeout"] == 60.0
+    assert captured["messages"] == [{"role": "user", "content": "Say hi"}]
+
+    with pytest.raises(ValueError, match="timeout"):
+        LiteLLMClient("gpt-4o-mini", timeout=0.0)
+
+
+def test_version_module_and_lazy_evaluation_imports():
+    import subprocess
+    import sys
+
+    from prompt_prism import __version__ as root_version
+    from prompt_prism._version import __version__ as leaf_version
+
+    assert root_version == leaf_version == "2.1.0"
+
+    script = (
+        "import sys, prompt_prism, prompt_prism.evaluation; "
+        "assert 'prompt_prism.evaluation.deepeval_metrics' not in sys.modules; "
+        "assert 'prompt_prism.evaluation.judge_cache' not in sys.modules; "
+        "from prompt_prism.evaluation import CheckSpec, RESERVED_TEST_CASE_KEYS; "
+        "assert 'checks' in RESERVED_TEST_CASE_KEYS"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

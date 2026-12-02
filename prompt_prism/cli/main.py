@@ -21,7 +21,7 @@ from typing import Any, Dict, List, NoReturn, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from .. import __version__
+from .._version import __version__
 from ..analysis.anova import ANOVAEngine
 from ..analysis.diagnostics import (
     _normalize_id_collection,

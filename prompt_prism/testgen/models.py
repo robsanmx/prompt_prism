@@ -5,7 +5,6 @@ PromptPrism Test Set Schema, Content Hashing, Stratified Splitting, and Freezing
 from __future__ import annotations
 
 import json
-import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import (
@@ -21,95 +20,17 @@ from typing import (
     Union,
 )
 
-import jsonschema
 import numpy as np
 from pydantic import BaseModel, Field, model_validator
 
 from ..core.factors import Factor, FactorSet
-from ..core.models import _canonical_json_sha256
+from ..core.schema import CoverageSpec, canonical_json_sha256
+from ..evaluation.checks import RESERVED_TEST_CASE_KEYS, CheckKind, CheckSpec
 from ..template.composer import PromptTemplate
 
-RESERVED_TEST_CASE_KEYS: frozenset[str] = frozenset(
-    {
-        "id",
-        "target",
-        "checks",
-        "targets_factors",
-        "intended_factor",
-        "tagger_factors",
-        "tagger_agrees",
-        "kind",
-        "split",
-        "source",
-        "review",
-        "__prompt__",
-        "__run_id__",
-        "__sample_id__",
-        "__test_inputs__",
-    }
-)
-
-CheckKind = Literal[
-    "exact",
-    "regex",
-    "contains",
-    "not_contains",
-    "json_schema",
-    "custom",
-    "llm_judge",
-]
 ClauseRole = Literal["conditional_rule", "global_scaffold"]
 SplitName = Literal["discovery", "confirmation"]
 SplitSelector = Literal["discovery", "confirmation", "all"]
-
-
-class CheckSpec(BaseModel):
-    """Declarative scoring check attached to a TestCase."""
-
-    kind: CheckKind
-    value: Any = None
-    weight: float = Field(default=1.0, gt=0.0)
-    description: str = ""
-
-    @model_validator(mode="after")
-    def _validate_kind_and_value(self) -> CheckSpec:
-        if self.kind == "regex":
-            if not isinstance(self.value, str) or not self.value:
-                raise ValueError(
-                    "CheckSpec(kind='regex') requires a non-empty pattern string."
-                )
-            try:
-                re.compile(self.value)
-            except re.error as exc:
-                raise ValueError(
-                    f"Invalid regex pattern {self.value!r}: {exc}"
-                ) from exc
-        elif self.kind in ("contains", "not_contains", "llm_judge"):
-            if not isinstance(self.value, str) or not self.value.strip():
-                raise ValueError(
-                    f"CheckSpec(kind={self.kind!r}) requires a non-empty string value."
-                )
-        elif self.kind == "custom":
-            if not isinstance(self.value, str) or ":" not in self.value:
-                raise ValueError(
-                    "CheckSpec(kind='custom') requires a 'module.path:callable_name' string."
-                )
-            mod_part, fn_part = self.value.split(":", 1)
-            if not mod_part.strip() or not fn_part.strip():
-                raise ValueError(
-                    f"Invalid custom check reference {self.value!r}; expected 'module:callable'."
-                )
-        elif self.kind == "json_schema":
-            if not isinstance(self.value, dict):
-                raise ValueError(
-                    "CheckSpec(kind='json_schema') requires a JSON Schema dict."
-                )
-            validator_cls = jsonschema.validators.validator_for(self.value)
-            try:
-                validator_cls.check_schema(self.value)
-            except jsonschema.SchemaError as exc:
-                raise ValueError(f"Invalid JSON Schema: {exc.message}") from exc
-        return self
 
 
 def compute_case_id(
@@ -122,7 +43,7 @@ def compute_case_id(
         c.model_dump(mode="json") if isinstance(c, CheckSpec) else dict(c)
         for c in checks
     ]
-    digest = _canonical_json_sha256(
+    digest = canonical_json_sha256(
         {"inputs": inputs, "target": target, "checks": norm_checks}
     )
     return f"tc_{digest[:16]}"
@@ -232,7 +153,7 @@ def compute_cases_sha256(
         key=lambda c: (c.id, c.kind, c.intended_factor or "", c.split or "", c.review),
     )
     payload = [c.model_dump(mode="json") for c in ordered]
-    return _canonical_json_sha256(payload)
+    return canonical_json_sha256(payload)
 
 
 class TestSet:
@@ -290,7 +211,7 @@ class TestSet:
                 factors if isinstance(factors, FactorSet) else FactorSet(factors)
             )
 
-        factors_sha = _canonical_json_sha256(factor_set.to_dict()) if factor_set else ""
+        factors_sha = canonical_json_sha256(factor_set.to_dict()) if factor_set else ""
         template_sha = template.template_sha256() if template else ""
         id_to_name = {f.id: f.name for f in factor_set} if factor_set else {}
 
@@ -669,3 +590,72 @@ class TestSet:
             c.split for c in self.cases if c.id in id_set and c.split is not None
         }
         return "discovery" in splits_seen and "confirmation" in splits_seen
+
+    def split_sha256(self, split: SplitSelector = "confirmation") -> str:
+        """Return canonical-JSON SHA-256 over active cases in `split`.
+
+        Works on both draft and frozen TestSets. Defaults to ``"confirmation"``
+        so callers can pass the digest directly as ``dataset_partition_hash``
+        when certifying a held-out split.
+        """
+        selected = self.cases_for_split(split=split, include_rejected=False)
+        return compute_cases_sha256(selected, active_only=True)
+
+    def to_coverage_spec(
+        self,
+        split: SplitSelector = "discovery",
+        require_tag_agreement: bool = True,
+        *,
+        factor_ids: Optional[Sequence[str]] = None,
+        key_by: Literal["id", "name"] = "id",
+    ) -> CoverageSpec:
+        """Build a leaf ``CoverageSpec`` for ``split`` (works on draft and frozen sets)."""
+        selected = self.cases_for_split(split=split, include_rejected=False)
+        cov = self.coverage(
+            split=split,
+            factor_ids=factor_ids,
+            key_by=key_by,
+            require_tag_agreement=require_tag_agreement,
+        )
+        baseline_ids = self.baseline_sample_ids(split=split)
+        judge_frac = self.judge_scored_fraction(split=split)
+        split_digest = compute_cases_sha256(selected, active_only=True)
+        gen_model = self.manifest.generator.get("model_id")
+
+        norm_roles: Dict[str, str] = {}
+        for raw_k, role in self.manifest.factor_roles.items():
+            norm_roles[self._canonical_factor_key(raw_k, key_by=key_by)] = str(role)
+
+        return CoverageSpec(
+            coverage_map={k: sorted(v) for k, v in cov.items()},
+            baseline_sample_ids=sorted(baseline_ids) if baseline_ids else None,
+            factor_roles=norm_roles,
+            source=self.provenance,
+            split=split,
+            test_set_sha256=self.manifest.cases_sha256 or None,
+            split_sha256=split_digest,
+            judge_scored_fraction=judge_frac,
+            generator_model_id=str(gen_model) if gen_model else None,
+            factor_id_to_name=dict(self.manifest.factor_id_to_name),
+            metadata={
+                "is_frozen": self.is_frozen,
+                "key_by": key_by,
+                "require_tag_agreement": bool(require_tag_agreement),
+                "split_case_count": len(selected),
+            },
+        )
+
+
+__all__ = [
+    "RESERVED_TEST_CASE_KEYS",
+    "CheckKind",
+    "CheckSpec",
+    "ClauseRole",
+    "SplitName",
+    "SplitSelector",
+    "TestCase",
+    "TestSet",
+    "TestSetManifest",
+    "compute_case_id",
+    "compute_cases_sha256",
+]

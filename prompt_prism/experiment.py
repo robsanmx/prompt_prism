@@ -10,6 +10,7 @@ from typing import Any, Callable, Collection, Dict, Mapping, Optional, Sequence,
 import pandas as pd
 
 from .core.factors import Factor, FactorSet
+from .core.llm import LLMClient
 from .core.models import (
     DesignMatrix,
     ExperimentResults,
@@ -22,7 +23,6 @@ from .design.recommender import recommend_design
 from .evaluation.evaluator import Evaluator
 from .evaluation.metrics import ExactMatch, F1Score, Metric
 from .reporting.reporter import AnalysisReport
-from .runner.client import LLMClient
 from .runner.runner import ExperimentRunner
 from .template.composer import PromptComposer, PromptTemplate
 from .testgen.models import SplitSelector, TestSet

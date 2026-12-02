@@ -10,7 +10,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
-from .client import LLMResponse
+from ..core.llm import LLMResponse
 
 
 class ResponseCache:

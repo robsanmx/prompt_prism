@@ -12,7 +12,8 @@ from jinja2 import meta as jinja2_meta
 from pydantic import BaseModel, Field
 
 from ..core.factors import Factor, FactorSet
-from ..core.models import RunConfig, _canonical_json_sha256
+from ..core.models import RunConfig
+from ..core.schema import canonical_json_sha256
 
 
 def _extract_template_variables(raw_text: str) -> Set[str]:
@@ -284,7 +285,7 @@ class PromptTemplate:
 
     def template_sha256(self) -> str:
         """Compute canonical-JSON SHA-256 hash of this PromptTemplate."""
-        return _canonical_json_sha256(self.to_dict())
+        return canonical_json_sha256(self.to_dict())
 
     def required_data_variables(
         self,

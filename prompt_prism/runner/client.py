@@ -1,101 +1,21 @@
 """
-LLM Client Interface, Adapters (Callable, Mock, OpenAI, Anthropic, Vertex, LiteLLM).
+LLM client adapters (MockLLM, LiteLLMClient) and core LLMClient re-exports.
 """
 
 from __future__ import annotations
 
-import asyncio
+import math
 import time
 from typing import Any, Callable, Dict, List, Optional, Union
 
-from pydantic import BaseModel, Field
-
-
-class LLMResponse(BaseModel):
-    """Structured response from an LLM call."""
-
-    content: str
-    raw: Any = None
-    latency_ms: float = 0.0
-    token_usage: Dict[str, int] = Field(default_factory=dict)
-    error: Optional[str] = None
-    metadata: Dict[str, Any] = Field(default_factory=dict)
-
-
-class LLMClient:
-    """Abstract base class for LLM clients."""
-
-    model_id: Optional[str] = None
-
-    def generate(
-        self, prompt: Union[str, List[Dict[str, str]]], **kwargs: Any
-    ) -> LLMResponse:
-        """Synchronously generate a response for the given prompt."""
-        raise NotImplementedError
-
-    async def agenerate(
-        self, prompt: Union[str, List[Dict[str, str]]], **kwargs: Any
-    ) -> LLMResponse:
-        """Asynchronously generate a response."""
-        # Default async fallback runs sync in executor
-        return await asyncio.to_thread(self.generate, prompt, **kwargs)
-
-
-class CallableLLM(LLMClient):
-    """
-    Wraps any arbitrary Python callable: fn(prompt, **kwargs) -> str or Any.
-    Enables instant integration with ANY project, model provider, or custom pipeline.
-    """
-
-    def __init__(
-        self,
-        fn: Callable[..., Any],
-        *,
-        model_id: Optional[str] = None,
-    ):
-        self.fn = fn
-        self.model_id = (
-            model_id if model_id is not None else getattr(fn, "model_id", None)
-        )
-
-    def generate(
-        self, prompt: Union[str, List[Dict[str, str]]], **kwargs: Any
-    ) -> LLMResponse:
-        start_t = time.perf_counter()
-        try:
-            try:
-                res = self.fn(prompt, **kwargs)
-            except TypeError:
-                res = self.fn(prompt)
-
-            elapsed_ms = (time.perf_counter() - start_t) * 1000.0
-
-            if isinstance(res, LLMResponse):
-                if res.latency_ms == 0.0:
-                    res.latency_ms = elapsed_ms
-                return res
-
-            content = res if isinstance(res, str) else str(res)
-            return LLMResponse(
-                content=content,
-                raw=res,
-                latency_ms=elapsed_ms,
-                token_usage={"estimated_tokens": max(1, len(content) // 4)},
-            )
-        except Exception as e:
-            elapsed_ms = (time.perf_counter() - start_t) * 1000.0
-            return LLMResponse(
-                content="",
-                raw=None,
-                latency_ms=elapsed_ms,
-                error=str(e),
-            )
+from ..core.llm import CallableLLM, LLMClient, LLMResponse
 
 
 class MockLLM(LLMClient):
-    """
-    Mock LLM simulator for testing and validation.
-    Can simulate ground-truth factor effects, response templates, and realistic noise.
+    """Deterministic mock LLM client for offline testing and validation.
+
+    Returns ``default_response`` or delegates to ``response_generator(prompt, kwargs)``
+    after an optional ``latency_ms`` delay.
     """
 
     def __init__(
@@ -138,3 +58,134 @@ class MockLLM(LLMClient):
                 "total_tokens": 70,
             },
         )
+
+
+class LiteLLMClient(LLMClient):
+    """LLMClient backed by LiteLLM (``prompt-prism[cloud]`` optional extra)."""
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        temperature: float = 0.0,
+        max_tokens: Optional[int] = None,
+        timeout: Optional[float] = 60.0,
+        extra_kwargs: Optional[Dict[str, Any]] = None,
+    ):
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("LiteLLMClient requires a non-empty model string.")
+        if timeout is not None:
+            timeout_val = float(timeout)
+            if not math.isfinite(timeout_val) or timeout_val <= 0.0:
+                raise ValueError(
+                    f"LiteLLMClient timeout must be a finite positive number, got {timeout!r}."
+                )
+        else:
+            timeout_val = None
+        try:
+            import litellm  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError(
+                "Using --model requires the optional 'cloud' dependency (litellm). "
+                "Install it with: pip install 'prompt-prism[cloud]' "
+                "(or pass --client module:callable instead)."
+            ) from exc
+
+        self._litellm = litellm
+        self.model_id = model.strip()
+        self.temperature = float(temperature)
+        self.max_tokens = max_tokens
+        self.timeout: Optional[float] = timeout_val
+        self.extra_kwargs = dict(extra_kwargs or {})
+
+    def generate(
+        self, prompt: Union[str, List[Dict[str, str]]], **kwargs: Any
+    ) -> LLMResponse:
+        start_t = time.perf_counter()
+        messages: List[Dict[str, str]] = (
+            prompt
+            if isinstance(prompt, list)
+            else [{"role": "user", "content": str(prompt)}]
+        )
+        call_kwargs: Dict[str, Any] = {
+            "model": self.model_id,
+            "messages": messages,
+            "temperature": self.temperature,
+        }
+        if self.timeout is not None:
+            call_kwargs["timeout"] = self.timeout
+        if self.max_tokens is not None:
+            call_kwargs["max_tokens"] = self.max_tokens
+        call_kwargs.update(self.extra_kwargs)
+        call_kwargs.update(kwargs)
+
+        try:
+            resp = self._litellm.completion(**call_kwargs)
+            elapsed_ms = (time.perf_counter() - start_t) * 1000.0
+            content = self._extract_content(resp)
+            usage = self._extract_usage(resp)
+            return LLMResponse(
+                content=content,
+                raw=resp,
+                latency_ms=elapsed_ms,
+                token_usage=usage,
+            )
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - start_t) * 1000.0
+            return LLMResponse(
+                content="",
+                raw=None,
+                latency_ms=elapsed_ms,
+                error=str(exc),
+            )
+
+    @staticmethod
+    def _extract_content(resp: Any) -> str:
+        choices = (
+            resp.get("choices")
+            if isinstance(resp, dict)
+            else getattr(resp, "choices", None)
+        )
+        if not choices:
+            return ""
+        first = choices[0]
+        msg = (
+            first.get("message")
+            if isinstance(first, dict)
+            else getattr(first, "message", None)
+        )
+        if msg is None:
+            return ""
+        text = (
+            msg.get("content")
+            if isinstance(msg, dict)
+            else getattr(msg, "content", None)
+        )
+        return "" if text is None else str(text)
+
+    @staticmethod
+    def _extract_usage(resp: Any) -> Dict[str, int]:
+        usage = (
+            resp.get("usage")
+            if isinstance(resp, dict)
+            else getattr(resp, "usage", None)
+        )
+        if usage is None:
+            return {}
+        out: Dict[str, int] = {}
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            val = (
+                usage.get(key) if isinstance(usage, dict) else getattr(usage, key, None)
+            )
+            if isinstance(val, int) and not isinstance(val, bool):
+                out[key] = val
+        return out
+
+
+__all__ = [
+    "LLMResponse",
+    "LLMClient",
+    "CallableLLM",
+    "MockLLM",
+    "LiteLLMClient",
+]

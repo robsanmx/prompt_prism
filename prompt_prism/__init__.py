@@ -7,6 +7,7 @@ contrast-specific item-clustered inference, TOST token-bloat pruning, and
 fail-closed operating-envelope stability certificates.
 """
 
+from ._version import __version__
 from .analysis.anova import ANOVAEngine, ANOVAResult, ANOVARow
 from .analysis.diagnostics import (
     PRUNING_VERDICTS,
@@ -25,6 +26,7 @@ from .analysis.selection import (
     evaluate_simultaneous_perturbation_certificate,
 )
 from .core.factors import Factor, FactorSet, FactorType, Level
+from .core.llm import CallableLLM, LLMClient, LLMResponse
 from .core.models import (
     DesignMatrix,
     EnvelopeValidationResult,
@@ -45,6 +47,7 @@ from .design.generators import (
 )
 from .design.recommender import recommend_design
 from .evaluation.check_suite import CheckSuiteMetric
+from .evaluation.checks import RESERVED_TEST_CASE_KEYS, CheckSpec
 from .evaluation.evaluator import Evaluator
 from .evaluation.metrics import (
     CustomMetric,
@@ -59,13 +62,11 @@ from .evaluation.metrics import (
 from .experiment import Experiment
 from .reporting.reporter import AnalysisReport
 from .runner.cache import ResponseCache
-from .runner.client import CallableLLM, LLMClient, LLMResponse, MockLLM
+from .runner.client import MockLLM
 from .runner.runner import ExperimentRunner
 from .template.composer import PromptComposer, PromptSection, PromptTemplate
 from .testgen.generator import TestSetGenerator
 from .testgen.models import (
-    RESERVED_TEST_CASE_KEYS,
-    CheckSpec,
     TestCase,
     TestSet,
     TestSetManifest,
@@ -77,9 +78,8 @@ from .visualization.plots import (
     plot_pareto_effects,
 )
 
-__version__ = "2.0.0"
-
 __all__ = [
+    "__version__",
     # Core & v2.0 Envelope / Certificate Contracts
     "Factor",
     "Level",
