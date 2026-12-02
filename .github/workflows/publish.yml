@@ -39,12 +39,105 @@ jobs:
       - name: Verify package metadata and README rendering
         run: twine check --strict dist/*
 
-      - name: Smoke test built wheel
+      - name: Install built wheel into isolated core-only venv
         run: |
           python -m venv /tmp/wheel-test
+          /tmp/wheel-test/bin/pip install --upgrade pip
           /tmp/wheel-test/bin/pip install dist/*.whl
+
+      - name: Verify release tag matches installed wheel version
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cd /tmp/wheel-test
+          /tmp/wheel-test/bin/python - <<'PY'
+          import os
+          import prompt_prism
+
+          expected = f"v{prompt_prism.__version__}"
+          actual = os.environ["RELEASE_TAG"]
+          assert actual == expected, (
+              f"Release tag {actual!r} does not match installed version {expected!r}"
+          )
+          print(f"Verified release tag matches installed version: {actual}")
+          PY
+
+      - name: Smoke test built wheel (CLI, import purity, Experiment + diagnose)
+        run: |
+          cd /tmp/wheel-test
           /tmp/wheel-test/bin/prism --version
-          /tmp/wheel-test/bin/python -c "import prompt_prism; print(prompt_prism.__version__)"
+          /tmp/wheel-test/bin/prism design --factors 5 --plan "2(5-1)V"
+          /tmp/wheel-test/bin/python - <<'PY'
+          import importlib.util
+          import pathlib
+          import sys
+          import prompt_prism
+          from prompt_prism import ExactMatch, Experiment, Factor
+
+          pkg_dir = pathlib.Path(prompt_prism.__file__).resolve().parent
+          assert str(pkg_dir).startswith("/tmp/wheel-test"), (
+              f"Expected wheel import from /tmp/wheel-test, got {pkg_dir}"
+          )
+          assert (pkg_dir / "py.typed").is_file(), (
+              "PEP 561 py.typed missing from installed wheel"
+          )
+          for pkg in ("matplotlib", "statsmodels", "deepeval", "litellm", "tabulate"):
+              assert importlib.util.find_spec(pkg) is None, (
+                  f"{pkg} must not be installed in core wheel venv"
+              )
+          assert "matplotlib" not in sys.modules and "statsmodels" not in sys.modules
+
+          factors = [
+              Factor(id="A", name="System Role", levels=["", "Be concise."]),
+              Factor(id="B", name="Format Rule", levels=["", "Answer YES."]),
+          ]
+          exp = Experiment.from_factors(
+              factors=factors,
+              metrics=[ExactMatch()],
+              target_metric="exact_match",
+              data_template="Question: {{ question }}",
+          )
+          dataset = [
+              {"id": f"q{i}", "question": f"Item {i}", "target": "YES"}
+              for i in range(6)
+          ]
+          exp.run(
+              dataset=dataset,
+              client=lambda prompt: "YES" if "Answer YES." in prompt else "NO",
+              max_workers=1,
+          )
+          audit = exp.diagnose(target_metric="exact_match")
+          assert len(audit.factors) == 2
+          assert any(f.factor_id == "B" and f.effect_delta > 0.5 for f in audit.factors)
+          print(f"Core wheel smoke test passed for prompt-prism {prompt_prism.__version__}")
+          PY
+
+      - name: Run core unit tests against installed wheel
+        run: |
+          /tmp/wheel-test/bin/pip install pytest
+          REPO_ROOT="$PWD"
+          cd /tmp/wheel-test
+          /tmp/wheel-test/bin/pytest -c /dev/null \
+            "$REPO_ROOT/tests/test_factors.py" \
+            "$REPO_ROOT/tests/test_design_generators.py" \
+            "$REPO_ROOT/tests/test_design_properties.py" \
+            "$REPO_ROOT/tests/test_aliasing.py" \
+            "$REPO_ROOT/tests/test_template_composer.py" \
+            "$REPO_ROOT/tests/test_runner_and_cache.py" \
+            "$REPO_ROOT/tests/test_judge_cache.py" \
+            "$REPO_ROOT/tests/test_metrics.py" \
+            "$REPO_ROOT/tests/test_coverage_gate.py" \
+            "$REPO_ROOT/tests/test_selection_and_stability.py" \
+            "$REPO_ROOT/tests/test_stability_upgrades.py" \
+            "$REPO_ROOT/tests/test_planted_rule_acceptance.py" \
+            "$REPO_ROOT/tests/test_testgen_models_and_scoring.py" \
+            "$REPO_ROOT/tests/test_testgen_generator.py" \
+            "$REPO_ROOT/tests/test_testgen_cli.py" \
+            "$REPO_ROOT/tests/test_schema_migration.py" \
+            "$REPO_ROOT/tests/test_packaging.py" \
+            -k "not test_to_dataframe_surfaces_metadata and not test_existing_strategies_remain_backward_compatible_and_default_to_predicted and not test_evidence_states_distinguish_predicted_confirmation_validated_and_stability_certified and not test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix" \
+            -v
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

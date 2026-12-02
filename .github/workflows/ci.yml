@@ -7,8 +7,74 @@ on:
     branches: [ main ]
 
 jobs:
-  test:
-    name: Test (Python ${{ matrix.python-version }})
+  core-minimal:
+    name: Core Minimal (Python 3.12, no optional extras)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install core and dev dependencies only
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install -e ".[dev]"
+
+      - name: Verify core import purity (no matplotlib/statsmodels/tabulate)
+        run: |
+          python - <<'PY'
+          import importlib.util
+          import sys
+          import prompt_prism
+
+          for pkg in ("matplotlib", "statsmodels", "deepeval", "litellm", "tabulate"):
+              assert importlib.util.find_spec(pkg) is None, (
+                  f"{pkg} must not be installed in core-minimal"
+              )
+          assert "matplotlib" not in sys.modules and "statsmodels" not in sys.modules
+          PY
+
+      - name: Check code formatting (Black & isort)
+        run: |
+          black --check prompt_prism tests examples
+          isort --check prompt_prism tests examples
+
+      - name: Lint with Pyflakes & Flake8
+        run: |
+          pyflakes prompt_prism tests examples
+          flake8 prompt_prism tests examples
+
+      - name: Run core unit tests without optional extras
+        run: |
+          pytest \
+            tests/test_factors.py \
+            tests/test_design_generators.py \
+            tests/test_design_properties.py \
+            tests/test_aliasing.py \
+            tests/test_template_composer.py \
+            tests/test_runner_and_cache.py \
+            tests/test_judge_cache.py \
+            tests/test_metrics.py \
+            tests/test_coverage_gate.py \
+            tests/test_selection_and_stability.py \
+            tests/test_stability_upgrades.py \
+            tests/test_planted_rule_acceptance.py \
+            tests/test_testgen_models_and_scoring.py \
+            tests/test_testgen_generator.py \
+            tests/test_testgen_cli.py \
+            tests/test_schema_migration.py \
+            tests/test_packaging.py \
+            -k "not test_to_dataframe_surfaces_metadata and not test_existing_strategies_remain_backward_compatible_and_default_to_predicted and not test_evidence_states_distinguish_predicted_confirmation_validated_and_stability_certified and not test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix" \
+            -v --no-cov --strict-markers
+
+  core-tests:
+    name: Core + Viz/Legacy Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -25,10 +91,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
 
-      - name: Install dependencies
+      - name: Install dependencies (dev, viz, legacy)
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          pip install -e ".[dev,viz]"
+          pip install -e ".[dev,viz,legacy]"
 
       - name: Check code formatting (Black & isort)
         run: |
@@ -40,11 +106,77 @@ jobs:
           pyflakes prompt_prism tests examples
           flake8 prompt_prism tests examples
 
-      - name: Run Test Suite
+      - name: Run Test Suite (non-research)
         run: |
-          pytest -v --cov=prompt_prism --cov-report=xml --cov-report=term
+          pytest --ignore=tests/research -v --strict-markers --cov=prompt_prism --cov-report=xml --cov-report=term
 
       - name: Smoke test examples
         run: |
           python examples/prompt_optimization_tutorial.py
           python examples/rag_prompt_optimization.py
+          if [ -f examples/v2_1_clause_attribution_and_pruning.py ]; then
+            python examples/v2_1_clause_attribution_and_pruning.py
+          fi
+
+  extras:
+    name: Optional Extras (deepeval, cloud, viz, legacy - Python 3.12)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install all library extras
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install -e ".[dev,viz,deepeval,cloud,legacy]"
+
+      - name: Run DeepEval, TestGen CLI, and Example tests (0 skipped)
+        run: |
+          pytest tests/test_deepeval_metrics.py tests/test_testgen_cli.py tests/test_examples.py \
+            -v --strict-markers --no-cov --junitxml=/tmp/extras-junit.xml
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          suite = ET.parse("/tmp/extras-junit.xml").find(".//testsuite")
+          assert suite is not None
+          total = int(suite.attrib.get("tests", "0"))
+          skipped = int(suite.attrib.get("skipped", "0"))
+          assert total > 0 and skipped == 0, (
+              f"Expected 0 skipped tests in extras suite, got {skipped}/{total}"
+          )
+          print(f"Verified {total} extras tests passed with 0 skipped.")
+          PY
+
+      - name: Smoke test DeepEval example
+        run: |
+          python examples/deepeval_golden_dataset_optimization.py
+
+  research-tests:
+    name: Research Reproducibility Suite (Python 3.12)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies (dev, viz, legacy, research)
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install -e ".[dev,viz,legacy,research]"
+
+      - name: Run Research Test Suite
+        run: |
+          pytest tests/research -v --no-cov --strict-markers

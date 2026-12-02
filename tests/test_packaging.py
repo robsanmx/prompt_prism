@@ -1,0 +1,208 @@
+"""Packaging metadata, PEP 561 marker, MANIFEST.in, and CI/publish workflow tests."""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from pathlib import Path
+from typing import Dict, List
+
+import yaml
+
+import prompt_prism
+from prompt_prism._version import __version__ as leaf_version
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_pyproject() -> dict:
+    return tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+
+def _parse_req_map(specs: List[str]) -> Dict[str, str]:
+    """Map normalized package name -> full requirement spec string."""
+    result: Dict[str, str] = {}
+    for raw in specs:
+        match = re.match(r"^\s*([A-Za-z0-9_.-]+)", raw)
+        assert match is not None, f"Unparseable dependency spec: {raw!r}"
+        name = match.group(1).lower().replace("_", "-")
+        result[name] = raw.strip()
+    return result
+
+
+def test_version_matches_pyproject_2_1_0():
+    pyproject = _load_pyproject()
+    declared = pyproject["project"]["version"]
+    assert declared == "2.1.0"
+    assert prompt_prism.__version__ == declared
+    assert leaf_version == declared
+
+
+def test_py_typed_marker_and_package_data():
+    repo_marker = REPO_ROOT / "prompt_prism" / "py.typed"
+    assert repo_marker.is_file()
+
+    installed_marker = Path(prompt_prism.__file__).resolve().parent / "py.typed"
+    assert installed_marker.is_file()
+
+    pyproject = _load_pyproject()
+    pkg_data = pyproject["tool"]["setuptools"]["package-data"]
+    assert "py.typed" in pkg_data["prompt_prism"]
+
+
+def test_requirements_txt_removed():
+    assert not (REPO_ROOT / "requirements.txt").exists()
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    manifest_text = (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8")
+    assert "requirements.txt" not in pyproject_text
+    assert "requirements.txt" not in manifest_text
+
+
+def test_core_dependencies_and_optional_extras():
+    pyproject = _load_pyproject()
+    core = _parse_req_map(pyproject["project"]["dependencies"])
+    extras = pyproject["project"]["optional-dependencies"]
+
+    # Core Python 3.11+ compatible floors
+    expected_core = {
+        "pandas": "pandas>=1.5.0",
+        "numpy": "numpy>=1.23.2",
+        "scipy": "scipy>=1.9.2",
+        "pydantic": "pydantic>=2.0.0",
+        "jinja2": "jinja2>=3.0.0",
+        "pyyaml": "pyyaml>=6.0",
+        "jsonschema": "jsonschema>=4.0.0",
+    }
+    assert core == expected_core
+    assert "tabulate" not in core
+    assert "statsmodels" not in core
+
+    # tabulate must not remain in any optional extra either
+    for extra_name, extra_specs in extras.items():
+        extra_map = _parse_req_map(extra_specs)
+        assert "tabulate" not in extra_map, f"tabulate found in extra [{extra_name}]"
+
+    # [legacy] holds statsmodels>=0.14.0
+    legacy = _parse_req_map(extras["legacy"])
+    assert legacy == {"statsmodels": "statsmodels>=0.14.0"}
+
+    # [cloud] trimmed to litellm only
+    cloud = _parse_req_map(extras["cloud"])
+    assert cloud == {"litellm": "litellm>=1.0.0"}
+
+    # [research] holds HTTP/env deps; [dev] stays lean for core testing & linting
+    research = _parse_req_map(extras["research"])
+    assert set(research.keys()) == {"requests", "httpx", "python-dotenv"}
+    dev = _parse_req_map(extras["dev"])
+    for research_only in ("requests", "httpx", "python-dotenv"):
+        assert research_only not in dev
+    for dev_tool in ("pytest", "pytest-cov", "black", "isort", "flake8", "pyflakes"):
+        assert dev_tool in dev
+
+    # [deepeval] floor preserved
+    deepeval = _parse_req_map(extras["deepeval"])
+    assert deepeval == {"deepeval": "deepeval>=4.2.0,<5"}
+
+    # [viz] holds matplotlib
+    viz = _parse_req_map(extras["viz"])
+    assert "matplotlib" in viz
+
+
+def test_manifest_in_includes_py_typed_and_skill():
+    manifest_text = (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8")
+    assert "prompt_prism/py.typed" in manifest_text
+    assert ".agents/skills/prompt_prism/SKILL.md" in manifest_text
+    assert (REPO_ROOT / ".agents" / "skills" / "prompt_prism" / "SKILL.md").is_file()
+
+
+def test_pytest_config_preserved_without_pytest_ini():
+    assert not (REPO_ROOT / "pytest.ini").exists()
+    pyproject = _load_pyproject()
+    pytest_opts = pyproject["tool"]["pytest"]["ini_options"]
+    assert pytest_opts["pythonpath"] == ["."]
+    assert pytest_opts["testpaths"] == ["tests"]
+    assert len(pytest_opts["markers"]) >= 3
+
+
+def test_ci_and_publish_workflows_valid_and_classifiers_match():
+    pyproject = _load_pyproject()
+    ci = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    publish = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "publish.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    assert isinstance(ci, dict) and "jobs" in ci
+    assert isinstance(publish, dict) and "jobs" in publish
+
+    # CI defines all 4 expected jobs
+    ci_jobs = ci["jobs"]
+    assert set(ci_jobs.keys()) == {
+        "core-minimal",
+        "core-tests",
+        "extras",
+        "research-tests",
+    }
+
+    # Python version classifiers in pyproject.toml match ci.yml matrix exactly
+    ci_matrix = ci_jobs["core-tests"]["strategy"]["matrix"]["python-version"]
+    classifier_versions = []
+    for clf in pyproject["project"]["classifiers"]:
+        match = re.match(r"^Programming Language :: Python :: (3\.\d+)$", clf)
+        if match:
+            classifier_versions.append(match.group(1))
+    assert classifier_versions == ci_matrix == ["3.11", "3.12", "3.13"]
+
+    # core-minimal installs only .[dev] and checks import purity
+    minimal_runs = "\n".join(
+        step.get("run", "") for step in ci_jobs["core-minimal"]["steps"]
+    )
+    assert 'pip install -e ".[dev]"' in minimal_runs
+    assert "matplotlib" in minimal_runs and "statsmodels" in minimal_runs
+
+    # extras installs all extras and checks 0 skipped
+    extras_runs = "\n".join(step.get("run", "") for step in ci_jobs["extras"]["steps"])
+    assert "deepeval" in extras_runs and "cloud" in extras_runs
+    assert "skipped == 0" in extras_runs
+    assert "examples/deepeval_golden_dataset_optimization.py" in extras_runs
+
+    # research-tests runs tests/research with [research] extra
+    research_runs = "\n".join(
+        step.get("run", "") for step in ci_jobs["research-tests"]["steps"]
+    )
+    assert "research" in research_runs
+    assert "pytest tests/research" in research_runs
+
+    # publish.yml build job checks release tag == v<version> and runs pytest on built wheel before upload
+    build_steps = publish["jobs"]["build"]["steps"]
+    tag_steps = [
+        s
+        for s in build_steps
+        if s.get("if") == "github.event_name == 'release'"
+        and "github.ref_name" in str(s.get("env", "")) + str(s.get("run", ""))
+    ]
+    assert tag_steps, "publish.yml must verify release tag matches installed version"
+
+    step_names_and_runs = [
+        (s.get("name", ""), s.get("run", ""), s.get("uses", "")) for s in build_steps
+    ]
+    upload_idx = next(
+        i
+        for i, (_, _, uses) in enumerate(step_names_and_runs)
+        if "upload-artifact" in uses
+    )
+    pytest_indices = [
+        i for i, (_, run, _) in enumerate(step_names_and_runs) if "pytest" in run
+    ]
+    assert pytest_indices and all(
+        idx < upload_idx for idx in pytest_indices
+    ), "publish.yml must run pytest against the built wheel before uploading artifacts"
+
+    all_build_runs = "\n".join(run for _, run, _ in step_names_and_runs)
+    assert "/tmp/wheel-test" in all_build_runs
+    assert "prism --version" in all_build_runs
+    assert 'prism design --factors 5 --plan "2(5-1)V"' in all_build_runs
+    assert "exp.diagnose" in all_build_runs
