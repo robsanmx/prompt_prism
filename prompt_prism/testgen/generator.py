@@ -24,10 +24,17 @@ from typing import (
 )
 
 from ..core.factors import Factor, FactorSet, FactorType
-from ..core.llm import CallableLLM, LLMClient
+from ..core.llm import CallableLLM, LLMClient, LLMResponse
+from ..core.retry import (
+    DEFAULT_NON_RETRYABLE_EXCEPTIONS,
+    PERMANENT_HTTP_STATUS_CODES,
+    _extract_status_code,
+    call_with_retry,
+)
 from ..core.schema import canonical_json_sha256
+from ..evaluation.checks import RESERVED_TEST_CASE_KEYS
 from ..template.composer import PromptTemplate
-from .filters import CaseFilterPipeline
+from .filters import CaseFilterPipeline, FilterStats
 from .models import ClauseRole, TestCase, TestSet
 
 _CLASSIFY_ROLES_TEMPLATE = """[PROMPTPRISM_TASK:CLASSIFY_ROLES]
@@ -41,38 +48,68 @@ Return ONLY valid JSON:
 
 _BASELINE_GEN_TEMPLATE = """[PROMPTPRISM_TASK:GENERATE_BASELINE]
 Generate {n} realistic, diverse test inputs for the task below WITHOUT referencing any optional prompt clause.
-For each item, attach 1-2 deterministic checks using ONLY these exact `kind` values: "exact", "regex", "contains", "not_contains", "json_schema" (never invent other kinds; never use "custom").
-Ensure checks reject empty strings and raw input echoes (e.g., use "exact", anchored "regex", or output-prefixed "contains" rather than bare substrings already present in the input) and avoid nested regex quantifiers.
+For each item, attach 1-2 checks using ONLY these allowed `kind` values: {allowed_kinds} (never invent other kinds; never use "custom").
 {judge_instruction}
+Check "value" types:
+- "json_schema": MUST be a JSON Schema object ({{...}}, e.g. {{"type": "object", "required": [...]}}), NEVER a JSON-encoded string.
+- "exact": expected string, or null to compare against "target".
+- "regex": concise valid regex string (<= 512 chars).
+- "contains" / "not_contains"{judge_value_kinds}: non-empty string.
+Matching & input rules:
+- "exact", "contains", and "not_contains" match case-insensitively by default; ensure "reference_pass" and "reference_fail" differ in actual content, not just letter casing.
+- Ensure checks reject empty strings and raw input echoes (e.g., use "exact", anchored "regex", or output-prefixed "contains" rather than substrings already present in the input).
+- "inputs" must contain ONLY the required template variables and NEVER reserved keys ({reserved_keys_hint}).
 CRITICAL: "reference_pass" MUST be a literal sample LLM output string (NOT an explanation!) that passes EVERY check; "reference_fail" MUST be a literal wrong LLM output string (NOT an explanation!) that fails at least one check.
 
 Return ONLY valid JSON:
-{{"cases": [{{"inputs": {{{vars_hint}}}, "target": "<optional reference answer>", "checks": [{{"kind": "exact|regex|contains|not_contains|json_schema{judge_kind}", "value": "...", "weight": 1.0, "description": "..."}}], "reference_pass": "<literal passing LLM response>", "reference_fail": "<literal failing LLM response>"}}]}}
+{{"cases": [{{"inputs": {{{vars_hint}}}, "target": "<optional reference answer>", "checks": [{{"kind": "{allowed_kinds_pipe}", "value": "<string, or JSON Schema object {{...}} when kind is json_schema>", "weight": 1.0, "description": "..."}}], "reference_pass": "<literal passing LLM response>", "reference_fail": "<literal failing LLM response>"}}]}}
 """
 
 _TARGETED_RULE_TEMPLATE = """[PROMPTPRISM_TASK:GENERATE_TARGETED_RULE]
-Generate {n} diverse targeted test inputs for conditional clause `{factor_id}` ({factor_name}) where following Level 1 instead of Level 0 changes what a correct response looks like.
-Include a spread of obvious triggers, subtle triggers, and near-misses that look relevant but should NOT change the output.
-Attach 1-2 deterministic checks encoding the clause's intended specification using ONLY these exact `kind` values: "exact", "regex", "contains", "not_contains", "json_schema" (never invent other kinds; never use "custom"; avoid nested regex quantifiers; reject empty strings and raw input echoes); {judge_instruction}
+Generate {n} diverse targeted test inputs for conditional clause `{factor_id}` ({factor_name}) where following Level 1 instead of Level 0 strictly changes what a correct response looks like.
+Include a spread of obvious triggers and subtle/edge-case triggers that genuinely activate the Level 1 rule. Do NOT include near-misses or non-triggering inputs where Level 0 and Level 1 require the same output (those belong in the baseline set, not targeted rule coverage).
+Attach 1-2 checks encoding the clause's intended specification using ONLY these allowed `kind` values: {allowed_kinds} (never invent other kinds; never use "custom").
+{judge_instruction}
+Check "value" types:
+- "json_schema": MUST be a JSON Schema object ({{...}}, e.g. {{"type": "object", "required": [...]}}), NEVER a JSON-encoded string.
+- "exact": expected string, or null to compare against "target".
+- "regex": concise valid regex string (<= 512 chars).
+- "contains" / "not_contains"{judge_value_kinds}: non-empty string.
+Matching & input rules:
+- "exact", "contains", and "not_contains" match case-insensitively by default; ensure "reference_pass" and "reference_fail" differ in actual content, not just letter casing.
+- Ensure checks reject empty strings and raw input echoes.
+- "inputs" must contain ONLY the required template variables and NEVER reserved keys ({reserved_keys_hint}).
 CRITICAL: "reference_pass" MUST be a literal sample LLM output string (NOT an explanation!) that passes EVERY check; "reference_fail" MUST be a literal wrong LLM output string (NOT an explanation!) that fails at least one check.
 
 Return ONLY valid JSON:
-{{"cases": [{{"inputs": {{{vars_hint}}}, "target": "<optional reference answer>", "checks": [{{"kind": "exact|regex|contains|not_contains|json_schema{judge_kind}", "value": "...", "weight": 1.0, "description": "..."}}], "reference_pass": "<literal passing LLM response>", "reference_fail": "<literal failing LLM response>"}}]}}
+{{"cases": [{{"inputs": {{{vars_hint}}}, "target": "<optional reference answer>", "checks": [{{"kind": "{allowed_kinds_pipe}", "value": "<string, or JSON Schema object {{...}} when kind is json_schema>", "weight": 1.0, "description": "..."}}], "reference_pass": "<literal passing LLM response>", "reference_fail": "<literal failing LLM response>"}}]}}
 """
 
 _TARGETED_SCAFFOLD_TEMPLATE = """[PROMPTPRISM_TASK:GENERATE_TARGETED_SCAFFOLD]
 Generate {n} hard, subtle, or ambiguous task inputs where global scaffold `{factor_id}` ({factor_name}) is hypothesized to improve task accuracy.
 CRITICAL: Score strictly on baseline TASK CORRECTNESS. Do NOT create checks that test the scaffold's surface form (never check for reasoning text, persona voice, or verification commentary).
-Attach 1-2 deterministic task checks using ONLY these exact `kind` values: "exact", "regex", "contains", "not_contains", "json_schema" (never invent other kinds; never use "custom"; avoid nested regex quantifiers; reject empty strings and raw input echoes); {judge_instruction}
+Attach 1-2 task checks using ONLY these allowed `kind` values: {allowed_kinds} (never invent other kinds; never use "custom").
+{judge_instruction}
+Check "value" types:
+- "json_schema": MUST be a JSON Schema object ({{...}}, e.g. {{"type": "object", "required": [...]}}), NEVER a JSON-encoded string.
+- "exact": expected string, or null to compare against "target".
+- "regex": concise valid regex string (<= 512 chars).
+- "contains" / "not_contains"{judge_value_kinds}: non-empty string.
+Matching & input rules:
+- "exact", "contains", and "not_contains" match case-insensitively by default; ensure "reference_pass" and "reference_fail" differ in actual content, not just letter casing.
+- Ensure checks reject empty strings and raw input echoes.
+- "inputs" must contain ONLY the required template variables and NEVER reserved keys ({reserved_keys_hint}).
 CRITICAL: "reference_pass" MUST be a literal sample LLM output string (NOT an explanation!) that passes EVERY check; "reference_fail" MUST be a literal wrong LLM output string (NOT an explanation!) that fails at least one check.
 
 Return ONLY valid JSON:
-{{"cases": [{{"inputs": {{{vars_hint}}}, "target": "<optional reference answer>", "checks": [{{"kind": "exact|regex|contains|not_contains|json_schema{judge_kind}", "value": "...", "weight": 1.0, "description": "..."}}], "reference_pass": "<literal passing LLM response>", "reference_fail": "<literal failing LLM response>"}}]}}
+{{"cases": [{{"inputs": {{{vars_hint}}}, "target": "<optional reference answer>", "checks": [{{"kind": "{allowed_kinds_pipe}", "value": "<string, or JSON Schema object {{...}} when kind is json_schema>", "weight": 1.0, "description": "..."}}], "reference_pass": "<literal passing LLM response>", "reference_fail": "<literal failing LLM response>"}}]}}
 """
 
 _TAG_COVERAGE_TEMPLATE = """[PROMPTPRISM_TASK:TAG_COVERAGE]
-For each test case below, independently identify which prompt clauses could change the correct response or task accuracy on that input.
-Return ONLY valid JSON mapping each case id to a list of matching factor_ids:
+For each test case below, independently identify which prompt clauses directly apply to that input based on clause-trigger applicability (whether the clause's specific condition, format/guardrail requirement, edge-case trigger, or targeted difficulty criterion is triggered by the input).
+Do NOT tag a clause merely because a general scaffold might marginally affect general style across all inputs.
+CRITICAL: You MUST emit EVERY input `case_id` as a key in `"tags"`. Use an empty list `[]` when no clause applies; never omit any `case_id`.
+Return ONLY valid JSON mapping every input case_id to a list of matching factor_ids:
 {"tags": {"<case_id>": ["<factor_id>", ...]}}
 """
 
@@ -140,20 +177,50 @@ def _heuristic_clause_role(factor: Factor) -> ClauseRole:
     return "conditional_rule"
 
 
+def _repair_lone_backslashes(raw: str) -> str:
+    """Escape invalid lone backslashes (e.g. regex `\\s`, `\\.`) without altering valid escapes."""
+    return re.sub(r'(?<!\\)((?:\\\\)*)\\([^"\\/bfnrtu])', r"\1\\\\\2", raw)
+
+
 def _try_json_loads(raw: str) -> Any:
     """Parse JSON, falling back once to escaping invalid lone backslashes (e.g. regex `\\s`, `\\.`)."""
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
-        repaired = re.sub(r'(?<!\\)((?:\\\\)*)\\([^"\\/bfnrtu])', r"\1\\\\\2", raw)
+        repaired = _repair_lone_backslashes(raw)
         if repaired != raw:
             return json.loads(repaired)
         raise
 
 
+def _raw_decode_first_container(text: str) -> Optional[Any]:
+    """Scan ``text`` with ``json.JSONDecoder().raw_decode`` for the first dict or list."""
+    decoder = json.JSONDecoder()
+    repaired = _repair_lone_backslashes(text)
+    variants = (text,) if repaired == text else (text, repaired)
+    for variant in variants:
+        idx = 0
+        n = len(variant)
+        while idx < n:
+            next_obj = variant.find("{", idx)
+            next_arr = variant.find("[", idx)
+            positions = [p for p in (next_obj, next_arr) if p != -1]
+            if not positions:
+                break
+            pos = min(positions)
+            try:
+                obj, _ = decoder.raw_decode(variant, pos)
+                if isinstance(obj, (dict, list)):
+                    return obj
+            except (ValueError, TypeError):
+                pass
+            idx = pos + 1
+    return None
+
+
 def _extract_json_payload(raw_text: str) -> Any:
-    """Extract a JSON object or array from raw LLM text (handling fences and prose)."""
-    text = str(raw_text or "").strip()
+    """Extract a JSON object or array from raw LLM text (scanning all fences and prose)."""
+    text = ("" if raw_text is None else str(raw_text)).strip()
     if not text:
         raise ValueError("Empty LLM response")
 
@@ -166,56 +233,40 @@ def _extract_json_payload(raw_text: str) -> Any:
         pass
 
     candidates: List[str] = []
-    # Try greedy outer fence first so embedded triple-backticks inside JSON strings
-    # inside a fenced response do not prematurely truncate the outer block.
-    for pat in (
-        r"(?:^|\n)```(?:json)?\s*\n([\s\S]*)\n```(?:\s*$|\n)",
-        r"(?:^|\n)```(?:json)?\s*\n([\s\S]*?)\n```(?:\s*$|\n)",
-        r"```(?:json)?\s*([\s\S]*?)\s*```",
-    ):
-        fenced = re.search(pat, text)
-        if fenced:
-            cand = fenced.group(1).strip()
-            if cand and cand not in candidates:
-                candidates.append(cand)
-    candidates.append(text)
 
+    def _add_candidate(block: str) -> None:
+        cleaned = block.strip()
+        if cleaned and cleaned not in candidates:
+            candidates.append(cleaned)
+
+    # 1. Greedy outer fence handles a single fenced JSON payload with embedded backticks.
+    outer = re.search(
+        r"(?:^|\n)```(?:json)?\s*\n([\s\S]*)\n```(?:\s*$|\n)", text, re.IGNORECASE
+    )
+    if outer:
+        _add_candidate(outer.group(1))
+
+    # 2. Scan ALL explicitly ```json ... ``` blocks first, then ALL other fenced blocks.
+    for match in re.finditer(r"```json\s*([\s\S]*?)\s*```", text, re.IGNORECASE):
+        _add_candidate(match.group(1))
+    for match in re.finditer(r"```(?:[^\n`]*)\s*([\s\S]*?)\s*```", text):
+        _add_candidate(match.group(1))
+
+    _add_candidate(text)
+
+    # Pass A: exact JSON parse across all candidate blocks before substring scanning.
     for candidate in candidates:
         try:
             return _try_json_loads(candidate)
         except Exception:
-            pass
+            continue
 
-        # Find first balanced JSON object or array
-        start_positions = [idx for idx, ch in enumerate(candidate) if ch in "{["]
-        for start in start_positions:
-            opener = candidate[start]
-            closer = "}" if opener == "{" else "]"
-            depth = 0
-            in_str = False
-            escaped = False
-            for end in range(start, len(candidate)):
-                ch = candidate[end]
-                if in_str:
-                    if escaped:
-                        escaped = False
-                    elif ch == "\\":
-                        escaped = True
-                    elif ch == '"':
-                        in_str = False
-                else:
-                    if ch == '"':
-                        in_str = True
-                    elif ch == opener:
-                        depth += 1
-                    elif ch == closer:
-                        depth -= 1
-                        if depth == 0:
-                            snippet = candidate[start : end + 1]
-                            try:
-                                return _try_json_loads(snippet)
-                            except Exception:
-                                break
+    # Pass B: extract embedded JSON object/array via JSONDecoder.raw_decode.
+    for candidate in candidates:
+        decoded = _raw_decode_first_container(candidate)
+        if decoded is not None:
+            return decoded
+
     raise ValueError(f"Could not parse JSON payload from LLM response: {text[:200]!r}")
 
 
@@ -256,6 +307,72 @@ def _extract_tag_map(payload: Any) -> Dict[str, List[str]]:
     return out
 
 
+def _is_retryable_llm_response(resp: Any) -> bool:
+    """Return True when an LLMResponse indicates a retryable transient failure."""
+    if not getattr(resp, "error", None):
+        return False
+    meta = getattr(resp, "metadata", None)
+    if isinstance(meta, dict):
+        status_code = meta.get("status_code")
+        if (
+            isinstance(status_code, int)
+            and not isinstance(status_code, bool)
+            and status_code in PERMANENT_HTTP_STATUS_CODES
+        ):
+            return False
+    return True
+
+
+def _is_permanent_error_response(resp: Any) -> bool:
+    """Return True when an LLMResponse carries a permanent 4xx HTTP status code."""
+    if not getattr(resp, "error", None):
+        return False
+    meta = getattr(resp, "metadata", None)
+    if isinstance(meta, dict):
+        status_code = meta.get("status_code")
+        if (
+            isinstance(status_code, int)
+            and not isinstance(status_code, bool)
+            and status_code in PERMANENT_HTTP_STATUS_CODES
+        ):
+            return True
+    return False
+
+
+def _format_filter_drop_summary(stats: FilterStats) -> str:
+    """Format dominant filter drop buckets and reasons for shortfall warnings."""
+    bucket_counts = [
+        (name, getattr(stats, name))
+        for name in (
+            "dropped_duplicate",
+            "dropped_sanity",
+            "dropped_schema",
+            "dropped_template_vars",
+            "dropped_security",
+            "dropped_judge_disabled",
+        )
+        if getattr(stats, name) > 0
+    ]
+    bucket_counts.sort(key=lambda kv: (-kv[1], kv[0]))
+    if not bucket_counts:
+        return (
+            f"Filter stats (seen={stats.candidates_seen}, accepted={stats.accepted}): "
+            "no filter drops recorded (LLM returned fewer candidates or transport errors occurred)."
+        )
+    buckets_str = ", ".join(f"{k}={v}" for k, v in bucket_counts)
+    top_reasons = sorted(stats.reasons.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+    if top_reasons:
+        reasons_str = "; top reasons: " + ", ".join(
+            f"{reason} ({cnt})" for reason, cnt in top_reasons
+        )
+    else:
+        reasons_str = ""
+    return (
+        f"Filter drops (seen={stats.candidates_seen}, accepted={stats.accepted}): "
+        f"{buckets_str}{reasons_str}."
+    )
+
+
 class TestSetGenerator:
     """Generates, filters, independently tags, splits, and freezes PromptPrism TestSets."""
 
@@ -276,6 +393,12 @@ class TestSetGenerator:
         dedup_jaccard_threshold: float = 0.9,
         seed: int = 0,
         judge_fallback: bool = True,
+        include_check_descriptions: bool = False,
+        allow_empty_inputs: bool = False,
+        max_retries: int = 2,
+        retry_base_delay: float = 0.1,
+        retry_max_delay: float = 60.0,
+        retry_jitter: bool = True,
     ):
         for attr_name, val in (
             ("n_baseline_discovery", n_baseline_discovery),
@@ -297,19 +420,31 @@ class TestSetGenerator:
             raise ValueError(
                 f"dedup_jaccard_threshold must lie in (0, 1], got {dedup_jaccard_threshold}"
             )
+        if max_retries < 0:
+            raise ValueError(f"max_retries must be >= 0, got {max_retries}")
+        if retry_base_delay < 0.0:
+            raise ValueError(f"retry_base_delay must be >= 0.0, got {retry_base_delay}")
+        if retry_max_delay < 0.0:
+            raise ValueError(f"retry_max_delay must be >= 0.0, got {retry_max_delay}")
 
         self.client: LLMClient = (
             client if isinstance(client, LLMClient) else CallableLLM(client)
         )
-        self.tagger_client: LLMClient = (
-            self.client
-            if tagger_client is None
-            else (
+        if tagger_client is None:
+            warnings.warn(
+                "[PromptPrism] `tagger_client` was not provided; falling back to self-tagging "
+                "with the generator client. Pass an independent `tagger_client` (e.g., a "
+                "separate model or provider) for unbiased coverage verification.",
+                UserWarning,
+                stacklevel=2,
+            )
+            self.tagger_client: LLMClient = self.client
+        else:
+            self.tagger_client = (
                 tagger_client
                 if isinstance(tagger_client, LLMClient)
                 else CallableLLM(tagger_client)
             )
-        )
         self.n_baseline_discovery = int(n_baseline_discovery)
         self.n_baseline_confirmation = int(n_baseline_confirmation)
         self.n_per_factor_discovery = int(n_per_factor_discovery)
@@ -320,6 +455,26 @@ class TestSetGenerator:
         self.dedup_jaccard_threshold = float(dedup_jaccard_threshold)
         self.seed = int(seed)
         self.judge_fallback = bool(judge_fallback)
+        self.include_check_descriptions = bool(include_check_descriptions)
+        self.allow_empty_inputs = bool(allow_empty_inputs)
+        self.max_retries = int(max_retries)
+        self.retry_base_delay = float(retry_base_delay)
+        self.retry_max_delay = float(retry_max_delay)
+        self.retry_jitter = bool(retry_jitter)
+
+    def _call_llm(self, client: LLMClient, prompt: str) -> LLMResponse:
+        """Invoke ``client.generate(prompt)`` with jittered exponential backoff."""
+        resp = call_with_retry(
+            lambda: client.generate(prompt),
+            max_retries=self.max_retries,
+            base_delay=self.retry_base_delay,
+            max_delay=self.retry_max_delay,
+            jitter=self.retry_jitter,
+            retry_if_result=_is_retryable_llm_response,
+        )
+        if not isinstance(resp, LLMResponse):
+            return LLMResponse(content="" if resp is None else str(resp), raw=resp)
+        return resp
 
     @staticmethod
     def _validate_factors(factors: Union[FactorSet, Sequence[Factor]]) -> FactorSet:
@@ -330,7 +485,8 @@ class TestSetGenerator:
             if factor.factor_type == FactorType.PARAM:
                 raise ValueError(
                     f"Factor {factor.id!r} ({factor.name!r}) has factor_type=PARAM; "
-                    "TestSetGenerator only supports text/section prompt clauses."
+                    "TestSetGenerator does not support model parameter factors "
+                    "(factor_type=PARAM)."
                 )
             if len(factor.levels) != 2:
                 raise ValueError(
@@ -338,6 +494,17 @@ class TestSetGenerator:
                     "TestSetGenerator currently requires binary (2-level) factors."
                 )
         return factor_set
+
+    @staticmethod
+    def _validate_required_vars(required_vars: Sequence[str]) -> None:
+        """Fail fast before any LLM calls if template variables collide with reserved keys."""
+        collisions = sorted(set(required_vars) & RESERVED_TEST_CASE_KEYS)
+        if collisions:
+            raise ValueError(
+                f"PromptTemplate requires input variable(s) {collisions} that collide with "
+                f"RESERVED_TEST_CASE_KEYS ({sorted(RESERVED_TEST_CASE_KEYS)}). "
+                "Rename these template placeholder variable(s) before running TestSetGenerator."
+            )
 
     @staticmethod
     def _factor_alias_lookup(factor_set: FactorSet) -> Dict[str, str]:
@@ -394,7 +561,7 @@ class TestSetGenerator:
         if not unclassified:
             return roles
 
-        # 3. Single LLM pre-pass for remaining factors
+        # 3. Single LLM pre-pass for remaining factors (with retry)
         clause_block = "\n".join(
             f"- {f.id} ({f.name}): description={f.description or ''!r}, "
             f"level_0={str(f.get_level(0).content)!r}, level_1={str(f.get_level(1).content)!r}"
@@ -405,9 +572,14 @@ class TestSetGenerator:
             f"Task: {task_description or '(unspecified)'}\n"
             f"Clauses:\n{clause_block}\n"
         )
+        llm_error: Optional[str] = None
         try:
-            resp = self.client.generate(prompt)
-            if not resp.error and resp.content:
+            resp = self._call_llm(self.client, prompt)
+            if resp.error:
+                llm_error = str(resp.error)
+            elif not resp.content:
+                llm_error = "empty response"
+            else:
                 payload = _extract_json_payload(resp.content)
                 raw_roles = (
                     payload.get("roles", payload) if isinstance(payload, dict) else {}
@@ -419,13 +591,28 @@ class TestSetGenerator:
                         )
                         if fid and fid not in roles and val in valid_roles:
                             roles[fid] = val  # type: ignore[assignment]
-        except Exception:
-            pass
+        except (PermissionError, ImportError):
+            raise
+        except Exception as exc:
+            llm_error = str(exc)
 
         # 4. Deterministic fallback for any factor still unclassified
+        heuristic_assigned: List[str] = []
         for f in unclassified:
             if f.id not in roles:
                 roles[f.id] = _heuristic_clause_role(f)
+                heuristic_assigned.append(f"{f.id} ({f.name})={roles[f.id]}")
+
+        if heuristic_assigned:
+            err_note = f" (LLM error: {llm_error})" if llm_error else ""
+            warnings.warn(
+                "[PromptPrism] classify_factor_roles fell back to deterministic heuristic "
+                f"for {len(heuristic_assigned)} factor(s): {', '.join(heuristic_assigned)}"
+                f"{err_note}. Pass `factor_roles={{...}}` or set "
+                "`Factor.metadata['clause_role']` to override.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         return roles
 
@@ -435,16 +622,34 @@ class TestSetGenerator:
         required_vars: Sequence[str],
         task_description: str,
         seed_examples: Optional[Sequence[Dict[str, Any]]],
-    ) -> Tuple[str, str, str]:
+    ) -> Tuple[Dict[str, str], str]:
         vars_hint = (
             ", ".join(f'"{v}": "..."' for v in required_vars) or '"input": "..."'
         )
+        reserved_keys_hint = ", ".join(
+            f'"{k}"' for k in sorted(RESERVED_TEST_CASE_KEYS)
+        )
+        det_kinds = ("exact", "regex", "contains", "not_contains", "json_schema")
         if self.judge_fallback:
-            judge_inst = 'Use "llm_judge" ONLY when deterministic checks cannot express correctness.'
-            judge_kind = "|llm_judge"
+            all_kinds = (*det_kinds, "llm_judge")
+            judge_inst = (
+                'Prefer deterministic checks ("exact", "regex", "contains", "not_contains", "json_schema"); '
+                'use "llm_judge" ONLY when deterministic checks cannot express correctness.'
+            )
+            judge_value_kinds = ' / "llm_judge"'
         else:
+            all_kinds = det_kinds
             judge_inst = 'Do NOT use "llm_judge"; use deterministic checks only.'
-            judge_kind = ""
+            judge_value_kinds = ""
+
+        prompt_vars: Dict[str, str] = {
+            "vars_hint": vars_hint,
+            "reserved_keys_hint": reserved_keys_hint,
+            "allowed_kinds": ", ".join(f'"{k}"' for k in all_kinds),
+            "allowed_kinds_pipe": "|".join(all_kinds),
+            "judge_instruction": judge_inst,
+            "judge_value_kinds": judge_value_kinds,
+        }
 
         ctx_parts = [f"Task: {task_description or '(see template)'}"]
         ctx_parts.append(f"Required input variables: {list(required_vars)}")
@@ -464,7 +669,7 @@ class TestSetGenerator:
                 "Real seed examples (match style & domain):\n"
                 + json.dumps(shown, ensure_ascii=False, indent=2)
             )
-        return vars_hint, judge_inst + "||" + judge_kind, "\n\n".join(ctx_parts)
+        return prompt_vars, "\n\n".join(ctx_parts)
 
     def _generate_batch_loop(
         self,
@@ -497,15 +702,31 @@ class TestSetGenerator:
             recent_inputs = [c.canonical_inputs_text() for c in collected[-5:]]
 
             prompt = prompt_builder(ask_n, batch_idx, recent_inputs)
-            requested += ask_n
             batch_idx += 1
 
-            resp = self.client.generate(prompt)
-            if resp.error or not resp.content:
+            try:
+                resp = self._call_llm(self.client, prompt)
+            except DEFAULT_NON_RETRYABLE_EXCEPTIONS:
+                raise
+            except Exception as exc:
+                status_code = _extract_status_code(exc)
+                if status_code in PERMANENT_HTTP_STATUS_CODES:
+                    raise
                 consecutive_zero_yield += 1
                 if consecutive_zero_yield >= 4:
                     break
                 continue
+
+            if resp.error or not resp.content:
+                if _is_permanent_error_response(resp):
+                    break
+                consecutive_zero_yield += 1
+                if consecutive_zero_yield >= 4:
+                    break
+                continue
+
+            # Charge oversample request budget ONLY after transport success.
+            requested += ask_n
 
             try:
                 payload = _extract_json_payload(resp.content)
@@ -545,18 +766,30 @@ class TestSetGenerator:
         factor_set: FactorSet,
         *,
         task_description: str = "",
+        include_check_descriptions: Optional[bool] = None,
     ) -> int:
         """Independently tag every case (blind to `intended_factor`) using `tagger_client`.
 
-        Retries a failed/unparseable tagger batch once. Distinguishes explicit tagger
-        disagreement (`case.id in tag_map` without `intended_factor` -> `tagger_agrees=False`)
-        from a failed/omitted tagger response (`case.id not in tag_map` -> `tagger_agrees=None`).
+        Retries transient transport errors via ``call_with_retry`` and retries an
+        unparseable tagger batch once. Distinguishes explicit tagger disagreement
+        (`case.id in tag_map` without `intended_factor` -> `tagger_agrees=False`)
+        from a failed/omitted tagger response (`case.id not in tag_map` ->
+        `tagger_agrees=None`).
+
+        By default omits generator-authored `check_descriptions` to prevent leaking
+        intended clause identity to the blind tagger; pass
+        ``include_check_descriptions=True`` to opt in.
 
         Returns the number of cases omitted or untagged due to tagger failure.
         """
         if not cases:
             return 0
 
+        use_check_descs = (
+            self.include_check_descriptions
+            if include_check_descriptions is None
+            else bool(include_check_descriptions)
+        )
         alias_lookup = self._factor_alias_lookup(factor_set)
         clauses_summary = "\n".join(
             f"- {f.id} ({f.name}): level_0={str(f.get_level(0).content)!r} -> "
@@ -567,18 +800,20 @@ class TestSetGenerator:
 
         for start in range(0, len(cases), self.tagger_batch_size):
             batch = cases[start : start + self.tagger_batch_size]
-            # Blind payload: omit `intended_factor` and `kind` completely!
-            blind_items = [
-                {
+            # Blind payload: omit `intended_factor`, `kind`, and (by default) `check_descriptions`.
+            blind_items: List[Dict[str, Any]] = []
+            for c in batch:
+                item_payload: Dict[str, Any] = {
                     "id": c.id,
                     "inputs": c.inputs,
                     "target": c.target,
-                    "check_descriptions": [
-                        chk.description for chk in c.checks if chk.description
-                    ],
                 }
-                for c in batch
-            ]
+                if use_check_descs:
+                    item_payload["check_descriptions"] = [
+                        chk.description for chk in c.checks if chk.description
+                    ]
+                blind_items.append(item_payload)
+
             prompt = (
                 f"{_TAG_COVERAGE_TEMPLATE}\n"
                 f"Task: {task_description or '(unspecified)'}\n"
@@ -588,14 +823,20 @@ class TestSetGenerator:
             tag_map: Dict[str, List[str]] = {}
             for _attempt in range(2):
                 try:
-                    resp = self.tagger_client.generate(prompt)
+                    resp = self._call_llm(self.tagger_client, prompt)
                     if not resp.error and resp.content:
                         payload = _extract_json_payload(resp.content)
                         parsed_map = _extract_tag_map(payload)
                         if parsed_map:
                             tag_map = parsed_map
                             break
-                except Exception:
+                    elif _is_permanent_error_response(resp):
+                        break
+                except (PermissionError, ImportError):
+                    raise
+                except Exception as exc:
+                    if _extract_status_code(exc) in PERMANENT_HTTP_STATUS_CODES:
+                        raise
                     continue
 
             for case in batch:
@@ -664,7 +905,7 @@ class TestSetGenerator:
         n_factor_conf: int,
         seed: int,
     ) -> None:
-        """Assign discovery/confirmation splits per group.
+        """Assign discovery/confirmation splits per group, stratified on `(intended_factor, tagger_agrees)`.
 
         Groups that hit their full target receive exact `(n_disc, n_conf)` counts;
         groups that fell short split proportionally by `n_disc / (n_disc + n_conf)`
@@ -674,24 +915,62 @@ class TestSetGenerator:
 
         rng = np.random.default_rng(seed)
 
+        def _compute_n_disc(group_len: int, target_d: int, target_c: int) -> int:
+            total_target = target_d + target_c
+            if target_c == 0:
+                return group_len
+            if target_d == 0:
+                return 0
+            if group_len >= total_target:
+                return target_d
+            if group_len == 1:
+                return 1
+            ratio = target_d / float(total_target)
+            return max(1, min(group_len - 1, int(round(group_len * ratio))))
+
         def _assign(group: List[TestCase], target_d: int, target_c: int) -> None:
             if not group:
                 return
             order = list(rng.permutation(len(group)))
-            total_target = target_d + target_c
-            if target_c == 0:
-                n_d = len(group)
-            elif target_d == 0:
-                n_d = 0
-            elif len(group) >= total_target:
-                n_d = target_d
-            elif len(group) == 1:
-                n_d = 1
-            else:
-                ratio = target_d / float(total_target)
-                n_d = max(1, min(len(group) - 1, int(round(len(group) * ratio))))
+            n_d = _compute_n_disc(len(group), target_d, target_c)
             for pos, idx in enumerate(order):
                 group[idx].split = "discovery" if pos < n_d else "confirmation"
+
+        def _agrees_rank(val: Optional[bool]) -> int:
+            if val is True:
+                return 0
+            if val is False:
+                return 1
+            return 2
+
+        def _assign_stratified(
+            group: List[TestCase], target_d: int, target_c: int
+        ) -> None:
+            if not group:
+                return
+            total_n = len(group)
+            total_disc = _compute_n_disc(total_n, target_d, target_c)
+
+            strata_map: Dict[int, List[TestCase]] = {}
+            for item in group:
+                strata_map.setdefault(_agrees_rank(item.tagger_agrees), []).append(item)
+            ordered_strata = [strata_map[r] for r in sorted(strata_map.keys())]
+
+            quotas = [total_disc * len(s) / float(total_n) for s in ordered_strata]
+            allocs = [int(q) for q in quotas]
+            remainder = total_disc - sum(allocs)
+            if remainder > 0:
+                frac_order = sorted(
+                    range(len(ordered_strata)),
+                    key=lambda i: (-(quotas[i] - allocs[i]), i),
+                )
+                for idx in frac_order[:remainder]:
+                    allocs[idx] += 1
+
+            for stratum, n_d in zip(ordered_strata, allocs):
+                order = list(rng.permutation(len(stratum)))
+                for pos, idx in enumerate(order):
+                    stratum[idx].split = "discovery" if pos < n_d else "confirmation"
 
         active_baseline = [
             c for c in test_set.cases if c.review != "rejected" and c.kind == "baseline"
@@ -706,7 +985,7 @@ class TestSetGenerator:
             targeted_groups.setdefault(key, []).append(c)
 
         for key in sorted(targeted_groups.keys()):
-            _assign(targeted_groups[key], n_factor_disc, n_factor_conf)
+            _assign_stratified(targeted_groups[key], n_factor_disc, n_factor_conf)
 
         test_set.recompute_metadata()
 
@@ -725,10 +1004,9 @@ class TestSetGenerator:
         filter_pipeline: CaseFilterPipeline,
     ) -> Tuple[List[TestCase], Dict[str, Dict[str, int]]]:
         """Generate and filter baseline + per-factor targeted cases, tracking any shortfalls."""
-        vars_hint, judge_spec, shared_ctx = self._build_prompt_context(
+        prompt_vars, shared_ctx = self._build_prompt_context(
             template, required_vars, task_description, seed_examples
         )
-        judge_instruction, judge_kind = judge_spec.split("||", 1)
         shortfalls: Dict[str, Dict[str, int]] = {}
 
         def _baseline_prompt(n: int, b_idx: int, recent: List[str]) -> str:
@@ -738,12 +1016,7 @@ class TestSetGenerator:
                 else ""
             )
             return (
-                _BASELINE_GEN_TEMPLATE.format(
-                    n=n,
-                    vars_hint=vars_hint,
-                    judge_instruction=judge_instruction,
-                    judge_kind=judge_kind,
-                )
+                _BASELINE_GEN_TEMPLATE.format(n=n, **prompt_vars)
                 + f"\n{shared_ctx}\nSeed: {gen_seed}, Batch: {b_idx}{avoid}\n"
             )
 
@@ -795,9 +1068,7 @@ class TestSetGenerator:
                         n=n,
                         factor_id=_f.id,
                         factor_name=_f.name,
-                        vars_hint=vars_hint,
-                        judge_instruction=judge_instruction,
-                        judge_kind=judge_kind,
+                        **prompt_vars,
                     )
                     + f"\n{_detail}\n\n{shared_ctx}\nSeed: {gen_seed}, Batch: {b_idx}{avoid}\n"
                 )
@@ -836,11 +1107,12 @@ class TestSetGenerator:
         factor_roles: Optional[Mapping[str, ClauseRole]] = None,
         freeze: bool = True,
     ) -> TestSet:
-        """Run the full generation pipeline: classify roles -> generate -> filter -> tag -> split -> freeze."""
+        """Run the full generation pipeline: validate -> classify roles -> generate -> filter -> tag -> split -> freeze."""
         from .._version import __version__
 
         factor_set = self._validate_factors(factors)
         required_vars = sorted(template.required_data_variables(factor_set))
+        self._validate_required_vars(required_vars)
         roles = self.classify_factor_roles(
             factor_set,
             task_description=task_description,
@@ -851,6 +1123,7 @@ class TestSetGenerator:
             required_vars=required_vars,
             judge_fallback=self.judge_fallback,
             dedup_jaccard_threshold=self.dedup_jaccard_threshold,
+            allow_empty_inputs=self.allow_empty_inputs,
         )
 
         all_cases, shortfalls = self._generate_cases(
@@ -872,8 +1145,10 @@ class TestSetGenerator:
         )
 
         if shortfalls:
+            drop_summary = _format_filter_drop_summary(filter_pipeline.stats)
             warnings.warn(
-                f"[PromptPrism] TestSetGenerator fell short of post-filter target counts: {shortfalls}",
+                f"[PromptPrism] TestSetGenerator fell short of post-filter target counts: "
+                f"{shortfalls}. {drop_summary}",
                 UserWarning,
                 stacklevel=2,
             )
@@ -927,10 +1202,10 @@ class TestSetGenerator:
         seed_offset: int = 1,
         freeze: bool = True,
     ) -> TestSet:
-        """Regenerate ONLY the `confirmation` split while preserving `discovery` cases untouched.
+        """Regenerate ONLY the `confirmation` split while preserving `discovery` and `split=None` cases untouched.
 
         Verifies factor/template hash consistency and deduplicates new confirmation items
-        against BOTH existing discovery and retired confirmation items to prevent overlap.
+        against ALL existing cases (discovery, unassigned, and retired confirmation) to prevent overlap.
         """
         from .._version import __version__
 
@@ -958,24 +1233,26 @@ class TestSetGenerator:
             )
 
         required_vars = sorted(template.required_data_variables(factor_set))
+        self._validate_required_vars(required_vars)
         roles = self.classify_factor_roles(
             factor_set,
             task_description=task_description,
             explicit_roles=existing.manifest.factor_roles or None,
         )
 
-        # Preserve all discovery cases (active and rejected) untouched
-        discovery_cases = [
-            c.model_copy(deep=True) for c in existing.cases if c.split == "discovery"
+        # Preserve all non-confirmation cases (`discovery` and `split=None`, active and rejected) untouched
+        preserved_cases = [
+            c.model_copy(deep=True) for c in existing.cases if c.split != "confirmation"
         ]
 
-        # Seed filter with ALL existing cases (discovery + retired confirmation) so refreshed
-        # confirmation items are strictly disjoint from both.
+        # Seed filter with ALL existing cases (discovery + unassigned + retired confirmation)
+        # so refreshed confirmation items are strictly disjoint from every prior case.
         filter_pipeline = CaseFilterPipeline(
             required_vars=required_vars,
             judge_fallback=self.judge_fallback,
             dedup_jaccard_threshold=self.dedup_jaccard_threshold,
             existing_cases=existing.cases,
+            allow_empty_inputs=self.allow_empty_inputs,
         )
 
         refresh_seed = self.seed + int(seed_offset)
@@ -999,15 +1276,21 @@ class TestSetGenerator:
             c.split = "confirmation"
 
         if shortfalls:
+            drop_summary = _format_filter_drop_summary(filter_pipeline.stats)
             warnings.warn(
-                f"[PromptPrism] TestSetGenerator.refresh_confirmation fell short of target counts: {shortfalls}",
+                f"[PromptPrism] TestSetGenerator.refresh_confirmation fell short of target counts: "
+                f"{shortfalls}. {drop_summary}",
                 UserWarning,
                 stacklevel=2,
             )
 
+        gen_model_id, tagger_model_id = self._resolved_model_ids()
         gen_meta = dict(existing.manifest.generator)
         gen_meta.update(
             {
+                "model_id": gen_model_id,
+                "tagger_model_id": tagger_model_id,
+                "prompt_hash": GENERATOR_PROMPT_HASH,
                 "confirmation_refreshed_at": datetime.now(timezone.utc).isoformat(),
                 "confirmation_refresh_seed": refresh_seed,
                 "confirmation_filter_stats": filter_pipeline.stats.to_dict(),
@@ -1024,7 +1307,7 @@ class TestSetGenerator:
             gen_meta.pop("confirmation_tagger_untagged_cases", None)
 
         refreshed = TestSet.create(
-            discovery_cases + new_conf,
+            preserved_cases + new_conf,
             factors=factor_set,
             template=template,
             factor_roles=roles,

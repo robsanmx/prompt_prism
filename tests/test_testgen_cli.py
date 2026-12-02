@@ -235,7 +235,7 @@ def test_loaders_factors_template_and_seeds(tmp_path: Path):
     # Error validation on typos, duplicates, invalid clause_role, mixed keys
     bad_typo = tmp_path / "bad_typo.yaml"
     bad_typo.write_text("factors:\n  - name: foo\n    level1: bar\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="unknown key"):
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
         load_factors_file(bad_typo)
 
     bad_role = tmp_path / "bad_role.yaml"
@@ -250,10 +250,31 @@ def test_loaders_factors_template_and_seeds(tmp_path: Path):
     bad_dup.write_text(
         "factors:\n  - id: A\n    name: f1\n  - id: A\n    name: f2\n", encoding="utf-8"
     )
-    with pytest.raises(ValueError, match="Duplicate factor id"):
+    with pytest.raises(ValueError, match="(?i)duplicate factor id"):
         load_factors_file(bad_dup)
 
-    # Template formats: shorthand, canonical sections dict, master_template
+    # Binary YAML does NOT fabricate position=idx; explicit position is preserved
+    assert fset["A"].position == 0
+    assert fset["B"].position == 0
+    pos_yaml = tmp_path / "pos_factors.yaml"
+    pos_yaml.write_text(
+        """
+factors:
+  - id: A
+    name: first_default_pos
+    level_1: "one"
+  - id: B
+    name: second_explicit_pos
+    position: 5
+    level_1: "two"
+""".lstrip(),
+        encoding="utf-8",
+    )
+    fset_pos = load_factors_file(pos_yaml)
+    assert fset_pos["A"].position == 0
+    assert fset_pos["B"].position == 5
+
+    # Template formats: shorthand, canonical sections dict, master_template, null guards, dual rejection
     tmpl_short = load_template_file(cfg["template"], factors=fset)
     assert tmpl_short.required_data_variables(fset) == {"query"}
     assert any(s.factor_id == "A" for s in tmpl_short.sections)
@@ -263,13 +284,40 @@ def test_loaders_factors_template_and_seeds(tmp_path: Path):
     tmpl_round = load_template_file(tmpl_dict_p)
     assert tmpl_round.template_sha256() == tmpl_short.template_sha256()
 
+    tmpl_chat = PromptTemplate.structured_chat(
+        fset, system_prompt="Sys", input_fields=["query"]
+    )
+    tmpl_chat_p = tmp_path / "template_chat.json"
+    tmpl_chat_p.write_text(json.dumps(tmpl_chat.to_dict()), encoding="utf-8")
+    tmpl_chat_round = load_template_file(tmpl_chat_p)
+    assert tmpl_chat_round.mode == "chat"
+    assert tmpl_chat_round.template_sha256() == tmpl_chat.template_sha256()
+
     tmpl_master_p = tmp_path / "template_master.yaml"
     tmpl_master_p.write_text(
-        'master_template: "{{ persona }}\\n{{ oos_rule }}\\nInput: {{ query }}"\n',
+        'master_template: "{{ persona }}\\n{{ oos_rule }}\\nInput: {{ query }}"\n'
+        "delimiter:\n"
+        "default_role:\n"
+        "mode:\n",
         encoding="utf-8",
     )
     tmpl_master = load_template_file(tmpl_master_p)
     assert tmpl_master.required_data_variables(fset) == {"query"}
+    assert tmpl_master.delimiter == "\n\n"
+    assert tmpl_master.default_role == "user"
+    assert tmpl_master.mode == "auto"
+
+    # Simultaneous sections + master_template rejected
+    dual_tmpl_p = tmp_path / "dual_tmpl.yaml"
+    dual_tmpl_p.write_text(
+        'master_template: "{{ query }}"\n'
+        "sections:\n"
+        "  - id: s1\n"
+        '    content: "hello"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="both 'sections' and 'master_template'"):
+        load_template_file(dual_tmpl_p)
 
     # Shorthand without factors fails clearly
     with pytest.raises(ValueError, match="requires factors"):
@@ -292,13 +340,20 @@ def test_loaders_factors_template_and_seeds(tmp_path: Path):
 def test_client_resolution_and_cloud_gated_litellm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Verify `--client module:callable` resolution and `cloud`-gated LiteLLM `--model`."""
+    """Verify `--client module:callable` resolution (no CWD sys.path hijack) and `cloud`-gated LiteLLM `--model`."""
     _write_mock_client_module(tmp_path, module_name="tmp_client_res_mod")
     monkeypatch.chdir(tmp_path)
-    # Remove tmp_path from sys.path if present to prove CWD fallback works cleanly
-    monkeypatch.setattr(
-        sys, "path", [p for p in sys.path if p not in ("", str(tmp_path))]
-    )
+    # Remove tmp_path and "" from sys.path: load_client_from_spec MUST NOT hijack CWD!
+    clean_path = [p for p in sys.path if p not in ("", str(tmp_path))]
+    monkeypatch.setattr(sys, "path", list(clean_path))
+    monkeypatch.delitem(sys.modules, "tmp_client_res_mod", raising=False)
+
+    with pytest.raises(ImportError, match="PYTHONPATH"):
+        load_client_from_spec("tmp_client_res_mod:generator_fn")
+    assert sys.path == clean_path
+
+    # Once explicitly on sys.path (e.g. PYTHONPATH), module:callable resolves cleanly
+    monkeypatch.syspath_prepend(str(tmp_path))
 
     c_fn = load_client_from_spec("tmp_client_res_mod:generator_fn")
     assert isinstance(c_fn, CallableLLM)
@@ -474,51 +529,28 @@ def test_cli_tests_generate_review_freeze_stats_and_refresh_e2e(
     assert rejected_base_id not in all_dataset_ids
     assert disagreed_id in all_dataset_ids
 
-    # 5. Review export Markdown + edit + import (auto-detects .md)
+    # 5. Removed Markdown review format (--format md) is explicitly rejected (Decision D2)
     md_review = tmp_path / "review.md"
-    cli_main(
-        [
-            "tests",
-            "review",
-            "export",
-            str(tests_dir),
-            "--format",
-            "md",
-            "--out",
-            str(md_review),
-        ]
-    )
+    with pytest.raises(SystemExit) as exc_md:
+        cli_main(
+            [
+                "tests",
+                "review",
+                "export",
+                str(tests_dir),
+                "--format",
+                "md",
+                "--out",
+                str(md_review),
+            ]
+        )
+    assert exc_md.value.code == 2
     capsys.readouterr()
-    md_text = md_review.read_text(encoding="utf-8")
-    assert f"## Case `{disagreed_id}`" in md_text
 
-    # Pick an active pending targeted case to reject via [!] and a pending baseline case to accept via GFM checkbox
-    pending_targeted = next(
-        c for c in ts_after_csv.cases if c.kind == "targeted" and c.review == "pending"
-    )
-    pending_baseline = next(
-        c for c in ts_after_csv.cases if c.kind == "baseline" and c.review == "pending"
-    )
-
-    def _replace_case_accept(doc: str, cid: str, new_line: str) -> str:
-        marker = f"## Case `{cid}`"
-        head, tail = doc.split(marker, 1)
-        old_line = "- **accept:** `[ ]` <!-- set to [x] / yes (accept) or [!] / no (reject) -->"
-        assert old_line in tail
-        return head + marker + tail.replace(old_line, new_line, 1)
-
-    md_text = _replace_case_accept(md_text, pending_targeted.id, "- **accept:** `[!]`")
-    md_text = _replace_case_accept(md_text, pending_baseline.id, "- [x] **accept:**")
-    md_review.write_text(md_text, encoding="utf-8")
-
-    cli_main(["tests", "review", "import", str(tests_dir), str(md_review)])
-    assert "[md]" in capsys.readouterr().out
-
-    ts_after_md = TestSet.load(tests_dir)
-    assert ts_after_md.is_frozen
-    by_id_md = {c.id: c for c in ts_after_md.cases}
-    assert by_id_md[pending_targeted.id].review == "rejected"
-    assert by_id_md[pending_baseline.id].review == "accepted"
+    with pytest.raises(ValueError, match="only 'csv' is supported"):
+        export_review(ts_after_csv, md_review, fmt="md")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="only 'csv' is supported"):
+        import_review(ts_after_csv, csv_review, fmt="md")  # type: ignore[arg-type]
 
     # 6. Freeze command refuses already-frozen without --force, succeeds with --force
     with pytest.raises(SystemExit) as exc_info:
@@ -530,9 +562,9 @@ def test_cli_tests_generate_review_freeze_stats_and_refresh_e2e(
     assert "Frozen TestSet" in capsys.readouterr().out
 
     # 7. --refresh-confirmation in-place preserves discovery verbatim and replaces confirmation
-    old_disc_ids = {c.id for c in ts_after_md.cases if c.split == "discovery"}
-    old_conf_ids = {c.id for c in ts_after_md.cases if c.split == "confirmation"}
-    old_sha = ts_after_md.manifest.cases_sha256
+    old_disc_ids = {c.id for c in ts_after_csv.cases if c.split == "discovery"}
+    old_conf_ids = {c.id for c in ts_after_csv.cases if c.split == "confirmation"}
+    old_sha = ts_after_csv.manifest.cases_sha256
 
     cli_main(
         [
@@ -979,7 +1011,7 @@ factors:
 
     bad_sec_tmpl = tmp_path / "bad_sec.yaml"
     bad_sec_tmpl.write_text("sections:\n  - not_a_dict\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="must be a mapping"):
+    with pytest.raises(ValueError, match="valid dictionary"):
         load_template_file(bad_sec_tmpl)
 
     with pytest.raises(SystemExit) as exc_yaml:
@@ -1042,7 +1074,7 @@ factors:
     assert res_bom["rejected"] == 1
     assert ts.cases[0].review == "rejected"
 
-    # 5b. Conflicting simultaneous edits raise ValueError (CSV & Markdown)
+    # 5b. Conflicting simultaneous edits raise ValueError (CSV)
     conflict_csv = tmp_path / "conflict.csv"
     conflict_csv.write_text(
         f"id,review,accept\n{c_acc.id},pending,yes\n", encoding="utf-8"
@@ -1050,18 +1082,11 @@ factors:
     with pytest.raises(ValueError, match="Conflicting review edits"):
         import_review(ts, conflict_csv, freeze=False)
 
-    conflict_md = tmp_path / "conflict.md"
-    conflict_md.write_text(
-        f"## Case `{c_acc.id}`\n\n- [x] accept: no\n", encoding="utf-8"
-    )
-    with pytest.raises(ValueError, match="Conflicting checkbox"):
-        import_review(ts, conflict_md, freeze=False)
-
-    # Unbolded GFM checkbox `- [x] accept` works cleanly
-    unbold_md = tmp_path / "unbold.md"
-    unbold_md.write_text(f"## Case `{c_acc.id}`\n\n- [x] accept\n", encoding="utf-8")
-    res_unbold = import_review(ts, unbold_md, freeze=False)
-    assert res_unbold["accepted"] == 1
+    # Restore accepted state so stats assertion below checks active Unassigned row
+    accept_csv = tmp_path / "reaccept.csv"
+    accept_csv.write_text(f"id,accept\n{c_acc.id},yes\n", encoding="utf-8")
+    res_acc = import_review(ts, accept_csv, freeze=False)
+    assert res_acc["accepted"] == 1
 
     # 5c. Unsplit TestSet stats includes Unassigned column and unsplit warning
     stats_text = format_testset_stats(ts, min_targeted_items=1)
@@ -1119,3 +1144,128 @@ factors:
         )
     assert exc_targ_split.value.code == 1
     assert "--split confirmation" in capsys.readouterr().err
+
+
+def test_review_csv_formula_neutralization_unchanged_rows_zero_rows_and_no_tabulate(
+    tmp_path: Path,
+):
+    """Task 6.2 regressions: CSV formula neutralization, unchanged targets_factors, 0-row CSV, zero tabulate."""
+    # 1. Zero tabulate import anywhere in review.py
+    import prompt_prism.testgen.review as review_mod
+    from prompt_prism.testgen.review import parse_review_decision
+
+    assert not hasattr(review_mod, "tabulate")
+
+    # 2. CSV formula neutralization on =, +, -, @, \t, \r in display columns
+    factors = FactorSet(
+        [
+            Factor.binary(
+                id="A",
+                name="@admin_rule",
+                level_0_content="",
+                level_1_content="Return safe text.",
+            ),
+            Factor.binary(
+                id="B",
+                name="=evil_factor",
+                level_0_content="",
+                level_1_content="Return safe text.",
+            ),
+        ]
+    )
+    c_formula = TestCase(
+        inputs={"query": "formula test"},
+        target="ok",
+        checks=[CheckSpec(kind="exact", value="ok")],
+        reference_pass="=CMD|' /C calc'!A0",
+        reference_fail="+1+1",
+        kind="targeted",
+        intended_factor="A",
+        tagger_factors=["A"],
+        tagger_agrees=True,
+        targets_factors=["A", "manual_custom_tag"],
+        split="discovery",
+        review="pending",
+    )
+    c_formula_2 = TestCase(
+        inputs={"query": "formula test 2"},
+        target="ok",
+        checks=[CheckSpec(kind="exact", value="ok")],
+        reference_pass="-2+3",
+        reference_fail="\t=SUM(A1:A2)",
+        kind="targeted",
+        intended_factor="B",
+        tagger_factors=[],
+        tagger_agrees=False,
+        targets_factors=[],
+        split="discovery",
+        review="pending",
+    )
+    c_formula_3 = TestCase(
+        inputs={"query": "formula test 3"},
+        target="ok",
+        checks=[CheckSpec(kind="exact", value="ok")],
+        reference_pass="\r=HYPERLINK()",
+        reference_fail="@SUM(1,2)",
+        kind="baseline",
+        split="discovery",
+        review="pending",
+    )
+    ts = TestSet.create(
+        [c_formula, c_formula_2, c_formula_3], factors=factors, freeze=True
+    )
+
+    out_csv = tmp_path / "formula_review.csv"
+    exp_summary = export_review(ts, out_csv, fmt="csv")
+    assert exp_summary["exported"] == 3
+
+    with out_csv.open(encoding="utf-8", newline="") as f:
+        rows_by_id = {r["id"]: r for r in csv.DictReader(f)}
+
+    assert rows_by_id[c_formula.id]["intended_factor_name"] == "'@admin_rule"
+    assert rows_by_id[c_formula.id]["reference_pass"] == "'=CMD|' /C calc'!A0"
+    assert rows_by_id[c_formula.id]["reference_fail"] == "'+1+1"
+
+    assert rows_by_id[c_formula_2.id]["intended_factor_name"] == "'=evil_factor"
+    assert rows_by_id[c_formula_2.id]["reference_pass"] == "'-2+3"
+    assert rows_by_id[c_formula_2.id]["reference_fail"] == "'\t=SUM(A1:A2)"
+
+    assert rows_by_id[c_formula_3.id]["reference_pass"] == "'\r=HYPERLINK()"
+    assert rows_by_id[c_formula_3.id]["reference_fail"] == "'@SUM(1,2)"
+
+    # 3. import_review MUST NOT overwrite targets_factors on unchanged rows
+    edit_csv = tmp_path / "edit_one_row.csv"
+    edit_csv.write_text(
+        "id,accept,review\n"
+        f"{c_formula.id},,pending\n"
+        f"{c_formula_2.id},yes,pending\n",
+        encoding="utf-8",
+    )
+    imp_res = import_review(ts, edit_csv, freeze=True)
+    assert imp_res["rows_read"] == 2
+    assert imp_res["updated"] == 1
+    by_id = {c.id: c for c in ts.cases}
+    # Untouched c_formula kept its manual_custom_tag!
+    assert by_id[c_formula.id].targets_factors == ["A", "manual_custom_tag"]
+    # Changed c_formula_2 (accepted) synced intended_factor "B" into targets_factors!
+    assert by_id[c_formula_2.id].review == "accepted"
+    assert "B" in by_id[c_formula_2.id].targets_factors
+
+    # 4. 0-row review CSV exports and re-imports cleanly without crashing
+    zero_csv = tmp_path / "zero_disagreed.csv"
+    zero_exp = export_review(ts, zero_csv, only_disagreed=False, split="confirmation")
+    assert zero_exp["exported"] == 0
+    zero_imp = import_review(ts, zero_csv, freeze=True)
+    assert zero_imp["rows_read"] == 0
+    assert zero_imp["updated"] == 0
+
+    # 5. parse_review_decision preserves falsy 0 / False as rejected
+    assert parse_review_decision(0, None, "pending", case_id="c1") == "rejected"
+    assert parse_review_decision(False, None, "pending", case_id="c1") == "rejected"
+    assert parse_review_decision(1, None, "pending", case_id="c1") == "accepted"
+
+    # 6. format_testset_stats renders Markdown tables cleanly without tabulate
+    stats_out = format_testset_stats(ts, min_targeted_items=1)
+    assert "| Split" in stats_out
+    assert "| ID" in stats_out
+    assert "@admin_rule" in stats_out

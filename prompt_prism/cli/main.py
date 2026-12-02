@@ -956,7 +956,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     # tests review {export, import}
     review_parser = tests_sub.add_parser(
         "review",
-        help="Export or import human/agent review decisions (CSV or Markdown)",
+        help="Export or import human/agent review decisions (CSV)",
     )
     review_sub = review_parser.add_subparsers(
         dest="review_command", help="Review commands"
@@ -964,22 +964,22 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     rev_exp = review_sub.add_parser(
         "export",
-        help="Export TestSet cases for review (tagger-disagreed items sorted first)",
+        help="Export TestSet cases for CSV review (tagger-disagreed items sorted first)",
     )
     rev_exp.add_argument("test_dir", type=str, help="Path to TestSet directory")
     rev_exp.add_argument(
         "--format",
         type=str,
-        choices=("csv", "md"),
-        default=None,
-        help="Export format ('csv' or 'md'; inferred from --out extension if omitted)",
+        choices=("csv",),
+        default="csv",
+        help="Export format (only 'csv' is supported)",
     )
     rev_exp.add_argument(
         "--out",
         "-o",
         type=str,
         required=True,
-        help="Output review file path (e.g. review.csv or review.md)",
+        help="Output review CSV file path (e.g. review.csv)",
     )
     rev_exp.add_argument(
         "--split",
@@ -996,18 +996,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     rev_imp = review_sub.add_parser(
         "import",
-        help="Import accepted/rejected review decisions (auto-detects CSV/MD) and re-freeze",
+        help="Import accepted/rejected review decisions from CSV and re-freeze",
     )
     rev_imp.add_argument("test_dir", type=str, help="Path to TestSet directory")
-    rev_imp.add_argument(
-        "review_file", type=str, help="Edited review file (.csv or .md)"
-    )
+    rev_imp.add_argument("review_file", type=str, help="Edited CSV review file (.csv)")
     rev_imp.add_argument(
         "--format",
         type=str,
-        choices=("csv", "md"),
-        default=None,
-        help="Override review file format detection ('csv' or 'md')",
+        choices=("csv",),
+        default="csv",
+        help="Review file format (only 'csv' is supported)",
     )
     rev_imp.add_argument(
         "--no-freeze",
