@@ -100,5 +100,11 @@ profile = "black"
 line_length = 88
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-v --cov=prompt_prism --cov-report=term-missing"
+markers = [
+    "research: research benchmark and paper-reproducibility tests under tests/research/",
+    "slow: long-running replay or Monte Carlo tests",
+    "requires_local_data: tests requiring gitignored local datasets (e.g., Ys.pickle)",
+]

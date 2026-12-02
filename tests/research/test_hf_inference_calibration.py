@@ -1,13 +1,15 @@
 """
 Focused unit, synthetic-statistical, anti-conservative perturbation, and deterministic
-hash-replay tests for Phase 0 Task R3 (`research/hf_multi_prompt/inference_calibration.py`).
+replay tests for Phase 0 Task R3 (`research/hf_multi_prompt/inference_calibration.py`).
 """
 
 from __future__ import annotations
 
 import json
+import math
 import pickle
 from pathlib import Path
+from typing import Any, Set
 
 import numpy as np
 import pandas as pd
@@ -20,9 +22,12 @@ from research.hf_multi_prompt.inference_calibration import (
     NOMINAL_ALPHAS,
     PROCEDURES,
     REGIME_SPECIFICATIONS,
+    VOLATILE_SUMMARY_KEYS,
     adjust_pvalues_2d,
     evaluate_calibration_gates,
     evaluate_cubes_batch_inference,
+    extract_deterministic_result_payload,
+    hash_deterministic_result_payload,
     run_inference_calibration,
     run_regime_n1_additive_null,
     run_regime_n2_heterogeneous_2fi,
@@ -36,6 +41,8 @@ from research.hf_multi_prompt.run_experiments import (
     extract_cell_item_matrix,
     sha256_file,
 )
+
+pytestmark = pytest.mark.research
 
 # ==============================================================================
 # 1. Exact Mathematical Parity with `run_experiments.py` and `statsmodels`
@@ -55,6 +62,7 @@ def test_adjust_pvalues_2d_exact_statsmodels_parity():
             assert np.allclose(q_fast, q_ref, atol=1e-15)
 
 
+@pytest.mark.requires_local_data
 @pytest.mark.skipif(
     not (DATA_DIR / "Ys.pickle").exists(),
     reason="Requires gitignored local PromptEval Ys.pickle dataset",
@@ -314,18 +322,259 @@ def test_committed_calibration_artifacts_and_scientific_findings():
     assert float(sub_n4b.loc["sign_flip_2000", "by_global_power"]) >= 0.70
 
 
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise ValueError(f"Non-finite JSON constant disallowed: {token}")
+
+
+def _assert_json_parity(
+    actual: Any,
+    expected: Any,
+    *,
+    path: str = "root",
+    skip_paths: Set[str] | None = None,
+    rtol: float = 1e-9,
+    atol: float = 1e-12,
+) -> None:
+    skip = skip_paths or set()
+    if path in skip:
+        return
+
+    if isinstance(expected, dict):
+        assert isinstance(actual, dict), f"Type mismatch at {path}: expected dict"
+        act_keys = {k for k in actual if f"{path}.{k}" not in skip}
+        exp_keys = {k for k in expected if f"{path}.{k}" not in skip}
+        assert (
+            act_keys == exp_keys
+        ), f"Key mismatch at {path}: extra={act_keys - exp_keys}, missing={exp_keys - act_keys}"
+        for k in sorted(exp_keys):
+            _assert_json_parity(
+                actual[k],
+                expected[k],
+                path=f"{path}.{k}",
+                skip_paths=skip,
+                rtol=rtol,
+                atol=atol,
+            )
+    elif isinstance(expected, list):
+        assert isinstance(actual, list), f"Type mismatch at {path}: expected list"
+        assert len(actual) == len(
+            expected
+        ), f"Length mismatch at {path}: {len(actual)} != {len(expected)}"
+        for idx, (act_item, exp_item) in enumerate(zip(actual, expected)):
+            _assert_json_parity(
+                act_item,
+                exp_item,
+                path=f"{path}[{idx}]",
+                skip_paths=skip,
+                rtol=rtol,
+                atol=atol,
+            )
+    elif isinstance(expected, bool):
+        assert isinstance(actual, bool), f"Type mismatch at {path}: expected bool"
+        assert actual is expected, f"Bool mismatch at {path}: {actual} != {expected}"
+    elif isinstance(expected, int):
+        assert isinstance(actual, int) and not isinstance(
+            actual, bool
+        ), f"Type mismatch at {path}: expected int, got {type(actual)}"
+        assert actual == expected, f"Int mismatch at {path}: {actual} != {expected}"
+    elif isinstance(expected, float):
+        assert isinstance(actual, (int, float)) and not isinstance(
+            actual, bool
+        ), f"Type mismatch at {path}: expected float, got {type(actual)}"
+        assert math.isfinite(actual), f"Non-finite actual float at {path}: {actual}"
+        assert math.isfinite(
+            expected
+        ), f"Non-finite expected float at {path}: {expected}"
+        assert np.isclose(
+            actual, expected, rtol=rtol, atol=atol
+        ), f"Float mismatch at {path}: actual={actual} vs expected={expected}"
+    elif expected is None:
+        assert actual is None, f"Expected None at {path}, got {actual!r}"
+    else:
+        assert type(actual) is type(
+            expected
+        ), f"Type mismatch at {path}: {type(actual)} != {type(expected)}"
+        assert (
+            actual == expected
+        ), f"Value mismatch at {path}: {actual!r} != {expected!r}"
+
+
+def _assert_dataframe_parity(
+    actual_df: pd.DataFrame,
+    expected_df: pd.DataFrame,
+    *,
+    rtol: float = 1e-9,
+    atol: float = 1e-12,
+) -> None:
+    assert list(actual_df.columns) == list(expected_df.columns)
+    assert len(actual_df) == len(expected_df)
+    for col in expected_df.columns:
+        exp_s = expected_df[col]
+        act_s = actual_df[col]
+        if pd.api.types.is_bool_dtype(exp_s):
+            assert act_s.equals(exp_s), f"Bool column mismatch: {col}"
+        elif pd.api.types.is_float_dtype(exp_s) or pd.api.types.is_float_dtype(act_s):
+            assert np.allclose(
+                act_s.to_numpy(dtype=float),
+                exp_s.to_numpy(dtype=float),
+                rtol=rtol,
+                atol=atol,
+                equal_nan=True,
+            ), f"Float column mismatch: {col}"
+        elif pd.api.types.is_integer_dtype(exp_s):
+            assert np.array_equal(
+                act_s.to_numpy(), exp_s.to_numpy()
+            ), f"Int column mismatch: {col}"
+        else:
+            assert (
+                act_s.fillna("__NA__").astype(str).tolist()
+                == exp_s.fillna("__NA__").astype(str).tolist()
+            ), f"String column mismatch: {col}"
+
+
+def test_deterministic_payload_hashing_excludes_volatile_metadata():
+    assert VOLATILE_SUMMARY_KEYS == ("environment", "analysis_code_sha256")
+    base_summary = {
+        "task": "calibration_test",
+        "calibration_gate_evaluation": {
+            "primary_item_clustered_t_standard_n_pass": True,
+            "max_type1": 0.052,
+        },
+        "analysis_code_sha256": {
+            "research/hf_multi_prompt/inference_calibration.py": "aaaa",
+            "research/hf_multi_prompt/run_experiments.py": "bbbb",
+        },
+        "environment": {
+            "python_version": "3.11.15",
+            "platform": "macOS-27.0.1-arm64",
+            "numpy_version": "2.4.6",
+        },
+    }
+    different_host_and_code = {
+        **base_summary,
+        "analysis_code_sha256": {
+            "research/hf_multi_prompt/inference_calibration.py": "cccc",
+            "research/hf_multi_prompt/run_experiments.py": "dddd",
+        },
+        "environment": {
+            "python_version": "3.13.2",
+            "platform": "Linux-6.8.0-x86_64",
+            "numpy_version": "2.9.0",
+        },
+    }
+    assert hash_deterministic_result_payload(
+        base_summary
+    ) == hash_deterministic_result_payload(different_host_and_code)
+    extracted = extract_deterministic_result_payload(base_summary)
+    assert "environment" not in extracted
+    assert "analysis_code_sha256" not in extracted
+
+    mutated = {
+        **base_summary,
+        "calibration_gate_evaluation": {
+            "primary_item_clustered_t_standard_n_pass": False,
+            "max_type1": 0.052,
+        },
+    }
+    assert hash_deterministic_result_payload(
+        base_summary
+    ) != hash_deterministic_result_payload(mutated)
+
+
+@pytest.mark.slow
+@pytest.mark.requires_local_data
 @pytest.mark.skipif(
     not (DATA_DIR / "Ys.pickle").exists(),
     reason="Requires gitignored local PromptEval Ys.pickle dataset",
 )
-def test_fixed_seed_replay_reproduces_exact_artifact_hashes(tmp_path: Path):
-    expected_csv_hash = sha256_file(RESULTS_DIR / "inference_calibration.csv")
-    expected_json_hash = sha256_file(RESULTS_DIR / "inference_calibration_summary.json")
+def test_fixed_seed_replay_matches_committed_artifacts_and_is_deterministic(
+    tmp_path: Path,
+):
+    committed_csv = pd.read_csv(RESULTS_DIR / "inference_calibration.csv")
+    committed_summary = json.loads(
+        (RESULTS_DIR / "inference_calibration_summary.json").read_text(encoding="utf-8")
+    )
 
-    run_inference_calibration(output_dir=tmp_path)
+    # 1. Full fixed-seed replay vs committed artifacts: numerical parity + schema/verdict equality
+    full_dir = tmp_path / "full"
+    _, replay_summary = run_inference_calibration(output_dir=full_dir)
 
-    replay_csv_hash = sha256_file(tmp_path / "inference_calibration.csv")
-    replay_json_hash = sha256_file(tmp_path / "inference_calibration_summary.json")
+    full_csv_path = full_dir / "inference_calibration.csv"
+    full_json_path = full_dir / "inference_calibration_summary.json"
+    assert b"\r\n" not in full_csv_path.read_bytes()
+    assert b"\r\n" not in full_json_path.read_bytes()
 
-    assert replay_csv_hash == expected_csv_hash
-    assert replay_json_hash == expected_json_hash
+    replay_csv_hash = sha256_file(full_csv_path)
+    csv_artifact_key = "research/hf_multi_prompt/results/inference_calibration.csv"
+    assert replay_summary["output_artifact_sha256"][csv_artifact_key] == replay_csv_hash
+    assert set(replay_summary["output_artifact_sha256"]) == set(
+        committed_summary["output_artifact_sha256"]
+    )
+
+    written_summary = json.loads(
+        full_json_path.read_text(encoding="utf-8"),
+        parse_constant=_reject_nonfinite_json_constant,
+    )
+    replay_payload_sha = hash_deterministic_result_payload(written_summary)
+
+    # Mutating volatile host/runtime metadata and source-code digests must not alter payload hash
+    altered_volatile_summary = {
+        **written_summary,
+        "environment": {
+            **written_summary["environment"],
+            "platform": "Synthetic-OS-99.0",
+            "numpy_version": "9.9.9",
+        },
+        "analysis_code_sha256": {
+            k: "0" * 64 for k in written_summary["analysis_code_sha256"]
+        },
+    }
+    assert replay_payload_sha == hash_deterministic_result_payload(
+        altered_volatile_summary
+    )
+
+    # CSV numerical & schema parity against committed artifact
+    _assert_dataframe_parity(
+        pd.read_csv(full_csv_path), committed_csv, rtol=1e-9, atol=1e-12
+    )
+
+    # JSON numerical parity + schema/verdict equality against committed artifact
+    # (excluding volatile `environment`, `analysis_code_sha256`, and cross-platform CSV byte hash)
+    _assert_json_parity(
+        extract_deterministic_result_payload(written_summary),
+        extract_deterministic_result_payload(committed_summary),
+        skip_paths={f"root.output_artifact_sha256.{csv_artifact_key}"},
+        rtol=1e-9,
+        atol=1e-12,
+    )
+    assert (
+        written_summary["calibration_gate_evaluation"]["procedure_verdicts"]
+        == committed_summary["calibration_gate_evaluation"]["procedure_verdicts"]
+    )
+
+    # 2. Exact same-process byte-for-byte determinism across independent fixed-seed runs
+    fast_replicates = {
+        "n1_standard": 10,
+        "n1_small26": 10,
+        "n2a_hetero": 10,
+        "n2b_semi": 10,
+        "empirical_mmlu": 5,
+        "empirical_slab": 10,
+    }
+    det1_dir = tmp_path / "det1"
+    det2_dir = tmp_path / "det2"
+    _, sum1 = run_inference_calibration(
+        output_dir=det1_dir, replicate_counts=fast_replicates
+    )
+    _, sum2 = run_inference_calibration(
+        output_dir=det2_dir, replicate_counts=fast_replicates
+    )
+    assert sha256_file(det1_dir / "inference_calibration.csv") == sha256_file(
+        det2_dir / "inference_calibration.csv"
+    )
+    assert sha256_file(det1_dir / "inference_calibration_summary.json") == sha256_file(
+        det2_dir / "inference_calibration_summary.json"
+    )
+    assert hash_deterministic_result_payload(sum1) == hash_deterministic_result_payload(
+        sum2
+    )

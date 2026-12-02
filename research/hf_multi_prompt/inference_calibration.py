@@ -36,8 +36,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 import scipy
-from scipy import stats
 import statsmodels
+from scipy import stats
 
 from research.hf_multi_prompt.run_experiments import (
     BBH_MODELS,
@@ -52,8 +52,34 @@ from research.hf_multi_prompt.run_experiments import (
     extract_cell_item_matrix,
     extract_unique_cell_map,
     sha256_file,
+    sha256_text,
     verify_source_hashes,
 )
+
+VOLATILE_SUMMARY_KEYS: Tuple[str, ...] = (
+    "environment",
+    "analysis_code_sha256",
+)
+
+
+def extract_deterministic_result_payload(summary: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the deterministic calibration result payload without volatile metadata.
+
+    Excludes volatile host/runtime metadata (`environment`) and source-code
+    digests (`analysis_code_sha256`) so OS/NumPy point releases or code
+    formatting do not break deterministic result payload hashing.
+    """
+    return {k: v for k, v in summary.items() if k not in VOLATILE_SUMMARY_KEYS}
+
+
+def hash_deterministic_result_payload(summary: Dict[str, Any]) -> str:
+    """Compute SHA-256 of the deterministic calibration result payload."""
+    payload = extract_deterministic_result_payload(summary)
+    canonical_json = (
+        json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    )
+    return sha256_text(canonical_json)
+
 
 NOMINAL_ALPHAS: Tuple[float, ...] = (0.005, 0.01, 0.025, 0.05, 0.10)
 
@@ -300,6 +326,7 @@ REGIME_SPECIFICATIONS: Dict[str, Dict[str, Any]] = {
 # 1. Core Vectorized Inference & Multiplicity Primitives
 # ==============================================================================
 
+
 def _draw_packed_rademacher_bits(
     rng: np.random.Generator,
     n_perm: int,
@@ -358,11 +385,15 @@ def evaluate_cubes_batch_inference(
     if arr.ndim == 2:
         arr = arr[None, :, :]
     if np.isnan(arr).any():
-        raise ValueError("Missing values detected in Y_batch; complete item blocks required.")
+        raise ValueError(
+            "Missing values detected in Y_batch; complete item blocks required."
+        )
     B_cubes, K, N = arr.shape
     num_factors = X_pm.shape[1]
     if K != X_pm.shape[0]:
-        raise ValueError(f"Row mismatch between Y_batch ({K}) and X_pm ({X_pm.shape[0]})")
+        raise ValueError(
+            f"Row mismatch between Y_batch ({K}) and X_pm ({X_pm.shape[0]})"
+        )
     if N < 2:
         raise ValueError(f"At least 2 item blocks required, got N={N}")
     if se_scale_cluster <= 0.0:
@@ -376,7 +407,7 @@ def evaluate_cubes_batch_inference(
     ss_tot = np.sum((arr - y_bar) ** 2, axis=(1, 2))  # (B_cubes,)
     item_means = arr.mean(axis=1)  # (B_cubes, N)
     ss_item = K * np.sum((item_means - y_bar[:, 0, :]) ** 2, axis=1)  # (B_cubes,)
-    ss_factors = (K * N / 4.0) * (taus ** 2)  # (B_cubes, k)
+    ss_factors = (K * N / 4.0) * (taus**2)  # (B_cubes, k)
     ss_model = np.sum(ss_factors, axis=1)  # (B_cubes,)
 
     df_u = K * N - 1 - num_factors
@@ -417,7 +448,7 @@ def evaluate_cubes_batch_inference(
     )
     f_over_t2 = np.where(
         estimable_b[:, None] & (~zero_var_mask),
-        ((K / 4.0) * (sd_c ** 2)) / np.maximum(1e-30, mse_b[:, None]),
+        ((K / 4.0) * (sd_c**2)) / np.maximum(1e-30, mse_b[:, None]),
         1.0,
     )
 
@@ -458,13 +489,16 @@ def evaluate_cubes_batch_inference(
     }
     if pvalue_transform is not None:
         for proc in PROCEDURES:
-            out[proc] = np.clip(np.asarray(pvalue_transform(out[proc]), dtype=float), 0.0, 1.0)
+            out[proc] = np.clip(
+                np.asarray(pvalue_transform(out[proc]), dtype=float), 0.0, 1.0
+            )
     return out
 
 
 # ==============================================================================
 # 2. Multi-Family Accumulator Across Independent Monte Carlo Replicates
 # ==============================================================================
+
 
 def _mc_mean_and_se(values: np.ndarray) -> Tuple[float, float]:
     arr = np.asarray(values, dtype=float)
@@ -566,7 +600,9 @@ def summarize_panel_replicates_to_rows(
         ]
         fam_fdr = {fk: np.empty((R, len(alphas)), dtype=float) for fk in fam_keys}
         fam_fwer = {fk: np.empty((R, len(alphas)), dtype=float) for fk in fam_keys}
-        fam_power = {fk: np.full((R, len(alphas)), np.nan, dtype=float) for fk in fam_keys}
+        fam_power = {
+            fk: np.full((R, len(alphas)), np.nan, dtype=float) for fk in fam_keys
+        }
 
         alt_global = np.broadcast_to(alt_2d.reshape(1, n_tests), (R, n_tests))
         null_global = ~alt_global
@@ -608,7 +644,9 @@ def summarize_panel_replicates_to_rows(
                     [P_all[:, c_l, :].reshape(R, m_size) for c_l in c_lists], axis=1
                 )  # (R, n_grp, m_size)
                 alt_grp = np.broadcast_to(
-                    np.stack([alt_2d[c_l].ravel() for c_l in c_lists], axis=0)[None, :, :],
+                    np.stack([alt_2d[c_l].ravel() for c_l in c_lists], axis=0)[
+                        None, :, :
+                    ],
                     (R, n_grp, m_size),
                 )
                 null_grp = ~alt_grp
@@ -657,7 +695,8 @@ def summarize_panel_replicates_to_rows(
             ceiling = float(ceilings_map[str(alpha)])
             if np.isclose(alpha, 0.05):
                 passes_raw = bool(
-                    (t1_mean <= gates["raw_alpha_005_point_max"]) and (t1_up95 <= ceiling)
+                    (t1_mean <= gates["raw_alpha_005_point_max"])
+                    and (t1_up95 <= ceiling)
                 )
             else:
                 passes_raw = bool(t1_up95 <= ceiling)
@@ -740,7 +779,10 @@ def summarize_panel_replicates_to_rows(
                     t1_u = t1_m + 1.96 * t1_s
                     ceiling = float(ceilings_map[str(alpha)])
                     if np.isclose(alpha, 0.05):
-                        p_raw = bool((t1_m <= gates["raw_alpha_005_point_max"]) and (t1_u <= ceiling))
+                        p_raw = bool(
+                            (t1_m <= gates["raw_alpha_005_point_max"])
+                            and (t1_u <= ceiling)
+                        )
                     else:
                         p_raw = bool(t1_u <= ceiling)
                     s_row: Dict[str, Any] = {
@@ -789,6 +831,7 @@ def summarize_panel_replicates_to_rows(
 # 3. Synthetic Regimes N1 and N2
 # ==============================================================================
 
+
 def run_regime_n1_additive_null(
     *,
     regime_id: str,
@@ -813,14 +856,19 @@ def run_regime_n1_additive_null(
     X_pm = build_cube_design_matrices(num_factors)["X_pm"]
     K = 1 << num_factors
     n_cubes = n_models * n_tasks
-    cube_model_ids = [f"synth_model_{m:02d}" for m in range(n_models) for _ in range(n_tasks)]
+    cube_model_ids = [
+        f"synth_model_{m:02d}" for m in range(n_models) for _ in range(n_tasks)
+    ]
     cube_n_items = np.full(n_cubes, n_items, dtype=int)
 
     rng_data = np.random.default_rng(seed_data)
     rng_200 = np.random.default_rng(seed_sf200)
     rng_2000 = np.random.default_rng(seed_sf2000)
 
-    p_reps = {proc: np.empty((n_replicates, n_cubes, num_factors), dtype=float) for proc in PROCEDURES}
+    p_reps = {
+        proc: np.empty((n_replicates, n_cubes, num_factors), dtype=float)
+        for proc in PROCEDURES
+    }
     mse_reds: List[float] = []
 
     for r in range(n_replicates):
@@ -897,7 +945,9 @@ def run_regime_n2_heterogeneous_2fi(
     K = 32
     X_pm = build_cube_design_matrices(num_factors)["X_pm"]
     n_cubes = n_models * n_tasks
-    cube_model_ids = [f"synth_model_{m:02d}" for m in range(n_models) for _ in range(n_tasks)]
+    cube_model_ids = [
+        f"synth_model_{m:02d}" for m in range(n_models) for _ in range(n_tasks)
+    ]
     cube_n_items = np.full(n_cubes, n_items, dtype=int)
 
     is_semi_null = abs(planted_factor0_shift) > 1e-12
@@ -906,9 +956,15 @@ def run_regime_n2_heterogeneous_2fi(
         pair_cols = (1, 2)
         is_alt = np.zeros((n_cubes, num_factors), dtype=bool)
         extra_strata = {
-            "high_var_null": np.broadcast_to(np.array([True, False, False, False, False]), (n_cubes, 5)),
-            "twofi_coupled_null": np.broadcast_to(np.array([False, True, True, False, False]), (n_cubes, 5)),
-            "low_var_null": np.broadcast_to(np.array([False, False, False, True, True]), (n_cubes, 5)),
+            "high_var_null": np.broadcast_to(
+                np.array([True, False, False, False, False]), (n_cubes, 5)
+            ),
+            "twofi_coupled_null": np.broadcast_to(
+                np.array([False, True, True, False, False]), (n_cubes, 5)
+            ),
+            "low_var_null": np.broadcast_to(
+                np.array([False, False, False, True, True]), (n_cubes, 5)
+            ),
         }
     else:
         gammas = np.array([0.30, 0.65, 0.30, 0.30, 0.06], dtype=float)
@@ -916,9 +972,15 @@ def run_regime_n2_heterogeneous_2fi(
         is_alt = np.zeros((n_cubes, num_factors), dtype=bool)
         is_alt[:, 0] = True
         extra_strata = {
-            "high_var_null": np.broadcast_to(np.array([False, True, False, False, False]), (n_cubes, 5)),
-            "twofi_coupled_null": np.broadcast_to(np.array([False, False, True, True, False]), (n_cubes, 5)),
-            "low_var_null": np.broadcast_to(np.array([False, False, False, False, True]), (n_cubes, 5)),
+            "high_var_null": np.broadcast_to(
+                np.array([False, True, False, False, False]), (n_cubes, 5)
+            ),
+            "twofi_coupled_null": np.broadcast_to(
+                np.array([False, False, True, True, False]), (n_cubes, 5)
+            ),
+            "low_var_null": np.broadcast_to(
+                np.array([False, False, False, False, True]), (n_cubes, 5)
+            ),
         }
 
     x_pair = (X_pm[:, pair_cols[0]] * X_pm[:, pair_cols[1]])[None, :, None]  # (1, K, 1)
@@ -928,7 +990,10 @@ def run_regime_n2_heterogeneous_2fi(
     rng_200 = np.random.default_rng(seed_sf200)
     rng_2000 = np.random.default_rng(seed_sf2000)
 
-    p_reps = {proc: np.empty((n_replicates, n_cubes, num_factors), dtype=float) for proc in PROCEDURES}
+    p_reps = {
+        proc: np.empty((n_replicates, n_cubes, num_factors), dtype=float)
+        for proc in PROCEDURES
+    }
     mse_reds: List[float] = []
     f_ratios: List[np.ndarray] = []
 
@@ -993,6 +1058,7 @@ def run_regime_n2_heterogeneous_2fi(
 # 4. Empirically Anchored Regimes N3 and N4 on Real MMLU & SLAB Cubes
 # ==============================================================================
 
+
 def load_empirical_benchmark_panels(
     Ys: Dict[str, Any],
     estimators: Sequence[str] = ("legacy_first", "cell_mean", "cell_mean_unique"),
@@ -1022,7 +1088,10 @@ def load_empirical_benchmark_panels(
             mats = np.array(
                 [
                     extract_cell_item_matrix(
-                        Ys["MMLU"][t_name][m_i], all_cells_5, mmlu_maps[est], estimator=est
+                        Ys["MMLU"][t_name][m_i],
+                        all_cells_5,
+                        mmlu_maps[est],
+                        estimator=est,
                     )
                     for m_i in range(len(MMLU_MODELS))
                 ],
@@ -1043,7 +1112,9 @@ def load_empirical_benchmark_panels(
     for bench, model_list in [("BBH", BBH_MODELS), ("LMentry", LMENTRY_MODELS)]:
         for fpath in sorted((DATA_DIR / "templates" / bench).glob("*.csv")):
             df_t = pd.read_csv(fpath)
-            df_m, lmap, cmap = build_slab_mapping_table_for_task(df_t, bench, fpath.stem)
+            df_m, lmap, cmap = build_slab_mapping_table_for_task(
+                df_t, bench, fpath.stem
+            )
             if len(lmap) < 16:
                 continue
             umap = extract_unique_cell_map(df_m)
@@ -1056,7 +1127,10 @@ def load_empirical_benchmark_panels(
                 mats = np.array(
                     [
                         extract_cell_item_matrix(
-                            Ys[bench][fpath.stem][m_i], all_cells_4, t_maps[est], estimator=est
+                            Ys[bench][fpath.stem][m_i],
+                            all_cells_4,
+                            t_maps[est],
+                            estimator=est,
                         )
                         for m_i in range(len(model_list))
                     ],
@@ -1145,8 +1219,14 @@ def run_regime_n3_sharp_randomization(
                 Y_no_main = Y_blk - 0.5 * np.einsum("ck,mkn->mcn", X_pm, C_blk)
                 n3b_precomp.append((Y_no_main, C_tilde))
 
-            p_n3a = {proc: np.empty((n_reps, n_cubes, num_factors), dtype=float) for proc in PROCEDURES}
-            p_n3b = {proc: np.empty((n_reps, n_cubes, num_factors), dtype=float) for proc in PROCEDURES}
+            p_n3a = {
+                proc: np.empty((n_reps, n_cubes, num_factors), dtype=float)
+                for proc in PROCEDURES
+            }
+            p_n3b = {
+                proc: np.empty((n_reps, n_cubes, num_factors), dtype=float)
+                for proc in PROCEDURES
+            }
 
             for r in range(n_reps):
                 for b_idx, blk in enumerate(blocks):
@@ -1165,7 +1245,9 @@ def run_regime_n3_sharp_randomization(
 
                     # N3b: shared item-level Rademacher sign flip on de-meaned empirical contrasts
                     Y_no_main, C_tilde = n3b_precomp[b_idx]
-                    signs = 2.0 * _draw_packed_rademacher_bits(rng_rad, 1, N_t) - 1.0  # (1, N_t)
+                    signs = (
+                        2.0 * _draw_packed_rademacher_bits(rng_rad, 1, N_t) - 1.0
+                    )  # (1, N_t)
                     C_rad = C_tilde * signs[None, :, :]
                     Y_rad = Y_no_main + 0.5 * np.einsum("ck,mkn->mcn", X_pm, C_rad)
                     inf_b = evaluate_cubes_batch_inference(
@@ -1321,15 +1403,27 @@ def run_regime_n4_item_bootstrap(
                 Y_blk = blk["Y"]
                 C_blk = np.einsum("ck,mcn->mkn", X_pm, Y_blk) / scale
                 c_bar = C_blk.mean(axis=2, keepdims=True)
-                centered_blocks.append(Y_blk - 0.5 * np.einsum("ck,mkn->mcn", X_pm, c_bar))
+                centered_blocks.append(
+                    Y_blk - 0.5 * np.einsum("ck,mkn->mcn", X_pm, c_bar)
+                )
 
             # Planted 80/20 blocks for N4b
             planted_blocks, is_alt_planted = _build_planted_partial_null_mask(
-                blocks, X_pm, target_alt_fraction=0.20, rng_design=rng_design_b, snr_theta=4.2
+                blocks,
+                X_pm,
+                target_alt_fraction=0.20,
+                rng_design=rng_design_b,
+                snr_theta=4.2,
             )
 
-            p_n4a = {proc: np.empty((n_reps, n_cubes, num_factors), dtype=float) for proc in PROCEDURES}
-            p_n4b = {proc: np.empty((n_reps, n_cubes, num_factors), dtype=float) for proc in PROCEDURES}
+            p_n4a = {
+                proc: np.empty((n_reps, n_cubes, num_factors), dtype=float)
+                for proc in PROCEDURES
+            }
+            p_n4b = {
+                proc: np.empty((n_reps, n_cubes, num_factors), dtype=float)
+                for proc in PROCEDURES
+            }
 
             for r in range(n_reps):
                 for b_idx, blk in enumerate(blocks):
@@ -1369,7 +1463,9 @@ def run_regime_n4_item_bootstrap(
 
             # Separate standard-N (N=100, 162 cubes) vs small-N (N=26 word_not_containing, 16 cubes) on SLAB
             if cohort_name == "SLAB":
-                std_mask = cube_n_items >= CALIBRATION_TOLERANCE_GATES["standard_n_min_items"]
+                std_mask = (
+                    cube_n_items >= CALIBRATION_TOLERANCE_GATES["standard_n_min_items"]
+                )
                 sm_mask = ~std_mask
                 for sub_cohort, c_mask in [
                     ("SLAB_STANDARD_N100", std_mask),
@@ -1384,7 +1480,9 @@ def run_regime_n4_item_bootstrap(
                             cohort=sub_cohort,
                             estimator=est,
                             p_replicates=p_sub,
-                            is_alt_mask=np.zeros((int(np.sum(c_mask)), num_factors), dtype=bool),
+                            is_alt_mask=np.zeros(
+                                (int(np.sum(c_mask)), num_factors), dtype=bool
+                            ),
                             cube_model_ids=sub_models,
                             cube_n_items=sub_n,
                         )
@@ -1408,6 +1506,7 @@ def run_regime_n4_item_bootstrap(
 # ==============================================================================
 # 5. Registered Calibration Gate Engine
 # ==============================================================================
+
 
 def evaluate_calibration_gates(
     df_cal: pd.DataFrame,
@@ -1448,7 +1547,8 @@ def evaluate_calibration_gates(
         ceiling = float(ceilings_map[alpha_key])
 
         raw_violation = t1_up95 > ceiling or (
-            np.isclose(alpha, 0.05) and t1_point > float(gates["raw_alpha_005_point_max"])
+            np.isclose(alpha, 0.05)
+            and t1_point > float(gates["raw_alpha_005_point_max"])
         )
 
         # 1. Small-N (< 100 items, e.g. 26-item word_not_containing) isolated qualification gate
@@ -1472,7 +1572,11 @@ def evaluate_calibration_gates(
 
         # For N4a on SLAB, standard-N eligibility is evaluated on SLAB_STANDARD_N100
         # so small-N=26 inflation is isolated in `small_n_flags` rather than conflated.
-        if regime_id == "N4a_bootstrap_centered_null" and cohort == "SLAB" and stratum == "all_contrasts":
+        if (
+            regime_id == "N4a_bootstrap_centered_null"
+            and cohort == "SLAB"
+            and stratum == "all_contrasts"
+        ):
             continue
 
         # 2. Raw calibration curve check:
@@ -1537,7 +1641,9 @@ def evaluate_calibration_gates(
                         "cohort": cohort,
                         "estimator": estimator,
                         "procedure": proc,
-                        "sign_flip_min_achievable_p": float(row["sign_flip_min_achievable_p"]),
+                        "sign_flip_min_achievable_p": float(
+                            row["sign_flip_min_achievable_p"]
+                        ),
                         "per_cube_by": bool(row["resolution_limited_per_cube_by"]),
                         "per_model_bh": bool(row["resolution_limited_per_model_bh"]),
                         "global_bh": bool(row["resolution_limited_global_bh"]),
@@ -1548,12 +1654,18 @@ def evaluate_calibration_gates(
 
             if reg_fam in ("N1", "N2", "N3") or has_alts:
                 # Full BH & BY FDR gates across per_cube, per_model, and global_cohort!
-                for fk in ["bh_per_cube", "by_per_cube", "bh_per_model", "by_per_model"]:
+                for fk in [
+                    "bh_per_cube",
+                    "by_per_cube",
+                    "bh_per_model",
+                    "by_per_model",
+                ]:
                     fdr_pt = float(row[f"{fk}_fdr"])
                     fdr_up = fdr_pt + 1.96 * float(row[f"{fk}_fdr_mcse"])
-                    if (
-                        fdr_pt > float(gates["bh_by_fdr_005_point_max_per_cube_or_model"])
-                        or fdr_up > float(gates["bh_by_fdr_005_mc_upper95_max_per_cube_or_model"])
+                    if fdr_pt > float(
+                        gates["bh_by_fdr_005_point_max_per_cube_or_model"]
+                    ) or fdr_up > float(
+                        gates["bh_by_fdr_005_mc_upper95_max_per_cube_or_model"]
                     ):
                         proc_anti_conservative[proc] = True
                         failed_checks.append(
@@ -1567,7 +1679,11 @@ def evaluate_calibration_gates(
                                 "nominal_alpha": alpha,
                                 "observed_point": fdr_pt,
                                 "observed_mc_upper95": fdr_up,
-                                "ceiling": float(gates["bh_by_fdr_005_mc_upper95_max_per_cube_or_model"]),
+                                "ceiling": float(
+                                    gates[
+                                        "bh_by_fdr_005_mc_upper95_max_per_cube_or_model"
+                                    ]
+                                ),
                             }
                         )
 
@@ -1575,12 +1691,18 @@ def evaluate_calibration_gates(
                     fdr_pt = float(row[f"{fk}_fdr"])
                     fdr_up = fdr_pt + 1.96 * float(row[f"{fk}_fdr_mcse"])
                     if has_alts:
-                        pt_max = float(gates["bh_by_fdr_005_point_max_global_partial_null"])
-                        up_max = float(gates["bh_by_fdr_005_mc_upper95_max_global_partial_null"])
+                        pt_max = float(
+                            gates["bh_by_fdr_005_point_max_global_partial_null"]
+                        )
+                        up_max = float(
+                            gates["bh_by_fdr_005_mc_upper95_max_global_partial_null"]
+                        )
                         violated = (fdr_pt > pt_max) or (fdr_up > up_max)
                         ceil_used = up_max
                     else:
-                        pt_max = float(gates["bh_by_fdr_005_point_max_global_complete_null"])
+                        pt_max = float(
+                            gates["bh_by_fdr_005_point_max_global_complete_null"]
+                        )
                         violated = fdr_pt > pt_max
                         ceil_used = pt_max
                     if violated:
@@ -1644,7 +1766,9 @@ def evaluate_calibration_gates(
                 for fk in ["bh_per_model", "by_per_model", "bh_global", "by_global"]:
                     fdr_pt = float(row[f"{fk}_fdr"])
                     fdr_up = fdr_pt + 1.96 * float(row[f"{fk}_fdr_mcse"])
-                    if fdr_pt > float(gates["bh_by_fdr_005_point_max_global_complete_null"]):
+                    if fdr_pt > float(
+                        gates["bh_by_fdr_005_point_max_global_complete_null"]
+                    ):
                         skewed_bootstrap_tail_flags.append(
                             {
                                 "flag_type": f"{fk}_complete_null_extreme_tail_skewness_fwer",
@@ -1655,7 +1779,9 @@ def evaluate_calibration_gates(
                                 "observed_point": fdr_pt,
                                 "observed_mc_upper95": fdr_up,
                                 "reference_ceiling": float(
-                                    gates["bh_by_fdr_005_point_max_global_complete_null"]
+                                    gates[
+                                        "bh_by_fdr_005_point_max_global_complete_null"
+                                    ]
                                 ),
                             }
                         )
@@ -1664,10 +1790,9 @@ def evaluate_calibration_gates(
             if has_alts and cohort in ("SYNTHETIC_SEMI_NULL", "MMLU"):
                 pw_cube = float(row["bh_per_cube_power"])
                 pw_glob = float(row["bh_global_power"])
-                if (
-                    pw_cube < float(gates["planted_power_005_min_bh_per_cube"])
-                    or pw_glob < float(gates["planted_power_005_min_bh_global"])
-                ):
+                if pw_cube < float(
+                    gates["planted_power_005_min_bh_per_cube"]
+                ) or pw_glob < float(gates["planted_power_005_min_bh_global"]):
                     proc_low_power[proc] = True
                     failed_checks.append(
                         {
@@ -1680,8 +1805,12 @@ def evaluate_calibration_gates(
                             "nominal_alpha": alpha,
                             "bh_per_cube_power": pw_cube,
                             "bh_global_power": pw_glob,
-                            "required_per_cube_power": float(gates["planted_power_005_min_bh_per_cube"]),
-                            "required_global_power": float(gates["planted_power_005_min_bh_global"]),
+                            "required_per_cube_power": float(
+                                gates["planted_power_005_min_bh_per_cube"]
+                            ),
+                            "required_global_power": float(
+                                gates["planted_power_005_min_bh_global"]
+                            ),
                         }
                     )
 
@@ -1704,7 +1833,9 @@ def evaluate_calibration_gates(
             paper_disposition = "RETAINED_PRIMARY_CALIBRATED_STANDARD_N"
 
         has_small_n_flag = any(f["procedure"] == proc for f in small_n_flags)
-        has_skew_tail_flag = any(f["procedure"] == proc for f in skewed_bootstrap_tail_flags)
+        has_skew_tail_flag = any(
+            f["procedure"] == proc for f in skewed_bootstrap_tail_flags
+        )
         procedure_verdicts[proc] = {
             "verdict": status,
             "paper_claim_disposition": paper_disposition,
@@ -1717,7 +1848,8 @@ def evaluate_calibration_gates(
 
     return {
         "primary_item_clustered_t_standard_n_pass": (
-            procedure_verdicts["item_clustered_t"]["verdict"] == "PASS_CALIBRATED_STANDARD_N"
+            procedure_verdicts["item_clustered_t"]["verdict"]
+            == "PASS_CALIBRATED_STANDARD_N"
         ),
         "fixed_block_rcbd_fails_anti_conservative": bool(
             proc_anti_conservative["fixed_block_rcbd"]
@@ -1739,6 +1871,7 @@ def evaluate_calibration_gates(
 # ==============================================================================
 # 6. Post-Calibration Observed Benchmark Detection Audit (1,033 Real Cubes)
 # ==============================================================================
+
 
 def compute_post_calibration_observed_audit(
     panels: Dict[str, Any],
@@ -1768,7 +1901,10 @@ def compute_post_calibration_observed_audit(
             slices, model_ids, cube_n_items = _flatten_task_blocks_metadata(blocks)
             n_cubes = len(model_ids)
 
-            p_obs = {proc: np.empty((n_cubes, num_factors), dtype=float) for proc in PROCEDURES}
+            p_obs = {
+                proc: np.empty((n_cubes, num_factors), dtype=float)
+                for proc in PROCEDURES
+            }
             zero_var = np.empty((n_cubes, num_factors), dtype=bool)
             f_ratios = np.empty((n_cubes, num_factors), dtype=float)
             mse_reds = np.empty(n_cubes, dtype=float)
@@ -1804,7 +1940,9 @@ def compute_post_calibration_observed_audit(
 
             subsets = [(cohort_name, np.ones(n_cubes, dtype=bool))]
             if cohort_name == "SLAB":
-                std_m = cube_n_items >= CALIBRATION_TOLERANCE_GATES["standard_n_min_items"]
+                std_m = (
+                    cube_n_items >= CALIBRATION_TOLERANCE_GATES["standard_n_min_items"]
+                )
                 subsets.append(("SLAB_STANDARD_N100", std_m))
                 subsets.append(("SLAB_SMALL_N26", ~std_m))
 
@@ -1825,16 +1963,27 @@ def compute_post_calibration_observed_audit(
                     sig_mod_bh, sig_mod_by = 0, 0
                     for _, c_idxs in sorted(mod_map.items()):
                         p_m = P_sub[c_idxs].reshape(1, -1)
-                        sig_mod_bh += int(np.sum(adjust_pvalues_2d(p_m, "fdr_bh") < 0.05))
-                        sig_mod_by += int(np.sum(adjust_pvalues_2d(p_m, "fdr_by") < 0.05))
+                        sig_mod_bh += int(
+                            np.sum(adjust_pvalues_2d(p_m, "fdr_bh") < 0.05)
+                        )
+                        sig_mod_by += int(
+                            np.sum(adjust_pvalues_2d(p_m, "fdr_by") < 0.05)
+                        )
 
                     p_glob = P_sub.reshape(1, -1)
-                    sig_glob_bh = int(np.sum(adjust_pvalues_2d(p_glob, "fdr_bh") < 0.05))
-                    sig_glob_by = int(np.sum(adjust_pvalues_2d(p_glob, "fdr_by") < 0.05))
+                    sig_glob_bh = int(
+                        np.sum(adjust_pvalues_2d(p_glob, "fdr_bh") < 0.05)
+                    )
+                    sig_glob_by = int(
+                        np.sum(adjust_pvalues_2d(p_glob, "fdr_by") < 0.05)
+                    )
 
                     is_small_n_sub = sub_label == "SLAB_SMALL_N26"
                     disp = verdicts[proc]["paper_claim_disposition"]
-                    if is_small_n_sub and verdicts[proc]["small_n_qualification_required"]:
+                    if (
+                        is_small_n_sub
+                        and verdicts[proc]["small_n_qualification_required"]
+                    ):
                         disp = f"{disp}__QUALIFIED_SMALL_N26_SKEWNESS"
 
                     audit_records.append(
@@ -1865,6 +2014,7 @@ def compute_post_calibration_observed_audit(
 # ==============================================================================
 # 7. Deterministic End-to-End Orchestrator
 # ==============================================================================
+
 
 def _extract_headline_metrics(df_cal: pd.DataFrame) -> Dict[str, Any]:
     """Extract compact headline numbers at alpha = 0.05 for rapid manuscript integration."""
@@ -2012,7 +2162,7 @@ def run_inference_calibration(
         estimators=("legacy_first", "cell_mean", "cell_mean_unique"),
     )
 
-    summary_payload: Dict[str, Any] = {
+    deterministic_payload: Dict[str, Any] = {
         "task": "Phase 0 Task R3: Calibrate item-clustered inference under registered nulls",
         "nominal_alphas": list(NOMINAL_ALPHAS),
         "procedures": list(PROCEDURES),
@@ -2030,14 +2180,19 @@ def run_inference_calibration(
         "headline_alpha_005_by_regime_and_stratum": _extract_headline_metrics(df_cal),
         "post_calibration_observed_detection_audit": observed_audit,
         "source_data_sha256": source_hashes,
+        "output_artifact_sha256": {
+            "research/hf_multi_prompt/results/inference_calibration.csv": csv_sha256,
+        },
+    }
+
+    volatile_metadata: Dict[str, Any] = {
         "analysis_code_sha256": {
-            "research/hf_multi_prompt/inference_calibration.py": sha256_file(Path(__file__)),
+            "research/hf_multi_prompt/inference_calibration.py": sha256_file(
+                Path(__file__)
+            ),
             "research/hf_multi_prompt/run_experiments.py": sha256_file(
                 ROOT / "research" / "hf_multi_prompt" / "run_experiments.py"
             ),
-        },
-        "output_artifact_sha256": {
-            "research/hf_multi_prompt/results/inference_calibration.csv": csv_sha256,
         },
         "environment": {
             "python_version": sys.version.split()[0],
@@ -2049,17 +2204,26 @@ def run_inference_calibration(
         },
     }
 
+    summary_payload: Dict[str, Any] = {
+        **deterministic_payload,
+        **volatile_metadata,
+    }
+
     summary_path = output_dir / "inference_calibration_summary.json"
     summary_text = json.dumps(summary_payload, indent=2, allow_nan=False) + "\n"
-    summary_path.write_text(summary_text, encoding="utf-8")
+    summary_path.write_text(summary_text, encoding="utf-8", newline="\n")
 
     return df_cal, summary_payload
 
 
 def main() -> None:
     df_cal, summary = run_inference_calibration(output_dir=RESULTS_DIR)
+    payload_sha = hash_deterministic_result_payload(summary)
     gates = summary["calibration_gate_evaluation"]
-    print(f"Wrote {len(df_cal)} calibration rows to {RESULTS_DIR / 'inference_calibration.csv'}")
+    print(
+        f"Wrote {len(df_cal)} calibration rows to {RESULTS_DIR / 'inference_calibration.csv'}"
+    )
+    print(f"Deterministic calibration payload SHA-256: {payload_sha}")
     print(
         "Primary item_clustered_t standard-N gate pass:",
         gates["primary_item_clustered_t_standard_n_pass"],
