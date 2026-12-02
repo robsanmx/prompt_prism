@@ -24,8 +24,8 @@ from typing import (
 )
 
 from ..core.factors import Factor, FactorSet, FactorType
-from ..core.models import _canonical_json_sha256
-from ..runner.client import CallableLLM, LLMClient
+from ..core.llm import CallableLLM, LLMClient
+from ..core.schema import canonical_json_sha256
 from ..template.composer import PromptTemplate
 from .filters import CaseFilterPipeline
 from .models import ClauseRole, TestCase, TestSet
@@ -76,7 +76,7 @@ Return ONLY valid JSON mapping each case id to a list of matching factor_ids:
 {"tags": {"<case_id>": ["<factor_id>", ...]}}
 """
 
-GENERATOR_PROMPT_HASH: str = _canonical_json_sha256(
+GENERATOR_PROMPT_HASH: str = canonical_json_sha256(
     {
         "classify": _CLASSIFY_ROLES_TEMPLATE,
         "baseline": _BASELINE_GEN_TEMPLATE,
@@ -837,7 +837,7 @@ class TestSetGenerator:
         freeze: bool = True,
     ) -> TestSet:
         """Run the full generation pipeline: classify roles -> generate -> filter -> tag -> split -> freeze."""
-        from .. import __version__
+        from .._version import __version__
 
         factor_set = self._validate_factors(factors)
         required_vars = sorted(template.required_data_variables(factor_set))
@@ -932,13 +932,13 @@ class TestSetGenerator:
         Verifies factor/template hash consistency and deduplicates new confirmation items
         against BOTH existing discovery and retired confirmation items to prevent overlap.
         """
-        from .. import __version__
+        from .._version import __version__
 
         if existing.is_frozen:
             existing.verify_integrity()
 
         factor_set = self._validate_factors(factors)
-        expected_factors_sha = _canonical_json_sha256(factor_set.to_dict())
+        expected_factors_sha = canonical_json_sha256(factor_set.to_dict())
         if (
             existing.manifest.factors_sha256
             and existing.manifest.factors_sha256 != expected_factors_sha

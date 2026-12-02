@@ -775,3 +775,145 @@ def test_pr2_review_hardening_guards(tmp_path: Path):
     )
     tmpl_stale.add_section(id="data_sec", content="{{ real_var }}", position=1)
     assert tmpl_stale.required_data_variables(factors) == {"real_var"}
+
+
+def test_core_schema_version_validation_and_canonical_hash():
+    from prompt_prism.core.models import _canonical_json_sha256
+    from prompt_prism.core.schema import (
+        CoverageSpec,
+        canonical_json_sha256,
+        validate_schema_version,
+    )
+
+    assert _canonical_json_sha256 is canonical_json_sha256
+    assert canonical_json_sha256({"b": 1, "a": 2}) == canonical_json_sha256(
+        {"a": 2, "b": 1}
+    )
+
+    assert validate_schema_version("1.0.0", 1, "TestSet") == (1, 0, 0)
+    assert validate_schema_version("1.4.2", 1, "TestSet") == (1, 4, 2)
+
+    for bad in ("2.0.0", "0.9.1", "v1.0.0", "1.0", "01.0.0", "", "1.0.0 ", "unknown"):
+        with pytest.raises(ValueError):
+            validate_schema_version(bad, 1, "TestSet")
+    with pytest.raises(ValueError):
+        validate_schema_version(None, 1, "TestSet")  # type: ignore[arg-type]
+
+    spec = CoverageSpec(
+        coverage_map={"A": {"s2", "s1"}, "B": ["s3"]},
+        baseline_sample_ids={"b2", "b1"},
+        factor_roles={"A": "conditional_rule"},
+        source="human",
+    )
+    assert spec.coverage_map == {"A": ["s1", "s2"], "B": ["s3"]}
+    assert spec.baseline_sample_ids == ["b1", "b2"]
+    assert spec.coverage_sets() == {"A": {"s1", "s2"}, "B": {"s3"}}
+
+    with pytest.raises(ValueError, match="bare string"):
+        CoverageSpec(coverage_map={"A": "s1"})  # type: ignore[arg-type]
+
+
+def test_testset_to_coverage_spec_and_split_sha256():
+    from prompt_prism.core.schema import CoverageSpec
+
+    factors = FactorSet(
+        [
+            Factor.binary("persona", level_0_content="", level_1_content="Expert."),
+            Factor.binary(
+                "null_rule", level_0_content="", level_1_content="Return null."
+            ),
+        ]
+    )
+    c_base = TestCase(
+        inputs={"q": "base"},
+        target="ok",
+        checks=[CheckSpec(kind="exact", value="ok")],
+        kind="baseline",
+        split="discovery",
+        source="human",
+    )
+    c_agree = TestCase(
+        inputs={"q": "targeted agree"},
+        target="null",
+        checks=[CheckSpec(kind="exact", value="null")],
+        kind="targeted",
+        intended_factor="null_rule",
+        tagger_factors=["null_rule"],
+        tagger_agrees=True,
+        split="discovery",
+        source="human",
+    )
+    c_disagree = TestCase(
+        inputs={"q": "targeted disagree"},
+        target="null",
+        checks=[CheckSpec(kind="exact", value="null")],
+        kind="targeted",
+        intended_factor="null_rule",
+        tagger_factors=[],
+        tagger_agrees=False,
+        split="discovery",
+        source="human",
+    )
+    c_conf = TestCase(
+        inputs={"q": "confirmation item"},
+        target="null",
+        checks=[CheckSpec(kind="exact", value="null")],
+        kind="targeted",
+        intended_factor="null_rule",
+        tagger_factors=["null_rule"],
+        tagger_agrees=True,
+        split="confirmation",
+        source="human",
+    )
+    c_rej = TestCase(
+        inputs={"q": "rejected conf"},
+        target="null",
+        checks=[CheckSpec(kind="exact", value="null")],
+        kind="targeted",
+        intended_factor="null_rule",
+        tagger_factors=["null_rule"],
+        tagger_agrees=True,
+        split="confirmation",
+        review="rejected",
+        source="synthetic",
+    )
+
+    draft = TestSet.create(
+        [c_base, c_agree, c_disagree, c_conf, c_rej],
+        factors=factors,
+        factor_roles={"persona": "global_scaffold", "null_rule": "conditional_rule"},
+        generator={"model_id": "gen-v1"},
+        freeze=False,
+    )
+
+    # Draft set: to_coverage_spec & split_sha256 work cleanly
+    spec_strict = draft.to_coverage_spec(split="discovery", require_tag_agreement=True)
+    assert isinstance(spec_strict, CoverageSpec)
+    assert spec_strict.coverage_map["B"] == [c_agree.id]
+    assert spec_strict.baseline_sample_ids == [c_base.id]
+    assert spec_strict.factor_roles == {
+        "A": "global_scaffold",
+        "B": "conditional_rule",
+    }
+    assert spec_strict.source == "human"
+    assert spec_strict.split == "discovery"
+    assert spec_strict.split_sha256 == draft.split_sha256("discovery")
+    assert spec_strict.generator_model_id == "gen-v1"
+    assert spec_strict.metadata["is_frozen"] is False
+
+    # Disabling require_tag_agreement includes disagreed targeted item
+    spec_relaxed = draft.to_coverage_spec("discovery", False)
+    assert spec_relaxed.coverage_map["B"] == sorted([c_agree.id, c_disagree.id])
+
+    # split_sha256 defaults to confirmation, excludes rejected cases, and works when frozen
+    conf_sha = draft.split_sha256()
+    assert conf_sha == draft.split_sha256("confirmation")
+    assert conf_sha != draft.split_sha256("discovery")
+    assert draft.split_sha256("all") == draft.manifest.active_cases_sha256
+
+    frozen = draft.freeze()
+    assert frozen.split_sha256("confirmation") == conf_sha
+    frozen_spec = frozen.to_coverage_spec(split="confirmation")
+    assert frozen_spec.metadata["is_frozen"] is True
+    assert frozen_spec.coverage_map["B"] == [c_conf.id]
+    assert frozen_spec.baseline_sample_ids is None

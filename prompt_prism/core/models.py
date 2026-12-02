@@ -5,10 +5,13 @@ Core data structures for representing Design Matrices, Run Configurations, Trial
 from __future__ import annotations
 
 import uuid
-from typing import Any, Dict, List, Optional, Union
+from pathlib import Path
+from typing import Any, ClassVar, Dict, List, Optional, Union
 
 import pandas as pd
 from pydantic import BaseModel, Field
+
+from .schema import canonical_json_sha256
 
 
 class RunConfig(BaseModel):
@@ -78,19 +81,33 @@ class DesignMatrix(BaseModel):
     def num_runs(self) -> int:
         return len(self.runs)
 
-    def to_dataframe(self, coded: bool = True) -> pd.DataFrame:
-        """
-        Convert the design matrix to a pandas DataFrame.
+    def to_dataframe(self, coded: bool = False) -> pd.DataFrame:
+        """Convert the design matrix to a pandas DataFrame.
 
         Args:
-            coded: If True, values are in {0, 1} (or {-1, +1} if specified).
+            coded: If False (default), factor columns contain raw integer level codes
+                (e.g. ``{0, 1}`` for 2-level designs). If True, 2-level ``{0, 1}``
+                factor columns are effect-coded into ``{-1, +1}`` via ``2 * x - 1``.
+
+        Raises:
+            ValueError: If ``coded=True`` and any factor level code is outside ``{0, 1}``.
         """
+        if not self.runs:
+            return pd.DataFrame(columns=["run_id", *self.factor_ids, "combination"])
         records = []
         for run in self.runs:
             row: Dict[str, Any] = {"run_id": run.run_id}
             for fid in self.factor_ids:
                 val = run.factor_levels.get(fid, 0)
-                row[fid] = val if coded else val
+                if coded:
+                    if val not in (0, 1):
+                        raise ValueError(
+                            f"Cannot apply {{-1, +1}} coding to non-binary level "
+                            f"{val!r} for factor {fid!r} in run {run.run_id}."
+                        )
+                    row[fid] = 1 if val == 1 else -1
+                else:
+                    row[fid] = val
             row["combination"] = run.level_string
             records.append(row)
         return pd.DataFrame(records)
@@ -118,8 +135,8 @@ class DesignMatrix(BaseModel):
             factor_ids = [c for c in df.columns if c not in exclude]
 
         runs = []
-        for idx, row in df.iterrows():
-            run_id = int(row[run_id_col]) if run_id_col in row else int(idx) + 1
+        for pos, (_, row) in enumerate(df.iterrows(), start=1):
+            run_id = int(row[run_id_col]) if run_id_col in row else pos
             f_levels = {fid: int(row[fid]) for fid in factor_ids}
             runs.append(RunConfig(run_id=run_id, factor_levels=f_levels))
 
@@ -155,12 +172,34 @@ class ExperimentResults(BaseModel):
     trials: List[Trial] = Field(default_factory=list)
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
+    _CORE_COLUMNS: ClassVar[frozenset[str]] = frozenset(
+        {"trial_id", "run_id", "sample_id", "latency_ms", "error"}
+    )
+
     def to_dataframe(self) -> pd.DataFrame:
         """
-        Flatten all trial executions and metrics into a pandas DataFrame ready for ANOVA and statistical analysis.
+        Flatten all trial executions and metrics into a pandas DataFrame ready for statistical analysis.
+
+        Core columns (``trial_id``, ``run_id``, ``sample_id``, ``latency_ms``, ``error``) and
+        design factor columns are protected from overwrites by ``Trial.metadata`` or
+        ``Trial.metrics`` (colliding keys are stored under ``metadata.<key>`` / ``metric.<key>``).
         """
+        if not self.trials:
+            return pd.DataFrame(
+                columns=[
+                    "trial_id",
+                    "run_id",
+                    "sample_id",
+                    "latency_ms",
+                    "error",
+                    *self.design.factor_ids,
+                ]
+            )
+
+        design_factor_set = set(self.design.factor_ids)
         records = []
         for t in self.trials:
+            protected = self._CORE_COLUMNS | design_factor_set | set(t.factor_levels)
             row: Dict[str, Any] = {
                 "trial_id": t.trial_id,
                 "run_id": t.run_id,
@@ -168,48 +207,88 @@ class ExperimentResults(BaseModel):
                 "latency_ms": t.latency_ms,
                 "error": t.error,
             }
-            # Trial metadata (e.g. combination, judge_reasons.*)
+            # Trial metadata (e.g. combination, env_id, judge_reasons.*)
             if t.metadata:
                 for meta_k, meta_v in t.metadata.items():
-                    row[meta_k] = meta_v
+                    if meta_k in protected:
+                        row[f"metadata.{meta_k}"] = meta_v
+                    else:
+                        row[meta_k] = meta_v
 
-            # Factor levels (precedence over metadata on key collision)
+            # Factor levels (always intact)
             for fid, lvl in t.factor_levels.items():
                 row[fid] = lvl
 
-            # Metric scores (precedence over metadata/factors on key collision)
+            # Metric scores (cannot overwrite core or factor columns)
             for m_name, m_val in t.metrics.items():
-                row[m_name] = m_val
+                if m_name in protected:
+                    row[f"metric.{m_name}"] = m_val
+                else:
+                    row[m_name] = m_val
 
             records.append(row)
         return pd.DataFrame(records)
 
     def summary_by_run(self, metric_name: Optional[str] = None) -> pd.DataFrame:
         """Compute mean and std of metrics grouped by experimental run."""
+        if not self.trials:
+            cols = [metric_name] if metric_name else []
+            return pd.DataFrame(
+                columns=pd.MultiIndex.from_product([cols, ["mean", "std"]]),
+                index=pd.Index([], name="run_id"),
+            )
+
         df = self.to_dataframe()
         if metric_name:
-            metric_cols = [metric_name]
+            if metric_name in df.columns:
+                metric_cols = [metric_name]
+            elif f"metric.{metric_name}" in df.columns:
+                metric_cols = [f"metric.{metric_name}"]
+            else:
+                raise KeyError(
+                    f"Metric {metric_name!r} not found in ExperimentResults DataFrame."
+                )
         else:
-            all_metric_keys = set()
+            all_metric_keys: set[str] = set()
             for t in self.trials:
-                all_metric_keys.update(t.metrics.keys())
-            metric_cols = [c for c in df.columns if c in all_metric_keys]
+                for k in t.metrics.keys():
+                    all_metric_keys.add(k)
+                    all_metric_keys.add(f"metric.{k}")
+            metric_cols = [
+                c
+                for c in df.columns
+                if c in all_metric_keys
+                and c not in self._CORE_COLUMNS
+                and c not in self.design.factor_ids
+            ]
             if not metric_cols:
                 metric_cols = [
                     c
                     for c in df.columns
-                    if c
-                    not in {
-                        "trial_id",
-                        "run_id",
-                        "sample_id",
-                        "latency_ms",
-                        "error",
-                    }
+                    if c not in self._CORE_COLUMNS
                     and c not in self.design.factor_ids
                     and pd.api.types.is_numeric_dtype(df[c])
                 ]
+        if not metric_cols:
+            return pd.DataFrame(
+                columns=pd.MultiIndex.from_product([[], ["mean", "std"]]),
+                index=pd.Index(sorted(df["run_id"].unique()), name="run_id"),
+            )
         return df.groupby("run_id")[metric_cols].agg(["mean", "std"])
+
+    def to_csv(
+        self,
+        path: Union[str, Path],
+        *,
+        index: bool = False,
+        **kwargs: Any,
+    ) -> Path:
+        """Export flattened trial results to a UTF-8 CSV file, creating parent directories."""
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        kwargs.setdefault("encoding", "utf-8")
+        self.to_dataframe().to_csv(out_path, index=index, **kwargs)
+        return out_path
 
 
 class PromptEvidenceState(str):
@@ -226,12 +305,8 @@ class PromptEvidenceState(str):
     )
 
 
-def _canonical_json_sha256(payload: Any) -> str:
-    import hashlib
-    import json
-
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+# Backward-compatibility alias for internal callers importing the old private helper.
+_canonical_json_sha256 = canonical_json_sha256
 
 
 class OperatingEnvelopeSpec(BaseModel):
@@ -258,7 +333,7 @@ class OperatingEnvelopeSpec(BaseModel):
         payload["perturbation_env_ids"] = sorted(
             set(payload.get("perturbation_env_ids", []))
         )
-        return _canonical_json_sha256(payload)
+        return canonical_json_sha256(payload)
 
 
 class EnvelopeValidationResult(BaseModel):
@@ -298,7 +373,7 @@ class PromptStabilityCertificate(BaseModel):
     diagnostic_note: Optional[str] = None
 
     def certificate_sha256(self) -> str:
-        return _canonical_json_sha256(self.model_dump(mode="json"))
+        return canonical_json_sha256(self.model_dump(mode="json"))
 
     @property
     def is_passing_within_envelope(self) -> bool:

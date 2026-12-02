@@ -1,0 +1,121 @@
+"""Core LLM client protocol, response model, and callable adapter."""
+
+from __future__ import annotations
+
+import inspect
+import time
+from typing import Any, Callable, Dict, List, Optional, Union
+
+from pydantic import BaseModel, Field
+
+
+class LLMResponse(BaseModel):
+    """Structured response from an LLM call."""
+
+    content: str
+    raw: Any = None
+    latency_ms: float = 0.0
+    token_usage: Dict[str, int] = Field(default_factory=dict)
+    error: Optional[str] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class LLMClient:
+    """Abstract base class for synchronous LLM clients."""
+
+    model_id: Optional[str] = None
+
+    def generate(
+        self, prompt: Union[str, List[Dict[str, str]]], **kwargs: Any
+    ) -> LLMResponse:
+        """Synchronously generate a response for the given prompt."""
+        raise NotImplementedError("Subclasses of LLMClient must implement generate().")
+
+
+class CallableLLM(LLMClient):
+    """Wraps a Python callable ``fn(prompt, ...) -> str | LLMResponse | Any`` as an LLMClient.
+
+    Inspects ``fn``'s signature once at initialization so accepted keyword arguments
+    are forwarded cleanly and an internal ``TypeError`` raised inside ``fn`` never
+    triggers a duplicate invocation.
+    """
+
+    def __init__(
+        self,
+        fn: Callable[..., Any],
+        *,
+        model_id: Optional[str] = None,
+    ):
+        self.fn = fn
+        self.model_id = (
+            model_id if model_id is not None else getattr(fn, "model_id", None)
+        )
+        self._accepts_var_kwargs: bool = False
+        self._accepted_kwargs: frozenset[str] = frozenset()
+        try:
+            sig = inspect.signature(fn)
+            params = list(sig.parameters.values())
+            accepted: set[str] = set()
+            for idx, param in enumerate(params):
+                if param.kind == inspect.Parameter.VAR_KEYWORD:
+                    self._accepts_var_kwargs = True
+                elif param.kind == inspect.Parameter.KEYWORD_ONLY:
+                    accepted.add(param.name)
+                elif param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD and idx > 0:
+                    accepted.add(param.name)
+            self._accepted_kwargs = frozenset(accepted)
+        except (TypeError, ValueError):
+            self._accepts_var_kwargs = False
+            self._accepted_kwargs = frozenset()
+
+    def generate(
+        self, prompt: Union[str, List[Dict[str, str]]], **kwargs: Any
+    ) -> LLMResponse:
+        start_t = time.perf_counter()
+        try:
+            if self._accepts_var_kwargs:
+                call_kwargs = kwargs
+            elif kwargs and self._accepted_kwargs:
+                call_kwargs = {
+                    k: v for k, v in kwargs.items() if k in self._accepted_kwargs
+                }
+            else:
+                call_kwargs = {}
+
+            res = self.fn(prompt, **call_kwargs) if call_kwargs else self.fn(prompt)
+            elapsed_ms = (time.perf_counter() - start_t) * 1000.0
+
+            if isinstance(res, LLMResponse):
+                if res.latency_ms == 0.0:
+                    res.latency_ms = elapsed_ms
+                return res
+
+            if res is None:
+                content = ""
+            elif isinstance(res, str):
+                content = res
+            else:
+                content = str(res)
+
+            est_tokens = max(1, len(content) // 4) if content else 0
+            return LLMResponse(
+                content=content,
+                raw=res,
+                latency_ms=elapsed_ms,
+                token_usage={"estimated_tokens": est_tokens},
+            )
+        except Exception as e:
+            elapsed_ms = (time.perf_counter() - start_t) * 1000.0
+            return LLMResponse(
+                content="",
+                raw=None,
+                latency_ms=elapsed_ms,
+                error=str(e),
+            )
+
+
+__all__ = [
+    "LLMResponse",
+    "LLMClient",
+    "CallableLLM",
+]

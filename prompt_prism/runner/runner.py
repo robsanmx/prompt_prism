@@ -10,12 +10,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 
+from ..core.llm import CallableLLM, LLMClient, LLMResponse
 from ..core.models import DesignMatrix, ExperimentResults, RunConfig, Trial
 from ..evaluation.evaluator import Evaluator
 from ..evaluation.metrics import Metric
 from ..template.composer import PromptComposer
 from .cache import ResponseCache
-from .client import CallableLLM, LLMClient, LLMResponse
 
 
 class ExperimentRunner:

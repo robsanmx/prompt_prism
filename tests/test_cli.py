@@ -223,13 +223,16 @@ def test_cli_analyze_maximize_is_unaffected(tmp_path):
 
 
 def test_cli_version_reports_2_0():
+    from prompt_prism import __version__
+
     res = subprocess.run(
         [sys.executable, "-m", "prompt_prism.cli.main", "--version"],
         capture_output=True,
         text=True,
     )
     assert res.returncode == 0
-    assert "2.0.0" in res.stdout
+    assert __version__ in res.stdout
+    assert "2.1.0" in res.stdout
 
 
 def test_cli_diagnose_calibrated_attribution_and_token_pruning(tmp_path):

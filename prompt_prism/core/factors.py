@@ -7,6 +7,7 @@ from __future__ import annotations
 import enum
 from typing import Any, Dict, List, Optional, Sequence, Union
 
+import numpy as np
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -49,14 +50,15 @@ class Level(BaseModel):
         metadata: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
+        resolved_name = name
+        if not resolved_name:
+            if isinstance(content, str) and content.strip() and len(content) < 30:
+                resolved_name = content
+            else:
+                resolved_name = f"Level {code}"
         super().__init__(
             code=code,
-            name=name
-            or (
-                str(content)
-                if isinstance(content, str) and len(str(content)) < 30
-                else f"Level {code}"
-            ),
+            name=resolved_name,
             content=content,
             description=description,
             metadata=metadata or {},
@@ -85,7 +87,7 @@ class Factor(BaseModel):
     id: str = ""
     name: str
     factor_type: FactorType = FactorType.SECTION
-    levels: List[Level] = Field(default_factory=list)
+    levels: List[Level] = Field(default_factory=list, validate_default=True)
     description: Optional[str] = None
     position: int = 0
     default_level_code: int = 0
@@ -99,7 +101,7 @@ class Factor(BaseModel):
                 Level(code=0, name="Disabled", content=""),
                 Level(code=1, name="Enabled", content=""),
             ]
-        if isinstance(v, list):
+        if isinstance(v, (list, tuple)):
             res = []
             for idx, item in enumerate(v):
                 if isinstance(item, Level):
@@ -113,24 +115,28 @@ class Factor(BaseModel):
             return res
         return v
 
-    def get_level(self, code_or_name: Union[int, str]) -> Level:
-        """Find a level by its code or name."""
-        if isinstance(code_or_name, int):
+    def get_level(self, code_or_name: Union[int, np.integer, str]) -> Level:
+        """Find a level by its integer code or case-insensitive name.
+
+        Raises:
+            KeyError: If no level matches ``code_or_name``.
+        """
+        if isinstance(code_or_name, (int, np.integer)) and not isinstance(
+            code_or_name, bool
+        ):
+            target_code = int(code_or_name)
             for level in self.levels:
-                if level.code == code_or_name:
+                if level.code == target_code:
                     return level
         elif isinstance(code_or_name, str):
+            lowered = code_or_name.lower()
             for level in self.levels:
-                if (
-                    level.name.lower() == code_or_name.lower()
-                    or str(level.code) == code_or_name
-                ):
+                if level.name.lower() == lowered or str(level.code) == code_or_name:
                     return level
-        # Default fallback to first level or level 0
-        for level in self.levels:
-            if level.code == self.default_level_code:
-                return level
-        return self.levels[0] if self.levels else Level(code=0, content="")
+        raise KeyError(
+            f"Level {code_or_name!r} not found in Factor '{self.name}' "
+            f"(available codes: {[lvl.code for lvl in self.levels]})."
+        )
 
     @classmethod
     def binary(
@@ -209,20 +215,54 @@ class Factor(BaseModel):
 
 class FactorSet:
     """
-    A collection of factors for an experiment, with automatic ID assignment and lookup.
+    A collection of factors for an experiment, with canonical DoE ID assignment and lookup.
     """
+
+    # Standard DoE alphabet skips 'I' to avoid confusion with the defining-relation Identity I.
+    DOE_ALPHABET: str = "ABCDEFGHJKLMNOPQRSTUVWXYZ"
 
     def __init__(self, factors: Optional[Sequence[Factor]] = None):
         self._factors: List[Factor] = []
         self._by_id: Dict[str, Factor] = {}
         self._by_name: Dict[str, Factor] = {}
+        self._next_auto_idx: int = 0
         if factors:
             for f in factors:
                 self.add(f)
 
+    @staticmethod
+    def generate_doe_id(idx: int) -> str:
+        """Generate canonical DoE factor IDs skipping 'I': A..Z, AA..ZZ, AAA.. (bijective base-25)."""
+        if isinstance(idx, bool) or not isinstance(idx, (int, np.integer)):
+            raise TypeError(
+                f"idx must be a non-negative integer, got {type(idx).__name__}."
+            )
+        n = int(idx)
+        if n < 0:
+            raise ValueError(f"idx must be >= 0, got {n}.")
+        base = len(FactorSet.DOE_ALPHABET)
+        chars: List[str] = []
+        while True:
+            chars.append(FactorSet.DOE_ALPHABET[n % base])
+            n = (n // base) - 1
+            if n < 0:
+                break
+        return "".join(reversed(chars))
+
     def add(self, factor: Factor) -> Factor:
-        """Add a factor to the set, assigning an ID if missing."""
-        if not factor.id:
+        """Add a factor to the set, assigning the next unused DoE ID if missing.
+
+        Raises:
+            ValueError: On duplicate factor name or duplicate factor ID.
+        """
+        if factor.name in self._by_name:
+            raise ValueError(f"Duplicate factor name {factor.name!r} in FactorSet.")
+        if factor.id:
+            if factor.id in self._by_id:
+                raise ValueError(
+                    f"Factor ID collision: duplicate factor id {factor.id!r} in FactorSet."
+                )
+        else:
             factor.id = self._generate_next_id()
         self._factors.append(factor)
         self._by_id[factor.id] = factor
@@ -230,22 +270,35 @@ class FactorSet:
         return factor
 
     def _generate_next_id(self) -> str:
-        """Generate alphabetical IDs: A, B, ..., Z, AA, AB, ..."""
-        idx = len(self._factors)
-        alphabet = "ABCDEFGHJKLMNOPQRSTUVWXYZ"  # Standard DoE skips I to avoid confusion with Identity I
-        if idx < len(alphabet):
-            return alphabet[idx]
-        first = alphabet[(idx // len(alphabet)) - 1]
-        second = alphabet[idx % len(alphabet)]
-        return f"{first}{second}"
+        """Return the next unused canonical DoE ID, skipping any explicit IDs already taken."""
+        while True:
+            candidate = self.generate_doe_id(self._next_auto_idx)
+            self._next_auto_idx += 1
+            if candidate not in self._by_id:
+                return candidate
 
-    def get(self, key: Union[str, int]) -> Optional[Factor]:
-        """Get factor by ID, name, or index."""
-        if isinstance(key, int):
-            return self._factors[key] if 0 <= key < len(self._factors) else None
-        return self._by_id.get(key) or self._by_name.get(key)
+    def resolve_factor_id(self, alias: str) -> str:
+        """Resolve a factor ID or factor name alias to its canonical factor ID.
 
-    def __getitem__(self, key: Union[str, int]) -> Factor:
+        Raises:
+            KeyError: If ``alias`` does not match any factor ID or name in this FactorSet.
+        """
+        key = str(alias)
+        if key in self._by_id:
+            return key
+        factor = self._by_name.get(key)
+        if factor is not None:
+            return factor.id
+        raise KeyError(f"Factor alias {alias!r} not found in FactorSet.")
+
+    def get(self, key: Union[str, int, np.integer]) -> Optional[Factor]:
+        """Get factor by ID, name, or integer index."""
+        if isinstance(key, (int, np.integer)) and not isinstance(key, bool):
+            idx = int(key)
+            return self._factors[idx] if 0 <= idx < len(self._factors) else None
+        return self._by_id.get(str(key)) or self._by_name.get(str(key))
+
+    def __getitem__(self, key: Union[str, int, np.integer]) -> Factor:
         f = self.get(key)
         if f is None:
             raise KeyError(f"Factor '{key}' not found in FactorSet")
@@ -301,7 +354,7 @@ class FactorSet:
                 f"field_style must be 'xml', 'brackets', or 'plain', got {field_style!r}"
             )
         factors: List[Factor] = list(extra_factors or [])
-        reserved_meta = {"sample_id", "group_id", "source", "task_id", "split"}
+        reserved_meta = {"id", "sample_id", "group_id", "source", "task_id", "split"}
 
         for idx, raw_demo in enumerate(demos, start=1):
             if isinstance(raw_demo, tuple) and len(raw_demo) == 2:

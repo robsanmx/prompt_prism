@@ -14,15 +14,31 @@ import json
 import math
 import re
 import threading
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import pandas as pd
 
-from ..runner.client import CallableLLM, LLMClient
-from ..testgen.models import RESERVED_TEST_CASE_KEYS, CheckSpec
-from .deepeval_metrics import DeepEvalMetric, deepeval_metric
-from .judge_cache import JudgeCache
+from ..core.llm import CallableLLM, LLMClient
+from .checks import RESERVED_TEST_CASE_KEYS, CheckSpec
 from .metrics import CustomMetric, ExactMatch, JSONValidation, Metric
+
+if TYPE_CHECKING:
+    from .deepeval_metrics import DeepEvalMetric
+    from .judge_cache import JudgeCache
+
+# Lazily resolved on first DeepEval judge call (kept as a module attribute so
+# tests can monkeypatch it without eagerly importing deepeval_metrics).
+deepeval_metric: Optional[Callable[..., Any]] = None
 
 _CLEAN_INPUT_KEY = "__check_suite_clean_input__"
 _NON_INPUT_CONTEXT_KEYS = RESERVED_TEST_CASE_KEYS | {_CLEAN_INPUT_KEY}
@@ -254,7 +270,13 @@ class CheckSuiteMetric(Metric):
                         "Install it with: pip install prompt-prism[deepeval], or pass `judge_client=...`."
                     ) from exc
 
-                metric = deepeval_metric(
+                factory = deepeval_metric
+                if factory is None:
+                    from .deepeval_metrics import deepeval_metric as _deepeval_metric
+
+                    factory = _deepeval_metric
+
+                metric = factory(
                     "g_eval",
                     name=f"{self.name}_geval",
                     criteria=rubric,

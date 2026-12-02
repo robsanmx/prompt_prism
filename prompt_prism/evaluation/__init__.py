@@ -3,6 +3,7 @@ Evaluation metrics and LLM judge modules.
 """
 
 from .check_suite import CheckSuiteMetric
+from .checks import RESERVED_TEST_CASE_KEYS, CheckKind, CheckSpec
 from .evaluator import Evaluator
 from .metrics import (
     CustomMetric,
@@ -16,6 +17,9 @@ from .metrics import (
 )
 
 __all__ = [
+    "RESERVED_TEST_CASE_KEYS",
+    "CheckKind",
+    "CheckSpec",
     "Metric",
     "CheckSuiteMetric",
     "ExactMatch",

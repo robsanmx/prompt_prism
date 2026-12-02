@@ -7,12 +7,11 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from .models import RESERVED_TEST_CASE_KEYS, CheckSpec, TestCase
-
-if TYPE_CHECKING:
-    from ..evaluation.check_suite import CheckSuiteMetric
+from ..evaluation.check_suite import CheckSuiteMetric
+from ..evaluation.checks import RESERVED_TEST_CASE_KEYS, CheckSpec
+from .models import TestCase
 
 # Conservative static detector for nested quantifiers prone to catastrophic backtracking (ReDoS),
 # e.g., `(a+)+`, `([a-z]*)*`, `(a|aa)+` nested inside a repeated group.
@@ -120,12 +119,9 @@ def check_deterministic_sanity(
     if not det_checks:
         return True, ""
 
-    if metric is not None:
-        evaluator = metric
-    else:
-        from ..evaluation.check_suite import CheckSuiteMetric
-
-        evaluator = CheckSuiteMetric(allow_custom_checks=False)
+    evaluator = (
+        metric if metric is not None else CheckSuiteMetric(allow_custom_checks=False)
+    )
     probe_ctx: Dict[str, Any] = {
         "checks": [c.model_dump(mode="json") for c in det_checks]
     }
@@ -197,7 +193,6 @@ class CaseFilterPipeline:
             raise ValueError(
                 f"dedup_jaccard_threshold must lie in (0, 1], got {dedup_jaccard_threshold}"
             )
-        from ..evaluation.check_suite import CheckSuiteMetric
 
         self.required_vars: Set[str] = {str(v) for v in required_vars}
         self.judge_fallback = bool(judge_fallback)

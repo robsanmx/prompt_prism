@@ -14,7 +14,6 @@ import importlib
 import json
 import os
 import sys
-import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
 
@@ -22,7 +21,8 @@ import pandas as pd
 import yaml
 
 from ..core.factors import Factor, FactorSet, FactorType
-from ..runner.client import CallableLLM, LLMClient, LLMResponse
+from ..core.llm import CallableLLM, LLMClient
+from ..runner.client import LiteLLMClient
 from ..template.composer import PromptTemplate
 
 _VALID_CLAUSE_ROLES = {"conditional_rule", "global_scaffold"}
@@ -400,116 +400,6 @@ def load_seed_examples_file(path: Union[str, Path]) -> List[Dict[str, Any]]:
     return out
 
 
-class LiteLLMClient(LLMClient):
-    """LLMClient backed by LiteLLM (`prompt-prism[cloud]` optional extra)."""
-
-    def __init__(
-        self,
-        model: str,
-        *,
-        temperature: float = 0.0,
-        max_tokens: Optional[int] = None,
-        extra_kwargs: Optional[Dict[str, Any]] = None,
-    ):
-        if not isinstance(model, str) or not model.strip():
-            raise ValueError("LiteLLMClient requires a non-empty model string.")
-        try:
-            import litellm  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise ImportError(
-                "Using --model requires the optional 'cloud' dependency (litellm). "
-                "Install it with: pip install 'prompt-prism[cloud]' "
-                "(or pass --client module:callable instead)."
-            ) from exc
-
-        self._litellm = litellm
-        self.model_id = model.strip()
-        self.temperature = float(temperature)
-        self.max_tokens = max_tokens
-        self.extra_kwargs = dict(extra_kwargs or {})
-
-    def generate(
-        self, prompt: Union[str, List[Dict[str, str]]], **kwargs: Any
-    ) -> LLMResponse:
-        start_t = time.perf_counter()
-        messages: List[Dict[str, str]] = (
-            prompt
-            if isinstance(prompt, list)
-            else [{"role": "user", "content": str(prompt)}]
-        )
-        call_kwargs: Dict[str, Any] = {
-            "model": self.model_id,
-            "messages": messages,
-            "temperature": self.temperature,
-            **self.extra_kwargs,
-        }
-        if self.max_tokens is not None:
-            call_kwargs["max_tokens"] = self.max_tokens
-        call_kwargs.update(kwargs)
-
-        try:
-            resp = self._litellm.completion(**call_kwargs)
-            elapsed_ms = (time.perf_counter() - start_t) * 1000.0
-            content = self._extract_content(resp)
-            usage = self._extract_usage(resp)
-            return LLMResponse(
-                content=content,
-                raw=resp,
-                latency_ms=elapsed_ms,
-                token_usage=usage,
-            )
-        except Exception as exc:
-            elapsed_ms = (time.perf_counter() - start_t) * 1000.0
-            return LLMResponse(
-                content="",
-                raw=None,
-                latency_ms=elapsed_ms,
-                error=str(exc),
-            )
-
-    @staticmethod
-    def _extract_content(resp: Any) -> str:
-        choices = (
-            resp.get("choices")
-            if isinstance(resp, dict)
-            else getattr(resp, "choices", None)
-        )
-        if not choices:
-            return ""
-        first = choices[0]
-        msg = (
-            first.get("message")
-            if isinstance(first, dict)
-            else getattr(first, "message", None)
-        )
-        if msg is None:
-            return ""
-        text = (
-            msg.get("content")
-            if isinstance(msg, dict)
-            else getattr(msg, "content", None)
-        )
-        return "" if text is None else str(text)
-
-    @staticmethod
-    def _extract_usage(resp: Any) -> Dict[str, int]:
-        usage = (
-            resp.get("usage")
-            if isinstance(resp, dict)
-            else getattr(resp, "usage", None)
-        )
-        if usage is None:
-            return {}
-        out: Dict[str, int] = {}
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            val = (
-                usage.get(key) if isinstance(usage, dict) else getattr(usage, key, None)
-            )
-            if isinstance(val, int) and not isinstance(val, bool):
-                out[key] = val
-        return out
-
-
 def load_client_from_spec(spec: str) -> LLMClient:
     """Resolve a `'module.path:callable_or_client'` reference into an `LLMClient`."""
     if not isinstance(spec, str) or ":" not in spec:
@@ -583,3 +473,13 @@ def resolve_cli_client(
     if client_spec:
         return load_client_from_spec(client_spec)
     return LiteLLMClient(model=str(model))
+
+
+__all__ = [
+    "LiteLLMClient",
+    "load_client_from_spec",
+    "load_factors_file",
+    "load_seed_examples_file",
+    "load_template_file",
+    "resolve_cli_client",
+]
