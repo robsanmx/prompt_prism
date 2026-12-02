@@ -5,9 +5,9 @@ Core data structures for representing Prompt Factors and Levels in Design of Exp
 from __future__ import annotations
 
 import enum
+import numbers
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-import numpy as np
 from pydantic import BaseModel, Field, field_validator
 
 VALID_FIELD_STYLES: Tuple[str, ...] = ("xml", "brackets", "plain")
@@ -139,13 +139,13 @@ class Factor(BaseModel):
             return res
         return v
 
-    def get_level(self, code_or_name: Union[int, np.integer, str]) -> Level:
+    def get_level(self, code_or_name: Union[int, numbers.Integral, str]) -> Level:
         """Find a level by its integer code or case-insensitive name.
 
         Raises:
             KeyError: If no level matches ``code_or_name``.
         """
-        if isinstance(code_or_name, (int, np.integer)) and not isinstance(
+        if isinstance(code_or_name, numbers.Integral) and not isinstance(
             code_or_name, bool
         ):
             target_code = int(code_or_name)
@@ -257,7 +257,7 @@ class FactorSet:
     @staticmethod
     def generate_doe_id(idx: int) -> str:
         """Generate canonical DoE factor IDs skipping 'I': A..Z, AA..ZZ, AAA.. (bijective base-25)."""
-        if isinstance(idx, bool) or not isinstance(idx, (int, np.integer)):
+        if isinstance(idx, bool) or not isinstance(idx, numbers.Integral):
             raise TypeError(
                 f"idx must be a non-negative integer, got {type(idx).__name__}."
             )
@@ -315,14 +315,14 @@ class FactorSet:
             return factor.id
         raise KeyError(f"Factor alias {alias!r} not found in FactorSet.")
 
-    def get(self, key: Union[str, int, np.integer]) -> Optional[Factor]:
+    def get(self, key: Union[str, int, numbers.Integral]) -> Optional[Factor]:
         """Get factor by ID, name, or integer index."""
-        if isinstance(key, (int, np.integer)) and not isinstance(key, bool):
+        if isinstance(key, numbers.Integral) and not isinstance(key, bool):
             idx = int(key)
             return self._factors[idx] if 0 <= idx < len(self._factors) else None
         return self._by_id.get(str(key)) or self._by_name.get(str(key))
 
-    def __getitem__(self, key: Union[str, int, np.integer]) -> Factor:
+    def __getitem__(self, key: Union[str, int, numbers.Integral]) -> Factor:
         f = self.get(key)
         if f is None:
             raise KeyError(f"Factor '{key}' not found in FactorSet")

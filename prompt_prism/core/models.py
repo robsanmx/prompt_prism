@@ -7,12 +7,14 @@ from __future__ import annotations
 import math
 import uuid
 from pathlib import Path
-from typing import Any, ClassVar, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Union
 
-import pandas as pd
 from pydantic import BaseModel, Field, field_validator
 
 from .schema import canonical_json_sha256, validate_schema_version
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 class RunConfig(BaseModel):
@@ -93,6 +95,8 @@ class DesignMatrix(BaseModel):
         Raises:
             ValueError: If ``coded=True`` and any factor level code is outside ``{0, 1}``.
         """
+        import pandas as pd
+
         if not self.runs:
             return pd.DataFrame(columns=["run_id", *self.factor_ids, "combination"])
         records = []
@@ -185,6 +189,8 @@ class ExperimentResults(BaseModel):
         design factor columns are protected from overwrites by ``Trial.metadata`` or
         ``Trial.metrics`` (colliding keys are stored under ``metadata.<key>`` / ``metric.<key>``).
         """
+        import pandas as pd
+
         if not self.trials:
             return pd.DataFrame(
                 columns=[
@@ -232,6 +238,8 @@ class ExperimentResults(BaseModel):
 
     def summary_by_run(self, metric_name: Optional[str] = None) -> pd.DataFrame:
         """Compute mean and std of metrics grouped by experimental run."""
+        import pandas as pd
+
         if not self.trials:
             cols = [metric_name] if metric_name else []
             return pd.DataFrame(
