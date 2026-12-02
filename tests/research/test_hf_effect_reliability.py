@@ -11,13 +11,17 @@ Covers:
    across orders 1..5 after item-sampling noise correction.
 4. Generated artifact schema, Resolution-V / Resolution-IV aliasing identities,
    cross-consistency with `headline_summary.json`, and effect-hierarchy audit fields.
-5. Deterministic fixed-seed replay reproducing exact SHA-256 hashes of
-   `effect_reliability.csv` and `effect_reliability_summary.json`.
+5. Deterministic fixed-seed replay verifying exact same-process SHA-256
+   reproducibility and numerical/schema parity against committed
+   `effect_reliability.csv` and `effect_reliability_summary.json` artifacts.
 """
 
 from __future__ import annotations
 
 import json
+import math
+from pathlib import Path
+from typing import Any, Set
 
 import numpy as np
 import pandas as pd
@@ -26,13 +30,17 @@ from scipy import stats
 
 from research.hf_multi_prompt.effect_reliability import (
     ESTIMATOR_ORDER,
+    VOLATILE_SUMMARY_KEYS,
     _bootstrap_pooled_spearman_single_split,
     _build_panel_bootstrap_weights,
     build_order_contrast_matrices,
     compute_cube_contrast_noise_and_rms,
     compute_cube_split_half_reliability,
     evaluate_panel_cubes_reliability,
+    extract_deterministic_result_payload,
+    hash_deterministic_result_payload,
     run_effect_reliability_analysis,
+    sanitize_json_value,
 )
 from research.hf_multi_prompt.run_experiments import (
     DATA_DIR,
@@ -42,6 +50,8 @@ from research.hf_multi_prompt.run_experiments import (
     sha256_file,
     two_way_cluster_bootstrap_ci,
 )
+
+pytestmark = pytest.mark.research
 
 # ==============================================================================
 # 1. Core Mathematical & Bootstrap Equivalence Unit Tests
@@ -506,28 +516,265 @@ def test_generated_artifacts_invariants_aliasing_and_hierarchy_audit():
 
 
 # ==============================================================================
-# 4. Fixed-Seed Deterministic Replay Hash Verification
+# 4. Fixed-Seed Deterministic Replay & Committed-Artifact Parity Verification
 # ==============================================================================
 
 
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise ValueError(f"Non-finite JSON constant disallowed: {token}")
+
+
+def _assert_json_parity(
+    actual: Any,
+    expected: Any,
+    *,
+    path: str = "root",
+    skip_paths: Set[str] | None = None,
+    rtol: float = 1e-9,
+    atol: float = 1e-12,
+) -> None:
+    skip = skip_paths or set()
+    if path in skip:
+        return
+
+    if isinstance(expected, dict):
+        assert isinstance(actual, dict), f"Type mismatch at {path}: expected dict"
+        act_keys = {k for k in actual if f"{path}.{k}" not in skip}
+        exp_keys = {k for k in expected if f"{path}.{k}" not in skip}
+        assert (
+            act_keys == exp_keys
+        ), f"Key mismatch at {path}: extra={act_keys - exp_keys}, missing={exp_keys - act_keys}"
+        for k in sorted(exp_keys):
+            _assert_json_parity(
+                actual[k],
+                expected[k],
+                path=f"{path}.{k}",
+                skip_paths=skip,
+                rtol=rtol,
+                atol=atol,
+            )
+    elif isinstance(expected, list):
+        assert isinstance(actual, list), f"Type mismatch at {path}: expected list"
+        assert len(actual) == len(
+            expected
+        ), f"Length mismatch at {path}: {len(actual)} != {len(expected)}"
+        for idx, (act_item, exp_item) in enumerate(zip(actual, expected)):
+            _assert_json_parity(
+                act_item,
+                exp_item,
+                path=f"{path}[{idx}]",
+                skip_paths=skip,
+                rtol=rtol,
+                atol=atol,
+            )
+    elif isinstance(expected, bool):
+        assert isinstance(actual, bool), f"Type mismatch at {path}: expected bool"
+        assert actual is expected, f"Bool mismatch at {path}: {actual} != {expected}"
+    elif isinstance(expected, int):
+        assert isinstance(actual, int) and not isinstance(
+            actual, bool
+        ), f"Type mismatch at {path}: expected int, got {type(actual)}"
+        assert actual == expected, f"Int mismatch at {path}: {actual} != {expected}"
+    elif isinstance(expected, float):
+        assert isinstance(actual, (int, float)) and not isinstance(
+            actual, bool
+        ), f"Type mismatch at {path}: expected float, got {type(actual)}"
+        assert math.isfinite(actual), f"Non-finite actual float at {path}: {actual}"
+        assert math.isfinite(
+            expected
+        ), f"Non-finite expected float at {path}: {expected}"
+        assert np.isclose(
+            actual, expected, rtol=rtol, atol=atol
+        ), f"Float mismatch at {path}: actual={actual} vs expected={expected}"
+    elif expected is None:
+        assert actual is None, f"Expected None at {path}, got {actual!r}"
+    else:
+        assert type(actual) is type(
+            expected
+        ), f"Type mismatch at {path}: {type(actual)} != {type(expected)}"
+        assert (
+            actual == expected
+        ), f"Value mismatch at {path}: {actual!r} != {expected!r}"
+
+
+def _assert_dataframe_parity(
+    actual_df: pd.DataFrame,
+    expected_df: pd.DataFrame,
+    *,
+    rtol: float = 1e-9,
+    atol: float = 1e-12,
+) -> None:
+    assert list(actual_df.columns) == list(expected_df.columns)
+    assert len(actual_df) == len(expected_df)
+    for col in expected_df.columns:
+        exp_s = expected_df[col]
+        act_s = actual_df[col]
+        if pd.api.types.is_bool_dtype(exp_s):
+            assert act_s.equals(exp_s), f"Bool column mismatch: {col}"
+        elif pd.api.types.is_float_dtype(exp_s) or pd.api.types.is_float_dtype(act_s):
+            assert np.allclose(
+                act_s.to_numpy(dtype=float),
+                exp_s.to_numpy(dtype=float),
+                rtol=rtol,
+                atol=atol,
+                equal_nan=True,
+            ), f"Float column mismatch: {col}"
+        elif pd.api.types.is_integer_dtype(exp_s):
+            assert np.array_equal(
+                act_s.to_numpy(), exp_s.to_numpy()
+            ), f"Int column mismatch: {col}"
+        else:
+            assert (
+                act_s.fillna("__NA__").astype(str).tolist()
+                == exp_s.fillna("__NA__").astype(str).tolist()
+            ), f"String column mismatch: {col}"
+
+
+def test_deterministic_payload_hashing_excludes_environment_and_sanitizes_nonfinite():
+    assert VOLATILE_SUMMARY_KEYS == ("environment",)
+    raw_summary = {
+        "study": "demo",
+        "metrics": {
+            "finite": np.float64(0.125),
+            "nan_val": float("nan"),
+            "pos_inf": float("inf"),
+            "neg_inf": np.float64("-inf"),
+            "count": np.int64(7),
+            "flag": np.bool_(True),
+            "arr": np.array([1.0, np.nan]),
+        },
+        "environment": {
+            "python_version": "3.11.15",
+            "platform": "macOS-27.0.1-arm64",
+            "numpy_version": "2.4.6",
+        },
+    }
+    sanitized = sanitize_json_value(raw_summary)
+    assert sanitized["metrics"]["nan_val"] is None
+    assert sanitized["metrics"]["pos_inf"] is None
+    assert sanitized["metrics"]["neg_inf"] is None
+    assert sanitized["metrics"]["arr"] == [1.0, None]
+    assert sanitized["metrics"]["count"] == 7
+    assert sanitized["metrics"]["flag"] is True
+    # Strict RFC 8259 JSON serialization must succeed with allow_nan=False
+    serialized = json.dumps(sanitized, indent=2, allow_nan=False)
+    json.loads(serialized, parse_constant=_reject_nonfinite_json_constant)
+
+    # Host/runtime environment differences must not alter the deterministic payload hash
+    other_host_summary = {
+        **raw_summary,
+        "environment": {
+            "python_version": "3.13.1",
+            "platform": "Linux-6.8.0-x86_64",
+            "numpy_version": "2.9.0",
+        },
+    }
+    assert hash_deterministic_result_payload(
+        raw_summary
+    ) == hash_deterministic_result_payload(other_host_summary)
+    assert "environment" not in extract_deterministic_result_payload(raw_summary)
+
+    # Changing an actual deterministic result must change the payload hash
+    mutated_summary = {
+        **raw_summary,
+        "metrics": {**raw_summary["metrics"], "finite": 0.25},
+    }
+    assert hash_deterministic_result_payload(
+        raw_summary
+    ) != hash_deterministic_result_payload(mutated_summary)
+
+
+@pytest.mark.slow
+@pytest.mark.requires_local_data
 @pytest.mark.skipif(
     not (DATA_DIR / "Ys.pickle").exists(),
     reason="Requires gitignored local PromptEval Ys.pickle dataset",
 )
-def test_fixed_seed_replay_reproduces_csv_and_json_sha256():
-    expected_csv_sha = sha256_file(RESULTS_DIR / "effect_reliability.csv")
-    expected_json_sha = sha256_file(RESULTS_DIR / "effect_reliability_summary.json")
+def test_fixed_seed_replay_matches_committed_artifacts_and_is_deterministic(
+    tmp_path: Path,
+):
+    committed_csv = pd.read_csv(RESULTS_DIR / "effect_reliability.csv")
+    committed_summary = json.loads(
+        (RESULTS_DIR / "effect_reliability_summary.json").read_text(encoding="utf-8")
+    )
 
-    _, replay_summary, replay_csv_sha, replay_json_sha = (
+    # 1. Full fixed-seed replay vs committed artifacts: numerical parity + schema/verdict equality
+    full_csv_path = tmp_path / "full_effect_reliability.csv"
+    full_json_path = tmp_path / "full_effect_reliability_summary.json"
+    _, replay_summary, replay_csv_sha, replay_payload_sha = (
         run_effect_reliability_analysis(
             n_boot_cluster=1000,
             n_item_boot_verify=500,
-            write_outputs=False,
+            output_csv_path=full_csv_path,
+            output_json_path=full_json_path,
+            write_outputs=True,
         )
     )
-    assert replay_csv_sha == expected_csv_sha
-    assert replay_json_sha == expected_json_sha
+
+    assert b"\r\n" not in full_csv_path.read_bytes()
+    assert b"\r\n" not in full_json_path.read_bytes()
+    assert sha256_file(full_csv_path) == replay_csv_sha
     assert (
         replay_summary["output_artifacts"]["effect_reliability_csv_sha256"]
-        == expected_csv_sha
+        == replay_csv_sha
     )
+
+    # Written JSON must be strictly RFC 8259 compliant (no NaN/Infinity tokens)
+    written_summary = json.loads(
+        full_json_path.read_text(encoding="utf-8"),
+        parse_constant=_reject_nonfinite_json_constant,
+    )
+    assert replay_payload_sha == hash_deterministic_result_payload(written_summary)
+
+    # Mutating volatile host/runtime metadata must leave deterministic payload hash unchanged
+    altered_env_summary = {
+        **written_summary,
+        "environment": {
+            **written_summary["environment"],
+            "platform": "Synthetic-OS-99.0",
+            "numpy_version": "9.9.9",
+        },
+    }
+    assert replay_payload_sha == hash_deterministic_result_payload(altered_env_summary)
+
+    # CSV numerical & schema parity against committed artifact
+    _assert_dataframe_parity(
+        pd.read_csv(full_csv_path), committed_csv, rtol=1e-9, atol=1e-12
+    )
+
+    # JSON numerical parity + schema/verdict equality against committed artifact
+    # (excluding volatile `environment` metadata and the cross-platform CSV byte hash)
+    _assert_json_parity(
+        extract_deterministic_result_payload(written_summary),
+        extract_deterministic_result_payload(committed_summary),
+        skip_paths={"root.output_artifacts.effect_reliability_csv_sha256"},
+        rtol=1e-9,
+        atol=1e-12,
+    )
+    assert (
+        written_summary["effect_hierarchy_audit"]["verdict_code"]
+        == committed_summary["effect_hierarchy_audit"]["verdict_code"]
+    )
+
+    # 2. Exact same-process byte-for-byte determinism across independent fixed-seed runs
+    det1_csv = tmp_path / "det1.csv"
+    det1_json = tmp_path / "det1.json"
+    det2_csv = tmp_path / "det2.csv"
+    det2_json = tmp_path / "det2.json"
+    _, _, csv_sha_1, payload_sha_1 = run_effect_reliability_analysis(
+        n_boot_cluster=50,
+        n_item_boot_verify=50,
+        output_csv_path=det1_csv,
+        output_json_path=det1_json,
+        write_outputs=True,
+    )
+    _, _, csv_sha_2, payload_sha_2 = run_effect_reliability_analysis(
+        n_boot_cluster=50,
+        n_item_boot_verify=50,
+        output_csv_path=det2_csv,
+        output_json_path=det2_json,
+        write_outputs=True,
+    )
+    assert csv_sha_1 == csv_sha_2 == sha256_file(det1_csv) == sha256_file(det2_csv)
+    assert payload_sha_1 == payload_sha_2
+    assert sha256_file(det1_json) == sha256_file(det2_json)
