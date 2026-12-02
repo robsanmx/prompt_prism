@@ -365,14 +365,20 @@ def test_minimize_direction_targeted_noninferiority_and_verdicts():
 
 
 def test_zero_variance_unanimous_nonzero_and_exact_null_and_json_safety():
-    base_ids = [f"b_{i:03d}" for i in range(100)]
-    targ_ids = [f"t_{i:03d}" for i in range(25)]
+    # Use bounded [0, 1] scores with sufficient N for Clopper-Pearson bounds:
+    # - F: N=160, margin=0.02 -> (1 - 0.02)^160 = 0.0394 < 0.05
+    # - T: n_T=65, targeted_margin=0.05 -> (1 - 0.05)^65 = 0.0357 < 0.05
+    base_ids = [f"b_{i:03d}" for i in range(160)]
+    targ_ids = [f"t_{i:03d}" for i in range(65)]
     effects = {
-        "rare_rule": {**{s: 0.0 for s in base_ids}, **{s: +1.0 for s in targ_ids}},
-        "global_rule": {s: +1.0 for s in base_ids + targ_ids},
+        "rare_rule": {**{s: 0.0 for s in base_ids}, **{s: +0.30 for s in targ_ids}},
+        "global_rule": {s: +0.30 for s in base_ids + targ_ids},
         "dead_clause": {s: 0.0 for s in base_ids + targ_ids},
     }
-    df = _make_paired_df(effects, item_ids=base_ids + targ_ids, noise_sd=0.0, seed=13)
+    df = _make_paired_df(
+        effects, item_ids=base_ids + targ_ids, base_score=0.20, noise_sd=0.0, seed=13
+    )
+    assert df["score"].min() >= 0.0 and df["score"].max() <= 1.0
     audit = run_calibrated_attribution_audit(
         df,
         ["rare_rule", "global_rule", "dead_clause"],
@@ -390,30 +396,35 @@ def test_zero_variance_unanimous_nonzero_and_exact_null_and_json_safety():
     )
     res = _by_factor(audit)
 
-    # Global deterministic +1.0 -> KEEP with exact Rademacher p=2^(1-100) and finite t_statistic
-    assert res["global_rule"].se_item_clustered == 0.0
-    assert res["global_rule"].p_value_clustered == pytest.approx(2.0 ** (1 - 100))
-    assert math.isfinite(res["global_rule"].t_statistic)
+    # Global deterministic +0.30 -> KEEP with exact Rademacher p=2^(1-160) and t_statistic=None (no 1e6 sentinel!)
+    assert res["global_rule"].se_item_clustered == pytest.approx(0.0, abs=1e-12)
+    assert res["global_rule"].p_value_clustered == pytest.approx(2.0 ** (1 - 160))
+    assert res["global_rule"].t_statistic is None
     assert res["global_rule"].pruning_verdict == "KEEP"
 
-    # Rare deterministic +1.0 on T only -> KEEP_TARGETED with exact Rademacher p_T=2^(1-25), p_ni_T=1.0
-    assert res["rare_rule"].se_targeted == 0.0
-    assert res["rare_rule"].p_value_targeted == pytest.approx(2.0 ** (1 - 25))
-    assert res["rare_rule"].p_value_sign_flip_targeted == pytest.approx(2.0 ** (1 - 25))
+    # Rare deterministic +0.30 on T only -> KEEP_TARGETED with exact Rademacher p_T=2^(1-65), p_ni_T=1.0
+    assert res["rare_rule"].se_targeted == pytest.approx(0.0, abs=1e-12)
+    assert res["rare_rule"].p_value_targeted == pytest.approx(2.0 ** (1 - 65))
+    assert res["rare_rule"].p_value_sign_flip_targeted == pytest.approx(2.0 ** (1 - 65))
     assert res["rare_rule"].p_noninferiority_targeted == 1.0
     assert res["rare_rule"].pruning_verdict == "KEEP_TARGETED"
 
-    # Dead deterministic 0.0 -> p=1.0, TOST=0.0, NI=0.0 -> SAFE_TO_PRUNE
+    # Dead deterministic 0.0 on bounded [0, 1] -> exact Clopper-Pearson p_tost=(1-0.02)^160, p_ni_t=(1-0.05)^65 -> SAFE_TO_PRUNE
     assert res["dead_clause"].p_value_clustered == 1.0
     assert res["dead_clause"].p_value_sign_flip == 1.0
-    assert res["dead_clause"].p_noninferiority_targeted == 0.0
+    assert res["dead_clause"].tost_p_value == pytest.approx(0.98**160)
+    assert res["dead_clause"].p_noninferiority_targeted == pytest.approx(0.95**65)
     assert res["dead_clause"].pruning_verdict == "SAFE_TO_PRUNE"
 
-    # Strict JSON round-trip (no NaN/Infinity emitted)
-    parsed = json.loads(audit.model_dump_json())
+    # Strict JSON round-trip (no NaN/Infinity and no fabricated 1e6 sentinel emitted)
+    dumped = audit.model_dump_json()
+    assert "1000000" not in dumped
+    parsed = json.loads(dumped)
     assert parsed["schema_version"] == "2.1.0"
     for f in parsed["factors"]:
         assert f["pruning_verdict"] in PRUNING_VERDICTS
+        if f["t_statistic"] is not None:
+            assert math.isfinite(f["t_statistic"])
 
 
 def test_zero_variance_unpaired_single_item_remains_conservative():
@@ -696,11 +707,23 @@ def test_experiment_diagnose_resolves_factor_names_and_metadata():
 
     exp.run(dataset=dataset, client=mock_client, max_workers=2)
 
-    # Factor names in `targets_factors` and `token_costs` resolve automatically to design IDs ("A", "B")
-    audit = exp.diagnose(
+    # At N=20 zero-variance ties vs margin=0.02, Clopper-Pearson fails closed to INCONCLUSIVE
+    audit_tight = exp.diagnose(
         baseline_sample_ids=[f"base_{i:02d}" for i in range(20)],
         min_targeted_items=20,
         equivalence_margin=0.02,
+        n_sign_flip=0,
+    )
+    assert (
+        _by_factor(audit_tight)["A"].pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    )
+
+    # Factor names in `targets_factors` and `token_costs` resolve automatically to design IDs ("A", "B")
+    # At N=20, equivalence_margin=0.15 satisfies Clopper-Pearson (0.85^20 = 0.0388 < 0.05) -> SAFE_TO_PRUNE
+    audit = exp.diagnose(
+        baseline_sample_ids=[f"base_{i:02d}" for i in range(20)],
+        min_targeted_items=20,
+        equivalence_margin=0.15,
         token_costs={"persona": 5, "null_date_rule": 12},
         coverage_source="synthetic",
         test_set_sha256="deadbeef1234",
@@ -721,8 +744,12 @@ def test_experiment_diagnose_resolves_factor_names_and_metadata():
     assert any("Generator model" in w for w in audit.warnings)
 
     md = audit.to_markdown()
+    assert "# PromptPrism Calibrated Attribution" in md
+    assert "PromptPrism 2.0" not in md
+    assert "Δ (L1-L0)" in md
     assert "Covered N" in md
     assert "Δ targeted" in md
+    assert "q (T)" in md
     assert "NI p (T)" in md
     assert "deadbeef1234" in md
     assert "25.0%" in md
@@ -934,3 +961,406 @@ def test_experiment_omitted_targets_factors_mutation_isolation_and_alias_collisi
     # Bare str in Experiment.diagnose(coverage=...) also raises TypeError
     with pytest.raises(TypeError, match="bare str"):
         exp.diagnose(coverage={"A": "t_0"}, n_sign_flip=0)
+
+
+# ---------------------------------------------------------------------------
+# 9. Task 5.1 Regression Suite: Zero-Variance Bounds, Data Integrity,
+#    Unpaired Welch Fallback, Verdict Symmetry, CoverageSpec & Formatting
+# ---------------------------------------------------------------------------
+
+
+def test_zero_variance_small_n_and_unbounded_fail_closed():
+    """Zero variance must NEVER auto-pass TOST or targeted NI at small N or on unbounded metrics."""
+    # 1. N = 1 unpaired with delta = 0.0 -> INCONCLUSIVE (never SAFE_TO_PRUNE)
+    df_n1 = pd.DataFrame(
+        [
+            {"sample_id": "s0", "A": 0, "score": 1.0},
+            {"sample_id": "s1", "A": 1, "score": 1.0},
+        ]
+    )
+    audit_n1 = run_calibrated_attribution_audit(
+        df_n1, ["A"], "score", equivalence_margin=0.02, n_sign_flip=0
+    )
+    a1 = _by_factor(audit_n1)["A"]
+    assert a1.effect_delta == 0.0
+    assert a1.tost_p_value == 1.0
+    assert a1.pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+
+    # 2. N = 2 paired ties ([0, 0]) -> Clopper-Pearson (1 - 0.02)^2 = 0.9604 -> INCONCLUSIVE
+    df_n2 = _make_paired_df({"A": {}}, item_ids=["s0", "s1"], noise_sd=0.0)
+    audit_n2 = run_calibrated_attribution_audit(
+        df_n2, ["A"], "score", equivalence_margin=0.02, n_sign_flip=0
+    )
+    a2 = _by_factor(audit_n2)["A"]
+    assert a2.tost_p_value == pytest.approx(0.98**2)
+    assert a2.pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+
+    # 3. N = 20 bounded ties vs margin = 0.02 -> 0.98^20 = 0.6676 -> INCONCLUSIVE (NOT SAFE_TO_PRUNE)
+    ids20 = [f"s_{i:02d}" for i in range(20)]
+    df_n20 = _make_paired_df({"A": {}}, item_ids=ids20, noise_sd=0.0)
+    audit_n20_tight = run_calibrated_attribution_audit(
+        df_n20, ["A"], "score", equivalence_margin=0.02, n_sign_flip=0
+    )
+    a20_tight = _by_factor(audit_n20_tight)["A"]
+    assert a20_tight.tost_p_value == pytest.approx(0.98**20)
+    assert a20_tight.pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+
+    # Same N = 20 vs margin = 0.15 -> 0.85^20 = 0.0388 < 0.05 -> SAFE_TO_PRUNE (monotone in margin)
+    audit_n20_wide = run_calibrated_attribution_audit(
+        df_n20, ["A"], "score", equivalence_margin=0.15, n_sign_flip=0
+    )
+    a20_wide = _by_factor(audit_n20_wide)["A"]
+    assert a20_wide.tost_p_value == pytest.approx(0.85**20)
+    assert a20_wide.pruning_verdict == "SAFE_TO_PRUNE"
+
+    # Explicit bounded_unit_interval=False overrides [0, 1] auto-detection and fails closed
+    audit_n20_unbounded_flag = run_calibrated_attribution_audit(
+        df_n20,
+        ["A"],
+        "score",
+        equivalence_margin=0.15,
+        n_sign_flip=0,
+        bounded_unit_interval=False,
+    )
+    assert _by_factor(audit_n20_unbounded_flag)["A"].tost_p_value == 1.0
+    assert (
+        _by_factor(audit_n20_unbounded_flag)["A"].pruning_verdict
+        == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    )
+
+    # 4. Targeted NI zero-variance ties at n_T = 20, targeted_margin = 0.05 -> 0.95^20 = 0.3585 -> INCONCLUSIVE
+    base160 = [f"b_{i:03d}" for i in range(160)]
+    targ20 = [f"t_{i:02d}" for i in range(20)]
+    df_cov = _make_paired_df({"A": {}}, item_ids=base160 + targ20, noise_sd=0.0)
+    audit_t20 = run_calibrated_attribution_audit(
+        df_cov,
+        ["A"],
+        "score",
+        coverage={"A": targ20},
+        baseline_sample_ids=base160,
+        min_targeted_items=20,
+        equivalence_margin=0.02,
+        targeted_margin=0.05,
+        n_sign_flip=0,
+    )
+    at20 = _by_factor(audit_t20)["A"]
+    assert at20.tost_p_value == pytest.approx(0.98**160)
+    assert at20.p_noninferiority_targeted == pytest.approx(0.95**20)
+    assert at20.pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+
+    # 5. Unbounded continuous metric (latency_ms = 120.0) with zero-variance ties -> p_tost = p_ni_t = 1.0
+    df_lat = df_cov.copy()
+    df_lat["latency_ms"] = 120.0
+    audit_lat = run_calibrated_attribution_audit(
+        df_lat,
+        ["A"],
+        "latency_ms",
+        maximize=False,
+        coverage={"A": targ20},
+        baseline_sample_ids=base160,
+        min_targeted_items=20,
+        equivalence_margin=5.0,
+        targeted_margin=5.0,
+        n_sign_flip=0,
+    )
+    alat = _by_factor(audit_lat)["A"]
+    assert alat.tost_p_value == 1.0
+    assert alat.p_noninferiority_targeted == 1.0
+    assert alat.pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+
+
+def test_data_integrity_nan_factors_inf_targets_bh_and_imbalance_warning():
+    """Verify NaN factor handling, inf target filtering, BH NaN rejection, and imbalance warnings."""
+    from prompt_prism.analysis.diagnostics import _benjamini_hochberg
+
+    # 1. _benjamini_hochberg rejects NaN / inf / out-of-range inputs
+    for bad_p in ([0.01, float("nan")], [0.01, float("inf")], [-0.01], [1.2]):
+        with pytest.raises(ValueError, match="Benjamini-Hochberg"):
+            _benjamini_hochberg(bad_p)
+
+    # 2. NaN in {-1, +1} factor column must be dropped (NEVER coerced to 0!)
+    ids = [f"s_{i:02d}" for i in range(30)]
+    df_pm = _make_paired_df(
+        {"A": {s: +0.20 for s in ids}}, item_ids=ids, noise_sd=0.01, seed=50
+    )
+    df_pm["A"] = df_pm["A"].replace({0: -1, 1: 1}).astype(float)
+    # Inject a NaN factor row with extreme negative score: if coerced to 0, it would corrupt mean_level_0!
+    poison_row = pd.DataFrame(
+        [{"run_id": 99, "sample_id": "s_00", "A": np.nan, "score": -100.0}]
+    )
+    df_pm_nan = pd.concat([df_pm, poison_row], ignore_index=True)
+    audit_pm = run_calibrated_attribution_audit(
+        df_pm_nan, ["A"], "score", n_sign_flip=0
+    )
+    a_pm = _by_factor(audit_pm)["A"]
+    assert a_pm.mean_level_0 == pytest.approx(0.50, abs=0.05)
+    assert a_pm.effect_delta == pytest.approx(0.20, abs=0.02)
+    assert any("missing (NaN) values in factor column" in w for w in audit_pm.warnings)
+
+    # 3. NaN in {0, 1} factor column must not raise IntCastingNaNError
+    df_01 = _make_paired_df(
+        {"A": {s: +0.20 for s in ids}}, item_ids=ids, noise_sd=0.01, seed=51
+    )
+    df_01["A"] = df_01["A"].astype(float)
+    df_01 = pd.concat(
+        [
+            df_01,
+            pd.DataFrame(
+                [{"run_id": 99, "sample_id": "s_00", "A": np.nan, "score": 0.9}]
+            ),
+        ],
+        ignore_index=True,
+    )
+    audit_01 = run_calibrated_attribution_audit(df_01, ["A"], "score", n_sign_flip=0)
+    assert _by_factor(audit_01)["A"].pruning_verdict == "KEEP"
+    assert any("missing (NaN) values in factor column" in w for w in audit_01.warnings)
+
+    # 4. Mixed {-1, 0, +1} factor column is rejected as non-binary
+    df_mixed = pd.DataFrame(
+        [
+            {"sample_id": "s0", "A": -1, "score": 0.1},
+            {"sample_id": "s0", "A": 0, "score": 0.5},
+            {"sample_id": "s0", "A": 1, "score": 0.9},
+        ]
+    )
+    with pytest.raises(ValueError, match="must be binary"):
+        run_calibrated_attribution_audit(df_mixed, ["A"], "score", n_sign_flip=0)
+
+    # 5. Non-finite (inf / -inf) in target_col is filtered with warning AND triggers imbalance warning
+    df_inf = _make_paired_df(
+        {"A": {s: +0.20 for s in ids}, "B": {s: 0.0 for s in ids}},
+        item_ids=ids,
+        noise_sd=0.01,
+        seed=52,
+    )
+    # Corrupt one trial on s_00 at A=1 to +inf and another on s_01 at A=0 to -inf
+    idx_a1 = df_inf.index[(df_inf["sample_id"] == "s_00") & (df_inf["A"] == 1)][0]
+    idx_a0 = df_inf.index[(df_inf["sample_id"] == "s_01") & (df_inf["A"] == 0)][0]
+    df_inf.loc[idx_a1, "score"] = float("inf")
+    df_inf.loc[idx_a0, "score"] = float("-inf")
+
+    audit_inf = run_calibrated_attribution_audit(
+        df_inf, ["A", "B"], "score", n_sign_flip=0
+    )
+    assert any("non-finite (inf/-inf)" in w for w in audit_inf.warnings)
+    assert any("Imbalanced per-item run counts" in w for w in audit_inf.warnings)
+    for diag in audit_inf.factors:
+        assert math.isfinite(diag.p_value_clustered)
+        assert math.isfinite(diag.q_value_bh)
+
+
+def test_unpaired_fallback_welch_df_warning_and_zero_var_separation():
+    """Unpaired fallback uses Welch-Satterthwaite df, warns when sample_col exists, and handles zero-var separation."""
+    from scipy import stats as scipy_stats
+
+    # 1. Unequal sample sizes & variances -> must match Welch-Satterthwaite t-test, not pooled df
+    g0 = np.array([0.10, 0.90, 0.20, 0.80, 0.50])  # n0=5, high variance
+    g1 = np.linspace(0.68, 0.72, 40)  # n1=40, tiny variance
+    rows = [
+        {"sample_id": f"u0_{i}", "A": 0, "score": float(v)} for i, v in enumerate(g0)
+    ] + [{"sample_id": f"u1_{i}", "A": 1, "score": float(v)} for i, v in enumerate(g1)]
+    df_welch = pd.DataFrame(rows)
+    audit_w = run_calibrated_attribution_audit(df_welch, ["A"], "score", n_sign_flip=0)
+    aw = _by_factor(audit_w)["A"]
+
+    expected_res = scipy_stats.ttest_ind(g1, g0, equal_var=False)
+    assert aw.p_value_clustered == pytest.approx(float(expected_res.pvalue), rel=1e-7)
+    assert any("falling back to unpaired Welch t-test" in w for w in audit_w.warnings)
+
+    # 2. Unpaired zero-variance separation (n0=10, n1=10, delta=1.0, se=0.0) -> exact permutation p, KEEP!
+    sep_rows = [{"sample_id": f"a_{i}", "A": 0, "score": 0.0} for i in range(10)] + [
+        {"sample_id": f"b_{i}", "A": 1, "score": 1.0} for i in range(10)
+    ]
+    audit_sep = run_calibrated_attribution_audit(
+        pd.DataFrame(sep_rows), ["A"], "score", n_sign_flip=0
+    )
+    a_sep = _by_factor(audit_sep)["A"]
+    assert a_sep.se_item_clustered == 0.0
+    assert a_sep.t_statistic is None
+    assert a_sep.p_value_clustered == pytest.approx(2.0 / math.comb(20, 10))
+    assert a_sep.pruning_verdict == "KEEP"
+
+
+def test_f_hurts_noisy_targeted_benefit_routes_to_conflict_review_and_bh_excludes_undercovered():
+    """Verify f_hurts checks targeted NI (CONFLICT_REVIEW on noisy benefit) and under-covered factors are excluded from T BH."""
+    base_ids = [f"b_{i:03d}" for i in range(100)]
+    targ_a = [f"ta_{i:03d}" for i in range(25)]
+    targ_b = [
+        f"tb_{i:03d}" for i in range(5)
+    ]  # under-covered (< min_targeted_items=20)
+    all_ids = base_ids + targ_a + targ_b
+
+    rng = np.random.default_rng(77)
+    noisy_pos = rng.normal(0.06, 0.20, size=len(targ_a))
+    noisy_pos = noisy_pos - np.mean(noisy_pos) + 0.06
+
+    effects = {
+        # A mildly hurts baseline (-0.08), has noisy positive targeted benefit (+0.06, not sig, NI fails)
+        "A": {
+            **{s: -0.08 for s in base_ids},
+            **{s: float(v) for s, v in zip(targ_a, noisy_pos)},
+            **{s: 0.0 for s in targ_b},
+        },
+        # B is neutral on baseline and has only 5 targeted items (< min_targeted_items=20)
+        "B": {
+            **{s: 0.0 for s in base_ids + targ_a},
+            **{s: +0.50 for s in targ_b},
+        },
+    }
+    df = _make_paired_df(effects, item_ids=all_ids, noise_sd=0.005, seed=77)
+    audit = run_calibrated_attribution_audit(
+        df,
+        ["A", "B"],
+        "score",
+        coverage={"A": targ_a, "B": targ_b},
+        baseline_sample_ids=base_ids,
+        min_targeted_items=20,
+        targeted_margin=0.05,
+        n_sign_flip=0,
+    )
+    res = _by_factor(audit)
+
+    # A hurts baseline, targeted NI did not pass -> CONFLICT_REVIEW (NOT REMOVE_HARMFUL)
+    assert res["A"].effect_delta < -0.05
+    assert res["A"].p_noninferiority_targeted is not None
+    assert res["A"].p_noninferiority_targeted >= 0.05
+    assert res["A"].pruning_verdict == "CONFLICT_REVIEW"
+    assert any("targeted non-inferiority did not pass" in w for w in audit.warnings)
+
+    # B has n_targeted=5 < min_targeted_items=20 -> excluded from targeted BH family!
+    assert res["B"].n_targeted == 5
+    assert res["B"].p_value_targeted is not None
+    assert res["B"].q_value_bh_targeted is None
+    assert res["B"].pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    # Only A is in the T BH family (m = 1), so q_T(A) == p_T(A) (no dilution from B!)
+    assert res["A"].q_value_bh_targeted == pytest.approx(res["A"].p_value_targeted)
+
+
+def test_factor_name_coverage_spec_markdown_headers_sorting_and_footer():
+    """Verify factor_name_map, CoverageSpec, dynamic CI header, q (T), ranking without 1e6, n_sign_flip=0 warning, and confirmation footer."""
+    from prompt_prism.core.schema import CoverageSpec
+
+    # 1. Ranking without _ZERO_VAR_T_SENTINEL: genuinely significant factor MUST rank ahead of n=2 unanimous
+    # Construct two factors:
+    # - 'sig': paired on 30 items, +0.20 with tiny noise -> q << 0.05
+    # - 'tiny_unanimous': only 2 paired items (+1.0, se=0 -> p=0.5, q=0.5), rest NaN on L1
+    rows = []
+    rng = np.random.default_rng(91)
+    for i in range(30):
+        for a in (0, 1):
+            for b in (0, 1):
+                if b == 1 and i >= 2:
+                    continue
+                y = (
+                    0.30
+                    + 0.25 * a
+                    + (0.40 * b if i < 2 else 0.0)
+                    + (0.0 if i < 2 else float(rng.normal(0.0, 0.005)))
+                )
+                rows.append({"sample_id": f"s_{i:02d}", "A": a, "B": b, "score": y})
+    df_rank = pd.DataFrame(rows)
+    # Simpler clean ranking check: A has strong significant effect (q < 1e-6), B has smaller effect (q < 1e-3), C is null
+    ids30 = [f"s_{i:02d}" for i in range(30)]
+    df_clean = _make_paired_df(
+        {
+            "A": {s: +0.30 for s in ids30},
+            "B": {s: +0.01 for s in ids30},
+            "C": {s: 0.0 for s in ids30},
+        },
+        item_ids=ids30,
+        noise_sd=0.005,
+        seed=91,
+    )
+    spec = CoverageSpec(
+        coverage_map={"persona_name": ids30[:25], "rule_b": ids30[:25], "dead_c": []},
+        baseline_sample_ids=ids30,
+        source="synthetic",
+        split="confirmation",
+        test_set_sha256="abc123def",
+        judge_scored_fraction=0.10,
+        generator_model_id="gen-m",
+        factor_id_to_name={"A": "persona_name", "B": "rule_b", "C": "dead_c"},
+    )
+    audit = run_calibrated_attribution_audit(
+        df_clean,
+        ["A", "B", "C"],
+        "score",
+        alpha=0.01,
+        coverage_spec=spec,
+        min_targeted_items=20,
+        n_sign_flip=0,
+    )
+    # Sorting: smallest q_value_bh first (A before B before C)
+    assert [f.factor_id for f in audit.factors][0] == "A"
+    assert audit.split == "confirmation"
+    assert audit.test_set_sha256 == "abc123def"
+    assert _by_factor(audit)["A"].factor_name == "persona_name"
+    assert _by_factor(audit)["B"].factor_name == "rule_b"
+    assert _by_factor(audit)["C"].factor_name == "dead_c"
+    assert _by_factor(audit)["C"].pruning_verdict == "UNTESTED"
+
+    # Small-N warning with n_sign_flip=0 does NOT tell user to verify non-existent p (Flip) column
+    small_n_warns = [w for w in audit.warnings if "Small paired item count" in w]
+    assert len(small_n_warns) == 1
+    assert "re-run with n_sign_flip" in small_n_warns[0]
+    assert "verify p (Flip)" not in small_n_warns[0]
+
+    md = audit.to_markdown()
+    assert "# PromptPrism Calibrated Attribution" in md
+    assert "PromptPrism 2.0" not in md
+    assert "99% Interval" in md
+    assert "95% Interval" not in md
+    assert "| **persona_name** |" in md
+    assert "| **rule_b** |" in md
+    assert "| **dead_c** |" in md
+    assert "Δ (L1-L0)" in md
+    assert "q (T)" in md
+    # Confirmation-split footer warns against iterative tuning instead of asking for untouched confirmation
+    assert "do not iteratively tune or prune further on this split" in md
+    assert (
+        "validate any pruned or selected prompt on untouched confirmation items"
+        not in md
+    )
+
+    # Verify incompatible CoverageSpec major schema_version raises ValueError
+    bad_spec = CoverageSpec(schema_version="2.0.0", coverage_map={"A": ids30})
+    with pytest.raises(ValueError, match="Incompatible CoverageSpec schema_version"):
+        run_calibrated_attribution_audit(
+            df_clean, ["A", "B", "C"], "score", coverage_spec=bad_spec, n_sign_flip=0
+        )
+
+    # Verify explicit factor_name_map overrides CoverageSpec names
+    audit_override = run_calibrated_attribution_audit(
+        df_clean,
+        ["A", "B", "C"],
+        "score",
+        coverage_spec=spec,
+        factor_name_map={"A": "custom_persona"},
+        n_sign_flip=0,
+    )
+    assert _by_factor(audit_override)["A"].factor_name == "custom_persona"
+    assert "| **custom_persona** |" in audit_override.to_markdown()
+
+    # Verify rank order on mixed zero-var insignificant (n=2, p=0.5) vs significant (p << 0.05)
+    audit_rank = run_calibrated_attribution_audit(
+        df_rank, ["A", "B"], "score", n_sign_flip=0
+    )
+    assert audit_rank.factors[0].factor_id == "A"
+    assert audit_rank.factors[1].factor_id == "B"
+    assert audit_rank.factors[1].t_statistic is None
+
+
+def test_scale_relative_sign_flip_tie_tolerance():
+    """Large-scale metrics (1e6) use scale-relative tie tolerance 1e-12 * max(1, |delta|) in sign-flip test."""
+    ids = [f"s_{i:02d}" for i in range(12)]
+    # Symmetric +/- 1e6 contrasts around 0 with tiny floating-point jitter shouldn't undercount ties
+    effects = {
+        "A": {s: (1e6 if i % 2 == 0 else -1e6) for i, s in enumerate(ids)},
+    }
+    df = _make_paired_df(effects, item_ids=ids, base_score=1e7, noise_sd=1e-6, seed=101)
+    audit = run_calibrated_attribution_audit(
+        df, ["A"], "score", equivalence_margin=100.0, n_sign_flip=300, seed=101
+    )
+    a = _by_factor(audit)["A"]
+    assert a.p_value_sign_flip is not None
+    assert a.p_value_sign_flip > 0.50
