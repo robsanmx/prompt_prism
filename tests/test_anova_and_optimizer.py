@@ -2,6 +2,10 @@
 Unit tests for EffectAnalyzer, ANOVAEngine, and OptimalPromptFinder.
 """
 
+import math
+import sys
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -10,6 +14,8 @@ from prompt_prism.analysis.anova import ANOVAEngine
 from prompt_prism.analysis.effects import EffectAnalyzer
 from prompt_prism.analysis.optimizer import OptimalPromptFinder
 from prompt_prism.design.generators import FractionalFactorialGenerator
+
+pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
 
 @pytest.fixture
@@ -354,3 +360,78 @@ def test_optimizer_resolves_sign_composition_paradox_with_epistasis():
 
     with pytest.raises(ValueError, match="Unknown strategy"):
         OptimalPromptFinder.find_optimal_prompt(anova_res, strategy="invalid_mode")
+
+
+def test_anova_and_optimizer_emit_deprecation_warnings(synthetic_factorial_dataset):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ANOVAEngine()
+        anova_res = ANOVAEngine.run_anova(
+            data=synthetic_factorial_dataset,
+            factor_cols=["A", "B", "C", "D", "E"],
+            target_col="f1_score",
+        )
+        OptimalPromptFinder()
+        opt = OptimalPromptFinder.find_optimal_prompt(anova_res, maximize=True)
+
+    dep_msgs = [
+        str(w.message) for w in caught if issubclass(w.category, DeprecationWarning)
+    ]
+    assert any("ANOVAEngine" in m for m in dep_msgs)
+    assert any("OptimalPromptFinder" in m for m in dep_msgs)
+    assert "MUST ENABLE" not in opt.summary_markdown
+    assert "MUST REMOVE/DISABLE" not in opt.summary_markdown
+    assert "Recommended to Omit to Save Tokens" not in opt.summary_markdown
+
+
+def test_anova_lazy_statsmodels_missing_raises_actionable_import_error(
+    synthetic_factorial_dataset, monkeypatch
+):
+    for mod_name in (
+        "statsmodels",
+        "statsmodels.api",
+        "statsmodels.formula",
+        "statsmodels.formula.api",
+        "statsmodels.stats",
+        "statsmodels.stats.multitest",
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, None)
+
+    with pytest.raises(ImportError, match=r"prompt-prism\[legacy\]"):
+        ANOVAEngine.run_anova(
+            data=synthetic_factorial_dataset,
+            factor_cols=["A", "B"],
+            target_col="f1_score",
+        )
+
+
+def test_anova_constant_and_perfect_fit_no_runtime_warning_and_finite_f_stat():
+    # 1. Constant target response (centered_tss == 0)
+    df_const = pd.DataFrame(
+        [{"sample_id": s, "A": a, "score": 0.5} for s in range(4) for a in (0, 1)]
+    )
+    # 2. Exact noiseless linear fit (ssr == 0 -> raw OLS fvalue == inf)
+    df_perfect = pd.DataFrame(
+        [
+            {"sample_id": s, "A": a, "score": 0.2 + 0.5 * a}
+            for s in range(4)
+            for a in (0, 1)
+        ]
+    )
+
+    for df in (df_const, df_perfect):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            res = ANOVAEngine.run_anova(
+                data=df, factor_cols=["A"], target_col="score", block_col="sample_id"
+            )
+        runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert not runtime_warns, f"Unexpected RuntimeWarnings: {runtime_warns}"
+        assert math.isfinite(res.r_squared)
+        assert math.isfinite(res.r_squared_adj)
+        assert math.isfinite(res.f_statistic)
+        assert math.isfinite(res.model_p_value)
+        assert math.isfinite(res.residual_std_error)
+        for row in res.anova_table:
+            if row.f_statistic is not None:
+                assert math.isfinite(row.f_statistic)

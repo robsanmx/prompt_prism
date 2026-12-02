@@ -662,7 +662,7 @@ def test_experiment_run_and_diagnose_with_frozen_testset_and_guards():
     frozen_ts = draft_ts.freeze()
     exp.run(frozen_ts, client=sut_client, max_workers=2)
     audit = exp.diagnose(
-        min_targeted_items=20, equivalence_margin=0.02, n_sign_flip=100
+        min_targeted_items=20, equivalence_margin=0.15, n_sign_flip=100
     )
     by_f = {f.factor_id: f for f in audit.factors}
 

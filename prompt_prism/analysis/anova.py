@@ -1,5 +1,9 @@
 """
-ANOVA (Analysis of Variance) and OLS Regression Engine for Prompt Optimization.
+Legacy ANOVA (Analysis of Variance) and OLS Regression Engine for Prompt Optimization.
+
+Deprecated in v2.1.0 and scheduled for removal in v3.0.0. Prefer
+`Experiment.diagnose()` / `run_calibrated_attribution_audit()`, which uses
+contrast-specific item-clustered inference + TOST pruning without requiring `statsmodels`.
 """
 
 from __future__ import annotations
@@ -10,13 +14,25 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
-import statsmodels.api as sm
-import statsmodels.formula.api as smf
 from pydantic import BaseModel, ConfigDict, Field
-from statsmodels.stats.multitest import multipletests
 
 from ..design.aliasing import AliasStructure
 from .effects import EffectAnalyzer, FactorEffect, InteractionEffect
+
+
+def _import_statsmodels() -> Tuple[Any, Any, Any]:
+    """Lazily import optional legacy `statsmodels` dependencies."""
+    try:
+        import statsmodels.api as sm
+        import statsmodels.formula.api as smf
+        from statsmodels.stats.multitest import multipletests
+    except ImportError as exc:
+        raise ImportError(
+            "ANOVAEngine requires the optional legacy dependency 'statsmodels'. "
+            "Install 'prompt-prism[legacy]' (pip install 'prompt-prism[legacy]') "
+            "or use exp.diagnose() / run_calibrated_attribution_audit() instead."
+        ) from exc
+    return sm, smf, multipletests
 
 
 class ConfoundedModelError(ValueError):
@@ -94,8 +110,20 @@ class ANOVAResult(BaseModel):
 
 class ANOVAEngine:
     """
-    Orchestrates ANOVA analysis and model fitting for prompt factorial experiments.
+    Legacy exploratory ANOVA engine for prompt factorial experiments.
+
+    Deprecated in v2.1.0 (scheduled for removal in v3.0.0); requires the optional
+    `'prompt-prism[legacy]'` extra (`statsmodels`). Use `Experiment.diagnose()` or
+    `run_calibrated_attribution_audit()` for calibrated item-clustered attribution.
     """
+
+    def __init__(self) -> None:
+        warnings.warn(
+            "ANOVAEngine is deprecated and scheduled for removal in v3.0.0; "
+            "use Experiment.diagnose() or run_calibrated_attribution_audit() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
 
     @classmethod
     def _adjust_p_values(
@@ -104,6 +132,7 @@ class ANOVAEngine:
         """Adjust p-values using statsmodels multipletests (e.g. Benjamini-Hochberg FDR)."""
         if not p_values:
             return []
+        _, _, multipletests = _import_statsmodels()
         _, adj_p, _, _ = multipletests(p_values, method=method)
         return [float(p) for p in adj_p]
 
@@ -123,7 +152,10 @@ class ANOVAEngine:
         maximize: bool = True,
     ) -> ANOVAResult:
         """
-        Run ANOVA on experimental data using Randomized Complete Block Design (RCBD) or standard Factorial OLS.
+        Run legacy exploratory ANOVA using Randomized Complete Block Design (RCBD) or Factorial OLS.
+
+        Deprecated in v2.1.0; scheduled for removal in v3.0.0. Prefer
+        `Experiment.diagnose()` or `run_calibrated_attribution_audit()`.
 
         Args:
             data: DataFrame containing factor columns (0/1), target metric, and optional block column.
@@ -138,6 +170,13 @@ class ANOVAEngine:
             alpha: Significance threshold (default 0.05).
             maximize: Whether higher score is better for the target metric (default True).
         """
+        warnings.warn(
+            "ANOVAEngine.run_anova() is deprecated and scheduled for removal in v3.0.0; "
+            "use Experiment.diagnose() or run_calibrated_attribution_audit() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        sm, smf, _ = _import_statsmodels()
         factor_name_map = factor_name_map or {}
         included_cols = [c for c in factor_cols if c in data.columns] + [target_col]
         has_blocking = bool(
@@ -216,22 +255,39 @@ class ANOVAEngine:
             else:
                 raise e
 
-        r_sq = float(ols_model.rsquared)
-        r_sq_adj = float(ols_model.rsquared_adj)
-        f_stat = (
-            float(ols_model.fvalue)
-            if hasattr(ols_model, "fvalue") and not np.isnan(ols_model.fvalue)
-            else 0.0
-        )
-        model_pval = (
-            float(ols_model.f_pvalue)
-            if hasattr(ols_model, "f_pvalue") and not np.isnan(ols_model.f_pvalue)
-            else 1.0
-        )
-        res_df = float(ols_model.df_resid)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            raw_r_sq = float(ols_model.rsquared)
+            raw_r_sq_adj = float(ols_model.rsquared_adj)
+            raw_f_stat = (
+                float(ols_model.fvalue)
+                if hasattr(ols_model, "fvalue")
+                else float("nan")
+            )
+            raw_model_pval = (
+                float(ols_model.f_pvalue)
+                if hasattr(ols_model, "f_pvalue")
+                else float("nan")
+            )
+            res_df = float(ols_model.df_resid)
+            raw_mse_resid = (
+                float(ols_model.mse_resid)
+                if hasattr(ols_model, "mse_resid")
+                else float("nan")
+            )
+            # Warm cached OLS inference attributes inside the warning guard so
+            # downstream EffectAnalyzer reads do not trigger divide-by-zero warnings
+            # on degenerate constant-response datasets.
+            for _attr in ("params", "bse", "tvalues", "pvalues"):
+                getattr(ols_model, _attr, None)
+
+        r_sq = raw_r_sq if np.isfinite(raw_r_sq) else 0.0
+        r_sq_adj = raw_r_sq_adj if np.isfinite(raw_r_sq_adj) else 0.0
+        f_stat = raw_f_stat if np.isfinite(raw_f_stat) else 0.0
+        model_pval = raw_model_pval if np.isfinite(raw_model_pval) else 1.0
         res_se = (
-            float(np.sqrt(ols_model.mse_resid))
-            if hasattr(ols_model, "mse_resid")
+            float(np.sqrt(max(0.0, raw_mse_resid)))
+            if np.isfinite(raw_mse_resid)
             else 0.0
         )
 
@@ -289,12 +345,10 @@ class ANOVAEngine:
             ss = float(row["sum_sq"])
             df_val = float(row["df"])
             ms = ss / df_val if df_val > 0 else 0.0
-            f_val = float(row["F"]) if "F" in row and not np.isnan(row["F"]) else None
-            p_val = (
-                float(row["PR(>F)"])
-                if "PR(>F)" in row and not np.isnan(row["PR(>F)"])
-                else None
-            )
+            raw_row_f = float(row["F"]) if "F" in row else float("nan")
+            f_val = raw_row_f if np.isfinite(raw_row_f) else None
+            raw_row_p = float(row["PR(>F)"]) if "PR(>F)" in row else float("nan")
+            p_val = raw_row_p if np.isfinite(raw_row_p) else None
 
             # Effect sizes
             partial_eta = (
