@@ -4,14 +4,15 @@ Core data structures for representing Design Matrices, Run Configurations, Trial
 
 from __future__ import annotations
 
+import math
 import uuid
 from pathlib import Path
 from typing import Any, ClassVar, Dict, List, Optional, Union
 
 import pandas as pd
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from .schema import canonical_json_sha256
+from .schema import canonical_json_sha256, validate_schema_version
 
 
 class RunConfig(BaseModel):
@@ -312,14 +313,16 @@ _canonical_json_sha256 = canonical_json_sha256
 class OperatingEnvelopeSpec(BaseModel):
     """Explicit, SHA-256-hashed operating envelope bounding any confirmation or stability claim."""
 
-    schema_version: str = "1.0.0"
+    schema_version: str = "1.1.0"
     task_id: str
     model_id: str
     model_version: str
     dataset_partition_hash: str
     parser_hash: str
     perturbation_env_ids: List[str] = Field(default_factory=list)
-    algorithm_version: str = "promptprism_experimental_two_stage_v4.0.0"
+    algorithm_version: str = "promptprism_cert_v2.1.0"
+    maximize: bool = True
+    prompt_sha256: Optional[str] = None
     decoding_config: Dict[str, Any] = Field(
         default_factory=lambda: {
             "temperature": 0.0,
@@ -328,8 +331,25 @@ class OperatingEnvelopeSpec(BaseModel):
         }
     )
 
+    @field_validator("schema_version")
+    @classmethod
+    def _validate_schema_version(cls, value: str) -> str:
+        validate_schema_version(value, 1, "OperatingEnvelopeSpec")
+        return value
+
+    @field_validator("prompt_sha256")
+    @classmethod
+    def _validate_prompt_sha256(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("prompt_sha256 must be None or a non-empty digest string.")
+        return stripped
+
     def envelope_sha256(self) -> str:
         payload = self.model_dump(mode="json")
+        payload.pop("schema_version", None)
         payload["perturbation_env_ids"] = sorted(
             set(payload.get("perturbation_env_ids", []))
         )
@@ -349,16 +369,19 @@ class EnvelopeValidationResult(BaseModel):
 class PromptStabilityCertificate(BaseModel):
     """Machine-readable, fail-closed stability certificate bound to a named OperatingEnvelopeSpec.
 
-    Note: Because the prospective Real-v4 promotion gate (`PASS_BOTH`) was not met (`FAIL_BOTH`),
-    certificates are issued only in experimental opt-in workflows and always fail closed when any
-    model, version, dataset, parser, perturbation, decoding, or algorithm boundary differs.
+    Certifies simultaneous perturbation stability across registered environments within the
+    declared operating envelope and always fails closed whenever any task, model, version,
+    dataset, parser, prompt digest, optimization direction, perturbation, decoding,
+    schema, or algorithm boundary differs.
     """
 
-    schema_version: str = "1.0.0"
+    schema_version: str = "1.1.0"
     certificate_id: str = Field(default_factory=lambda: f"cert-{uuid.uuid4().hex[:12]}")
-    experimental: bool = True
+    experimental: bool = False
     envelope: OperatingEnvelopeSpec
     status: str = "FAIL"  # One of: PASS, FAIL, INVALID/OUT_OF_ENVELOPE
+    alpha: float = 0.05
+    n_items: int = 0
     reference_mean: Optional[float] = None
     d_stability_estimate: Optional[float] = None
     d_stability_upper_95_sim: Optional[float] = None
@@ -372,78 +395,189 @@ class PromptStabilityCertificate(BaseModel):
     recommended_min_n: Optional[int] = None
     diagnostic_note: Optional[str] = None
 
+    @field_validator("schema_version")
+    @classmethod
+    def _validate_schema_version(cls, value: str) -> str:
+        validate_schema_version(value, 1, "PromptStabilityCertificate")
+        return value
+
     def certificate_sha256(self) -> str:
         return canonical_json_sha256(self.model_dump(mode="json"))
 
     @property
     def is_passing_within_envelope(self) -> bool:
-        return (
-            self.status == "PASS"
-            and self.missing_cells_count == 0
-            and len(self.drift_events) == 0
-            and self.d_stability_upper_95_sim is not None
-            and float(self.d_stability_upper_95_sim) < float(self.epsilon_stability)
-        )
+        try:
+            validate_schema_version(
+                self.schema_version, 1, "PromptStabilityCertificate"
+            )
+            validate_schema_version(
+                self.envelope.schema_version, 1, "OperatingEnvelopeSpec"
+            )
+        except ValueError:
+            return False
+
+        if self.status != "PASS":
+            return False
+        if self.missing_cells_count != 0 or len(self.drift_events) != 0:
+            return False
+        if not self.envelope.perturbation_env_ids:
+            return False
+        if self.n_items < 0:
+            return False
+        if not (math.isfinite(float(self.alpha)) and 0.0 < float(self.alpha) < 0.5):
+            return False
+        if self.reference_mean is not None and not math.isfinite(
+            float(self.reference_mean)
+        ):
+            return False
+        if self.d_stability_estimate is None or not math.isfinite(
+            float(self.d_stability_estimate)
+        ):
+            return False
+        if self.d_stability_upper_95_sim is None or not math.isfinite(
+            float(self.d_stability_upper_95_sim)
+        ):
+            return False
+        if not (
+            math.isfinite(float(self.epsilon_stability))
+            and float(self.epsilon_stability) > 0.0
+        ):
+            return False
+        return float(self.d_stability_upper_95_sim) < float(self.epsilon_stability)
 
     def validate_request(
         self,
         request_envelope: Optional[OperatingEnvelopeSpec],
         *,
         has_confirmation_validation: bool = False,
+        max_epsilon: Optional[float] = None,
         strict: bool = False,
     ) -> EnvelopeValidationResult:
         """Validate a caller's operating envelope against this certificate (fail-closed)."""
-        reasons: List[str] = []
+        if max_epsilon is not None and not (
+            math.isfinite(float(max_epsilon)) and float(max_epsilon) > 0.0
+        ):
+            raise ValueError("max_epsilon must be a finite float > 0")
+
+        envelope_reasons: List[str] = []
+        integrity_reasons: List[str] = []
+
+        for ver, artifact_label in (
+            (self.schema_version, "PromptStabilityCertificate"),
+            (self.envelope.schema_version, "OperatingEnvelopeSpec"),
+        ):
+            try:
+                validate_schema_version(ver, 1, artifact_label)
+            except ValueError as exc:
+                integrity_reasons.append(f"schema_version_invalid:{exc}")
+
         if request_envelope is None:
-            reasons.append("missing_request_envelope")
+            envelope_reasons.append("missing_request_envelope")
+            if not self.envelope.perturbation_env_ids:
+                integrity_reasons.append("empty_perturbation_environments")
         else:
+            try:
+                validate_schema_version(
+                    request_envelope.schema_version, 1, "OperatingEnvelopeSpec"
+                )
+            except ValueError as exc:
+                envelope_reasons.append(f"request_schema_version_invalid:{exc}")
+
             if request_envelope.task_id != self.envelope.task_id:
-                reasons.append(
+                envelope_reasons.append(
                     f"task_id_mismatch:{request_envelope.task_id}!={self.envelope.task_id}"
                 )
             if request_envelope.model_id != self.envelope.model_id:
-                reasons.append(
+                envelope_reasons.append(
                     f"model_id_mismatch:{request_envelope.model_id}!={self.envelope.model_id}"
                 )
             if request_envelope.model_version != self.envelope.model_version:
-                reasons.append(
+                envelope_reasons.append(
                     f"model_version_mismatch:{request_envelope.model_version}!={self.envelope.model_version}"
                 )
             if (
                 request_envelope.dataset_partition_hash
                 != self.envelope.dataset_partition_hash
             ):
-                reasons.append("dataset_partition_hash_mismatch")
+                envelope_reasons.append("dataset_partition_hash_mismatch")
             if request_envelope.parser_hash != self.envelope.parser_hash:
-                reasons.append("parser_hash_mismatch")
+                envelope_reasons.append("parser_hash_mismatch")
+            if (
+                not self.envelope.perturbation_env_ids
+                or not request_envelope.perturbation_env_ids
+            ):
+                envelope_reasons.append("empty_perturbation_environments")
             if sorted(set(request_envelope.perturbation_env_ids)) != sorted(
                 set(self.envelope.perturbation_env_ids)
             ):
-                reasons.append("perturbation_environments_mismatch")
+                envelope_reasons.append("perturbation_environments_mismatch")
             if request_envelope.algorithm_version != self.envelope.algorithm_version:
-                reasons.append(
+                envelope_reasons.append(
                     f"algorithm_version_mismatch:{request_envelope.algorithm_version}!={self.envelope.algorithm_version}"
                 )
+            if bool(request_envelope.maximize) != bool(self.envelope.maximize):
+                envelope_reasons.append(
+                    f"maximize_mismatch:{request_envelope.maximize}!={self.envelope.maximize}"
+                )
+            if request_envelope.prompt_sha256 != self.envelope.prompt_sha256:
+                envelope_reasons.append("prompt_sha256_mismatch")
             if request_envelope.decoding_config != self.envelope.decoding_config:
-                reasons.append("decoding_config_mismatch")
+                envelope_reasons.append("decoding_config_mismatch")
 
         if self.missing_cells_count > 0:
-            reasons.append(f"missing_cells:{self.missing_cells_count}")
+            integrity_reasons.append(f"missing_cells:{self.missing_cells_count}")
+        elif self.missing_cells_count < 0:
+            integrity_reasons.append(
+                f"invalid_missing_cells:{self.missing_cells_count}"
+            )
+        if self.n_items < 0:
+            integrity_reasons.append(f"invalid_n_items:{self.n_items}")
         if self.drift_events:
-            reasons.extend(f"drift:{ev}" for ev in self.drift_events)
+            integrity_reasons.extend(f"drift:{ev}" for ev in self.drift_events)
+        if not (math.isfinite(float(self.alpha)) and 0.0 < float(self.alpha) < 0.5):
+            integrity_reasons.append(f"invalid_alpha:{self.alpha}")
+        if not (
+            math.isfinite(float(self.epsilon_stability))
+            and float(self.epsilon_stability) > 0.0
+        ):
+            integrity_reasons.append(
+                f"invalid_epsilon_stability:{self.epsilon_stability}"
+            )
+        elif max_epsilon is not None and float(self.epsilon_stability) > float(
+            max_epsilon
+        ):
+            integrity_reasons.append(
+                f"epsilon_exceeds_max:{self.epsilon_stability}>{max_epsilon}"
+            )
+        if self.reference_mean is not None and not math.isfinite(
+            float(self.reference_mean)
+        ):
+            integrity_reasons.append("non_finite_reference_mean")
+        if self.d_stability_estimate is not None and not math.isfinite(
+            float(self.d_stability_estimate)
+        ):
+            integrity_reasons.append("non_finite_d_stability_estimate")
+        if self.d_stability_upper_95_sim is not None and not math.isfinite(
+            float(self.d_stability_upper_95_sim)
+        ):
+            integrity_reasons.append("non_finite_d_stability_upper_95_sim")
 
+        reasons = envelope_reasons + integrity_reasons
         if reasons:
             if strict:
                 raise ValueError(
                     "Certificate validation refused (out of envelope): "
                     + "; ".join(reasons)
                 )
+            disqualifies_confirmation = bool(envelope_reasons) or any(
+                r.startswith(
+                    ("drift:", "schema_version_invalid:", "invalid_", "non_finite_")
+                )
+                for r in integrity_reasons
+            )
             fallback_state = (
                 PromptEvidenceState.CONFIRMATION_VALIDATED
-                if (
-                    has_confirmation_validation
-                    and not any("mismatch" in r for r in reasons)
-                )
+                if (has_confirmation_validation and not disqualifies_confirmation)
                 else PromptEvidenceState.PREDICTED
             )
             return EnvelopeValidationResult(
@@ -466,16 +600,42 @@ class PromptStabilityCertificate(BaseModel):
                 mismatch_reasons=[],
             )
 
+        fail_reasons: List[str] = []
+        if self.status != "PASS":
+            fail_reasons.append("certificate_status_not_pass")
+            fail_reasons.append(f"certificate_status:{self.status}")
+        if (
+            self.d_stability_estimate is None
+            or self.d_stability_upper_95_sim is None
+            or not (
+                math.isfinite(float(self.d_stability_estimate))
+                and math.isfinite(float(self.d_stability_upper_95_sim))
+            )
+        ):
+            fail_reasons.append("missing_or_non_finite_stability_bounds")
+        elif not (float(self.d_stability_upper_95_sim) < float(self.epsilon_stability)):
+            fail_reasons.append(
+                f"stability_bound_exceeds_epsilon:{self.d_stability_upper_95_sim}>={self.epsilon_stability}"
+            )
+        if not fail_reasons:
+            fail_reasons.append("certificate_not_passing_within_envelope")
+
+        if strict:
+            raise ValueError(
+                "Certificate validation refused (stability certificate not passing): "
+                + "; ".join(fail_reasons)
+            )
+
         return EnvelopeValidationResult(
             valid=False,
             evidence_state=(
                 PromptEvidenceState.CONFIRMATION_VALIDATED
-                if has_confirmation_validation
+                if (has_confirmation_validation and self.status == "FAIL")
                 else PromptEvidenceState.PREDICTED
             ),
             can_display_passing_stability_badge=False,
             badge_label=f"STABILITY NOT CERTIFIED ({self.status})",
-            mismatch_reasons=[f"certificate_status:{self.status}"],
+            mismatch_reasons=fail_reasons,
         )
 
 
