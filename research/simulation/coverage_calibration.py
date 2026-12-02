@@ -24,11 +24,37 @@ from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
 import numpy as np
-from tabulate import tabulate
 
 from prompt_prism.analysis.diagnostics import run_calibrated_attribution_audit
 from prompt_prism.design.generators import FractionalFactorialGenerator
 from research.simulation.dgp import DGPConfig, SyntheticDGP
+
+
+def _format_github_table(rows: Sequence[Sequence[Any]], headers: Sequence[str]) -> str:
+    """Format rows and headers as a GitHub-flavored Markdown table."""
+    str_headers = [str(h) for h in headers]
+    str_rows = [[str(cell) for cell in row] for row in rows]
+    widths = [
+        (
+            max(len(str_headers[i]), *(len(r[i]) for r in str_rows))
+            if str_rows
+            else len(str_headers[i])
+        )
+        for i in range(len(str_headers))
+    ]
+    header_line = (
+        "| "
+        + " | ".join(str_headers[i].ljust(widths[i]) for i in range(len(str_headers)))
+        + " |"
+    )
+    sep_line = (
+        "|-" + "-|-".join("-" * widths[i] for i in range(len(str_headers))) + "-|"
+    )
+    body_lines = [
+        "| " + " | ".join(r[i].ljust(widths[i]) for i in range(len(str_headers))) + " |"
+        for r in str_rows
+    ]
+    return "\n".join([header_line, sep_line, *body_lines])
 
 
 def _design_combos_6f() -> List[Tuple[int, ...]]:
@@ -261,7 +287,7 @@ def main() -> None:
 
     print("\n=== 1. False-Prune Rate: Unguarded Baseline vs. Coverage Gate ===")
     print(
-        tabulate(
+        _format_github_table(
             [
                 [
                     r["tau_targeted"],
@@ -281,13 +307,12 @@ def main() -> None:
                 "FP (Gated)",
                 "Keep (Gated)",
             ],
-            tablefmt="github",
         )
     )
 
     print("\n=== 2. Dead-Clause Pruning Power across (n_T, targeted_margin, SD) ===")
     print(
-        tabulate(
+        _format_github_table(
             [
                 [
                     r["contrast_sd"],
@@ -309,7 +334,6 @@ def main() -> None:
                 "Joint Prune Power",
                 "FP (Real Rule)",
             ],
-            tablefmt="github",
         )
     )
 

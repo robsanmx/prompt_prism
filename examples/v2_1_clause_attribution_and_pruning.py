@@ -726,7 +726,7 @@ def make_simulated_triage_llm() -> MockLLM:
 
         if raw_ssn is not None:
             if has_pii_guard:
-                reason = f"Damaged item verified; customer SSN { '[REDACTED]' }."
+                reason = "Damaged item verified; customer SSN [REDACTED]."
             else:
                 # Without the conditional guardrail, raw SSN leaks in the reason field
                 reason = (
