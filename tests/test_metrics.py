@@ -8,6 +8,7 @@ from prompt_prism.evaluation.metrics import (
     JSONValidation,
     KeyValuesExtractionOverlap,
     LevenshteinSimilarity,
+    RegexMatch,
 )
 
 
@@ -204,3 +205,263 @@ def test_evaluator_concurrent_thread_isolated_errors():
     for tid, (scores, err) in results.items():
         assert math.isnan(scores["flaky_m"])
         assert f"Error from thread {tid}" in err
+
+
+def test_falsy_values_not_coerced_to_empty_string():
+    em = ExactMatch()
+    assert em.compute("0", 0) == 1.0
+    assert em.compute("", 0) == 0.0
+    assert em.compute(0, "0") == 1.0
+    assert em.compute("0.0", 0.0) == 1.0
+    assert em.compute("", 0.0) == 0.0
+    assert em.compute("false", False) == 1.0
+    assert em.compute("", False) == 0.0
+    assert em.compute(None, "") == 1.0
+
+    f1 = F1Score()
+    assert f1.compute("0", 0) == 1.0
+    assert f1.compute("", 0) == 0.0
+    assert f1.compute("false", False) == 1.0
+    assert f1.compute("", False) == 0.0
+    assert f1.compute("0.0", 0.0) == 1.0
+
+    lev = LevenshteinSimilarity()
+    assert lev.compute("0", 0) == 1.0
+    assert lev.compute("", 0) == 0.0
+    assert lev.compute("False", False) == 1.0
+    assert lev.compute("", False) == 0.0
+    assert lev.compute("0.0", 0.0) == 1.0
+    assert lev.compute(None, "") == 1.0
+
+    rm_zero = RegexMatch(r"^0$")
+    assert rm_zero.compute(0) == 1.0
+    assert rm_zero.compute("") == 0.0
+    rm_false = RegexMatch(r"^False$")
+    assert rm_false.compute(False) == 1.0
+    rm_float = RegexMatch(r"^0\.0$")
+    assert rm_float.compute(0.0) == 1.0
+    rm_empty = RegexMatch(r"^$")
+    assert rm_empty.compute(None) == 1.0
+    assert rm_empty.compute(0) == 0.0
+
+
+def test_json_validation_raw_backticks_and_raw_decode():
+    jv = JSONValidation(required_keys=["code", "lang"])
+    raw_with_fence = '{"code": "```python\\nprint(1)\\n```", "lang": "python"}'
+    assert jv.compute(raw_with_fence) == 1.0
+
+    jv_brand = JSONValidation(required_keys=["brand", "color"])
+    # Trailing brace in prose broke greedy regex before raw_decode fix
+    prose_trailing_brace = (
+        'Result: {"brand": "Nike", "color": "red"} — see {appendix} for notes.'
+    )
+    assert jv_brand.compute(prose_trailing_brace) == 1.0
+
+    # Leading non-JSON brace skipped cleanly
+    prose_leading_brace = (
+        'Note {not json} -> payload: {"brand": "Nike", "color": "red"} done.'
+    )
+    assert jv_brand.compute(prose_leading_brace) == 1.0
+
+    # Multiple fenced blocks: non-JSON fence followed by valid JSON fence
+    multi_fence = (
+        "```python\nx = 1\n```\n" '```json\n{"brand": "Nike", "color": "red"}\n```'
+    )
+    assert jv_brand.compute(multi_fence) == 1.0
+
+    assert jv_brand.compute(None) == 0.0
+
+
+def test_key_values_overlap_fences_and_pair_union_jaccard():
+    overlap_f1 = KeyValuesExtractionOverlap(mode="f1")
+    fenced_json = '```json\n{"brand": "Nike", "color": "red"}\n```'
+    assert overlap_f1.compute(fenced_json, {"brand": "Nike", "color": "red"}) == 1.0
+
+    fenced_kv = "```\nbrand: Nike\ncolor: red\n```"
+    assert overlap_f1.compute(fenced_kv, {"brand": "Nike", "color": "red"}) == 1.0
+
+    # Pair-set Jaccard: {("a", "1"), ("b", "2")} vs {("a", "1"), ("b", "999")}
+    # Intersection = 1, pair union = 2 + 2 - 1 = 3 -> 1/3 (NOT 1/2 key-union).
+    import pytest
+
+    overlap_j = KeyValuesExtractionOverlap(mode="jaccard")
+    assert overlap_j.compute(
+        {"a": "1", "b": "2"}, {"a": "1", "b": "999"}
+    ) == pytest.approx(1.0 / 3.0)
+    # Disjoint values on same keys -> 0/4 = 0.0
+    assert overlap_j.compute({"a": "1", "b": "2"}, {"a": "x", "b": "y"}) == 0.0
+    # Identical pairs -> 2/2 = 1.0
+    assert overlap_j.compute({"a": "1", "b": "2"}, {"a": "1", "b": "2"}) == 1.0
+
+
+def test_custom_metric_does_not_overwrite_optional_defaults():
+    seen = {}
+
+    def score_with_normalize(pred, target, normalize=True):
+        seen["normalize"] = (pred, target, normalize)
+        assert isinstance(normalize, bool) and normalize is True
+        return 1.0
+
+    assert (
+        CustomMetric(score_with_normalize).compute(
+            "pred", "targ", input_data={"k": "v"}
+        )
+        == 1.0
+    )
+    assert seen["normalize"] == ("pred", "targ", True)
+
+    def score_with_threshold(pred, threshold=0.5):
+        seen["threshold"] = (pred, threshold)
+        assert isinstance(threshold, float) and threshold == 0.5
+        return 1.0 if len(str(pred)) > threshold else 0.0
+
+    assert (
+        CustomMetric(score_with_threshold).compute(
+            "hello", "targ", input_data={"k": "v"}
+        )
+        == 1.0
+    )
+    assert seen["threshold"] == ("hello", 0.5)
+
+    def score_target_and_flag(pred, target=None, normalize=True):
+        seen["target_and_flag"] = (pred, target, normalize)
+        return 1.0
+
+    assert (
+        CustomMetric(score_target_and_flag).compute("p", "t", input_data={"k": "v"})
+        == 1.0
+    )
+    assert seen["target_and_flag"] == ("p", "t", True)
+
+    def score_flag_before_target(pred, normalize=True, target=None):
+        seen["flag_before_target"] = (pred, normalize, target)
+        return 1.0
+
+    assert (
+        CustomMetric(score_flag_before_target).compute("p", "t", input_data={"k": "v"})
+        == 1.0
+    )
+    assert seen["flag_before_target"] == ("p", True, "t")
+
+    def score_threshold_and_input_data(pred, threshold=0.5, input_data=None):
+        seen["thresh_ctx"] = (pred, threshold, input_data)
+        return 1.0
+
+    assert (
+        CustomMetric(score_threshold_and_input_data).compute(
+            "p", "t", input_data={"x": 1}
+        )
+        == 1.0
+    )
+    assert seen["thresh_ctx"] == ("p", 0.5, {"x": 1})
+
+    def score_pos_only_opt(pred, threshold=0.5, /):
+        seen["pos_only_opt"] = (pred, threshold)
+        return 1.0
+
+    assert CustomMetric(score_pos_only_opt).compute("p", "t", input_data={}) == 1.0
+    assert seen["pos_only_opt"] == ("p", 0.5)
+
+    def score_varargs(*args):
+        seen["varargs"] = args
+        return 1.0
+
+    assert CustomMetric(score_varargs).compute("p", "t", input_data={"a": 1}) == 1.0
+    assert seen["varargs"] == ("p", "t", {"a": 1})
+
+
+def test_evaluator_validation_duplicate_no_mutation_stale_errors_and_dataframe():
+    import pandas as pd
+    import pytest
+
+    # 1. Invalid on_error rejected in __init__
+    with pytest.raises(ValueError, match="Invalid on_error mode"):
+        Evaluator([ExactMatch()], on_error="ignore")
+    with pytest.raises(ValueError, match="Invalid on_error mode"):
+        Evaluator([ExactMatch()], on_error="NAN")
+    with pytest.raises(ValueError, match="Invalid on_error mode"):
+        Evaluator([ExactMatch()], on_error=123)  # type: ignore[arg-type]
+
+    # 2. Duplicate check happens BEFORE mutating m_obj.name
+    ev = Evaluator([ExactMatch(name="exact_match")])
+    other = ExactMatch(name="original_name")
+    with pytest.raises(ValueError, match="Duplicate metric name 'exact_match'"):
+        ev.add_metric(other, name="exact_match")
+    assert other.name == "original_name"
+
+    # 3. Re-raising PermissionError / ImportError clears stale thread-local errors & reasons
+    class _ToggleMetric(ExactMatch):
+        def __init__(self):
+            super().__init__(name="toggle")
+            self.mode = "fail_runtime"
+
+        def compute(self, prediction, target=None, input_data=None):
+            if self.mode == "fail_runtime":
+                raise RuntimeError("stale runtime boom")
+            if self.mode == "fail_perm":
+                raise PermissionError("forbidden")
+            if self.mode == "fail_import":
+                raise ImportError("missing extra")
+            return 1.0
+
+    class _ReasonMetric(ExactMatch):
+        def __init__(self):
+            super().__init__(name="with_reason")
+            self._r = None
+
+        def compute(self, prediction, target=None, input_data=None):
+            self._r = "prior reason"
+            return 1.0
+
+        def pop_reason(self):
+            r = self._r
+            self._r = None
+            return r
+
+    rm = _ReasonMetric()
+    tm = _ToggleMetric()
+    ev_stale = Evaluator([rm, tm], on_error="zero")
+    ev_stale.evaluate("a", "a")
+    assert "toggle" in ev_stale.last_errors
+    assert ev_stale.last_reasons.get("with_reason") == "prior reason"
+
+    # Put a failing metric first so no reason is recorded before PermissionError
+    ev_perm = Evaluator([tm], on_error="zero")
+    ev_perm.evaluate("a", "a")
+    assert "stale runtime boom" in ev_perm.last_errors["toggle"]
+    tm.mode = "fail_perm"
+    with pytest.raises(PermissionError, match="forbidden"):
+        ev_perm.evaluate("a", "a")
+    assert ev_perm.last_errors == {"toggle": "forbidden"}
+    assert ev_perm.last_reasons == {}
+
+    tm.mode = "fail_import"
+    with pytest.raises(ImportError, match="missing extra"):
+        ev_perm.evaluate("a", "a")
+    assert ev_perm.last_errors == {"toggle": "missing extra"}
+    assert ev_perm.last_reasons == {}
+
+    # 4. evaluate_dataframe on empty DataFrame preserves metric columns
+    ev_df = Evaluator([ExactMatch(name="exact_match"), F1Score(name="f1_score")])
+    empty_df = pd.DataFrame(columns=["prediction", "target"])
+    out_empty = ev_df.evaluate_dataframe(empty_df)
+    assert list(out_empty.columns) == [
+        "prediction",
+        "target",
+        "exact_match",
+        "f1_score",
+    ]
+    assert len(out_empty) == 0
+
+    # 5. evaluate_dataframe overwrites existing metric column instead of duplicating
+    dup_df = pd.DataFrame(
+        {
+            "prediction": ["yes", "no"],
+            "target": ["yes", "yes"],
+            "exact_match": [-1.0, -1.0],
+        }
+    )
+    out_dup = ev_df.evaluate_dataframe(dup_df)
+    assert not out_dup.columns.duplicated().any()
+    assert list(out_dup["exact_match"]) == [1.0, 0.0]
+    assert list(out_dup["f1_score"]) == [1.0, 0.0]

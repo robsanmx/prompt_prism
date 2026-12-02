@@ -726,8 +726,10 @@ def test_pr3_review_hardening_json_ref_tagger_retry_heuristic_and_refresh_guards
     assert any("tagger failed or omitted" in str(w.message) for w in caught)
     assert ts_untagged.manifest.generator["tagger_untagged_cases"] == 6
     assert all(c.tagger_agrees is None for c in ts_untagged.cases)
-    # Targeted cases keep intended_factor when tagger failed (tagger_agrees is None, not False)
-    assert len(ts_untagged.coverage("discovery")["A"]) == 2
+    # Fail closed on tagger_agrees=None when require_tag_agreement=True;
+    # callers can still opt into intended_factor via require_tag_agreement=False.
+    assert len(ts_untagged.coverage("discovery")["A"]) == 0
+    assert len(ts_untagged.coverage("discovery", require_tag_agreement=False)["A"]) == 2
 
     # 4. refresh_confirmation rejects changed factors/template and deduplicates retired confirmation items
     changed_factors = [

@@ -9,7 +9,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 import pandas as pd
 
-from .metrics import CustomMetric, ExactMatch, F1Score, Metric
+from .metrics import _EVALUATOR_ON_ERROR, CustomMetric, ExactMatch, F1Score, Metric
+
+_VALID_ON_ERROR_MODES = frozenset({"nan", "zero", "raise"})
 
 
 class Evaluator:
@@ -30,6 +32,13 @@ class Evaluator:
         metrics: Optional[Sequence[Union[Metric, Callable[..., float]]]] = None,
         on_error: Optional[str] = None,
     ):
+        if on_error is not None and (
+            not isinstance(on_error, str) or on_error not in _VALID_ON_ERROR_MODES
+        ):
+            raise ValueError(
+                f"Invalid on_error mode {on_error!r}. "
+                "Expected None or one of: 'nan', 'zero', 'raise'."
+            )
         self.metrics: List[Metric] = []
         self.on_error = on_error
         self._local = threading.local()
@@ -62,17 +71,20 @@ class Evaluator:
         """Add a metric to the suite. Raises ValueError on duplicate names."""
         if isinstance(metric, Metric):
             m_obj = metric
-            if name:
-                m_obj.name = name
+            target_name = name if name else m_obj.name
         elif callable(metric):
             m_obj = CustomMetric(metric, name=name)
+            target_name = m_obj.name
         else:
             raise TypeError(f"Expected Metric instance or callable, got {type(metric)}")
 
-        if any(existing.name == m_obj.name for existing in self.metrics):
+        if any(existing.name == target_name for existing in self.metrics):
             raise ValueError(
-                f"Duplicate metric name '{m_obj.name}' already registered in Evaluator."
+                f"Duplicate metric name '{target_name}' already registered in Evaluator."
             )
+
+        if isinstance(metric, Metric) and name:
+            m_obj.name = name
 
         self.metrics.append(m_obj)
         return m_obj
@@ -97,31 +109,43 @@ class Evaluator:
         scores: Dict[str, float] = {}
         local_errors: Dict[str, str] = {}
         local_reasons: Dict[str, str] = {}
+        # Clear stale thread-local state up front so no prior call's errors/reasons can leak.
+        self._local.errors = {}
+        self._local.reasons = {}
 
-        for m in self.metrics:
-            try:
-                score = m.compute(prediction=prediction, target=target, input_data=ctx)
-                scores[m.name] = float(score)
-                reason = m.pop_reason()
-                if reason:
-                    local_reasons[m.name] = reason
-            except (PermissionError, ImportError):
-                # Never swallow security refusals or missing optional-dependency errors into 0.0/NaN.
-                raise
-            except Exception as e:
-                local_errors[m.name] = str(e)
-                mode = self.on_error
-                if mode is None:
-                    mode = "nan" if getattr(m, "is_llm_judge", False) else "zero"
-
-                if mode == "raise":
+        token = _EVALUATOR_ON_ERROR.set(self.on_error)
+        try:
+            for m in self.metrics:
+                try:
+                    score = m.compute(
+                        prediction=prediction, target=target, input_data=ctx
+                    )
+                    scores[m.name] = float(score)
+                    reason = m.pop_reason()
+                    if reason:
+                        local_reasons[m.name] = reason
+                except (PermissionError, ImportError) as e:
+                    # Never swallow security refusals or missing optional-dependency errors into 0.0/NaN.
+                    local_errors[m.name] = str(e)
                     self._local.errors = dict(local_errors)
                     self._local.reasons = dict(local_reasons)
                     raise
-                elif mode == "nan":
-                    scores[m.name] = float("nan")
-                else:
-                    scores[m.name] = 0.0
+                except Exception as e:
+                    local_errors[m.name] = str(e)
+                    mode = self.on_error
+                    if mode is None:
+                        mode = "nan" if getattr(m, "is_llm_judge", False) else "zero"
+
+                    if mode == "raise":
+                        self._local.errors = dict(local_errors)
+                        self._local.reasons = dict(local_reasons)
+                        raise
+                    elif mode == "nan":
+                        scores[m.name] = float("nan")
+                    else:
+                        scores[m.name] = 0.0
+        finally:
+            _EVALUATOR_ON_ERROR.reset(token)
 
         self._local.errors = dict(local_errors)
         self._local.reasons = dict(local_reasons)
@@ -134,15 +158,23 @@ class Evaluator:
         target_col: str = "target",
     ) -> pd.DataFrame:
         """Compute all metrics across rows in a DataFrame."""
+        out = df.reset_index(drop=True).copy()
+        metric_names = [m.name for m in self.metrics]
+
+        if out.empty:
+            for m_name in metric_names:
+                out[m_name] = pd.Series(dtype=float)
+            return out
+
         results = []
-        for _, row in df.iterrows():
+        for _, row in out.iterrows():
             pred = row.get(pred_col)
             target = row.get(target_col)
             row_dict = row.to_dict()
             scores = self.evaluate(prediction=pred, target=target, input_data=row_dict)
             results.append(scores)
 
-        scores_df = pd.DataFrame(results)
-        return pd.concat(
-            [df.reset_index(drop=True), scores_df.reset_index(drop=True)], axis=1
-        )
+        scores_df = pd.DataFrame(results, columns=metric_names)
+        for col in metric_names:
+            out[col] = scores_df[col].to_numpy()
+        return out

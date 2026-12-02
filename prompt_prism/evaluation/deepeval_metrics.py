@@ -5,12 +5,51 @@ DeepEval Metric Adapter: Enables LLM-as-a-Judge evaluation metrics as first-clas
 from __future__ import annotations
 
 import enum
+import importlib.metadata
 import json
+import re
 import threading
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .checks import extract_clean_input
 from .judge_cache import JudgeCache
 from .metrics import Metric
+
+_MIN_DEEPEVAL_VERSION: Tuple[int, int, int] = (4, 2, 0)
+_VALID_MODES = frozenset({"score", "pass"})
+
+
+def _parse_version_tuple(version_str: str) -> Optional[Tuple[int, int, int]]:
+    match = re.match(r"^\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?", str(version_str))
+    if not match:
+        return None
+    return (
+        int(match.group(1)),
+        int(match.group(2) or 0),
+        int(match.group(3) or 0),
+    )
+
+
+def _ensure_supported_deepeval_version(*, require_installed: bool = True) -> None:
+    """Enforce ``deepeval >= 4.2.0`` at runtime so score directions are never silently inverted."""
+    try:
+        ver_str = importlib.metadata.version("deepeval")
+    except importlib.metadata.PackageNotFoundError as exc:
+        if require_installed:
+            raise ImportError(
+                "DeepEval metrics require the 'deepeval' extra (>=4.2.0).\n"
+                "Install it using: pip install 'prompt-prism[deepeval]'"
+            ) from exc
+        return
+
+    parsed = _parse_version_tuple(ver_str)
+    if parsed is not None and parsed < _MIN_DEEPEVAL_VERSION:
+        raise ImportError(
+            f"Unsupported deepeval version {ver_str!r}: PromptPrism requires deepeval >= 4.2.0 "
+            "(earlier releases <= 4.1.10 invert hallucination/toxicity/bias score directions). "
+            "Upgrade using: pip install -U 'prompt-prism[deepeval]'"
+        )
+
 
 # Score directions below encode deepeval >= 4.2.0, which unified every metric on
 # "1 is a pass, 0 is a failure". Through 4.1.10, hallucination/toxicity/bias scored the
@@ -134,6 +173,15 @@ def _stable_config_value(val: Any) -> Any:
         }
     if isinstance(val, type):
         label = f"{val.__module__}.{val.__qualname__}"
+        model_json_schema = getattr(val, "model_json_schema", None)
+        if callable(model_json_schema):
+            try:
+                return {
+                    "__pydantic_model__": label,
+                    "json_schema": _stable_config_value(model_json_schema()),
+                }
+            except Exception:
+                pass
         fields = getattr(val, "model_fields", None)
         if isinstance(fields, dict):
             sig = ",".join(
@@ -197,6 +245,11 @@ class DeepEvalMetric(Metric):
         capture_reason: bool = True,
         config_metadata: Optional[Dict[str, Any]] = None,
     ):
+        _ensure_supported_deepeval_version(require_installed=False)
+        if not isinstance(mode, str) or mode.lower() not in _VALID_MODES:
+            raise ValueError(
+                f"Invalid mode {mode!r}. Expected one of: 'score', 'pass'."
+            )
         self.metric_factory = metric_factory
         self.name = name
         self.input_key = input_key
@@ -230,12 +283,17 @@ class DeepEvalMetric(Metric):
     ) -> Dict[str, Any]:
         data = input_data or {}
 
-        # 1. Input resolution
+        # 1. Input resolution — never fall back to internal `__prompt__` or `__*` keys.
         raw_inp = _first_present(data, self.input_key, INPUT_FALLBACK_CANDIDATES)
-        inp = str(raw_inp) if raw_inp is not None else str(data.get("__prompt__") or "")
+        if raw_inp is not None:
+            inp = str(raw_inp)
+        elif self.input_key is not None:
+            inp = ""
+        else:
+            inp = extract_clean_input(data)
 
-        # 2. Actual output
-        act_out = str(prediction or "")
+        # 2. Actual output (preserve falsy values such as 0, 0.0, False)
+        act_out = "" if prediction is None else str(prediction)
 
         # 3. Expected output resolution
         if target is not None:
@@ -271,12 +329,13 @@ class DeepEvalMetric(Metric):
     def _build_test_case(
         self, prediction: Any, target: Any, input_data: Optional[Dict[str, Any]]
     ) -> Any:
+        _ensure_supported_deepeval_version(require_installed=True)
         try:
             from deepeval.test_case import LLMTestCase
         except ImportError as e:
             raise ImportError(
-                "DeepEval metrics require the 'deepeval' extra.\n"
-                "Install it using: pip install prompt-prism[deepeval]"
+                "DeepEval metrics require the 'deepeval' extra (>=4.2.0).\n"
+                "Install it using: pip install 'prompt-prism[deepeval]'"
             ) from e
 
         fields = self._resolve_fields(prediction, target, input_data)
@@ -301,6 +360,9 @@ class DeepEvalMetric(Metric):
         """Execute the judge evaluation, checking cache and returning score."""
         fields = self._resolve_fields(prediction, target, input_data)
         config_str = self._get_config_str()
+        expected_cache_str = (
+            "" if fields["expected_output"] is None else fields["expected_output"]
+        )
 
         # Check judge cache
         if self.cache:
@@ -310,7 +372,7 @@ class DeepEvalMetric(Metric):
                 judge_model_id=self.judge_model_id,
                 input_text=fields["input"],
                 actual_output=fields["actual_output"],
-                expected_output=fields["expected_output"] or "",
+                expected_output=expected_cache_str,
                 context=fields["context"],
                 retrieval_context=fields["retrieval_context"],
             )
@@ -338,7 +400,8 @@ class DeepEvalMetric(Metric):
         metric_inst.measure(test_case)
 
         score = float(metric_inst.score)
-        reason = str(getattr(metric_inst, "reason", "") or "")
+        raw_reason = getattr(metric_inst, "reason", None)
+        reason = "" if raw_reason is None else str(raw_reason)
         if hasattr(metric_inst, "is_successful"):
             is_success = bool(metric_inst.is_successful())
         else:
@@ -352,7 +415,7 @@ class DeepEvalMetric(Metric):
                 judge_model_id=self.judge_model_id,
                 input_text=fields["input"],
                 actual_output=fields["actual_output"],
-                expected_output=fields["expected_output"] or "",
+                expected_output=expected_cache_str,
                 context=fields["context"],
                 retrieval_context=fields["retrieval_context"],
                 score=score,
@@ -413,9 +476,11 @@ def deepeval_metric(
         threshold: Minimum passing score (default 0.5). Under the supported deepeval
             (>=4.2.0) this is a minimum for every kind, including hallucination,
             toxicity and bias - older deepeval treated it as a maximum for those three.
-        criteria: Evaluation criteria string (for g_eval / summarization).
-        evaluation_steps: Step-by-step scoring criteria (for g_eval).
-        evaluation_params: Parameter names for scoring (for g_eval).
+        criteria: Evaluation criteria string (for g_eval; mutually exclusive with evaluation_steps).
+        evaluation_steps: Step-by-step scoring criteria (for g_eval; mutually exclusive with criteria).
+        evaluation_params: Parameter names or SingleTurnParams/LLMTestCaseParams members (for g_eval;
+            defaults to [INPUT, ACTUAL_OUTPUT], adding EXPECTED_OUTPUT/CONTEXT/RETRIEVAL_CONTEXT when
+            the corresponding *_key override is provided).
         model: Backing LLM judge instance (or string identifier).
         judge_model_id: Identifier of judge model for cache partitioning.
         input_key: Override key in dataset row for test case input.
@@ -428,6 +493,8 @@ def deepeval_metric(
         capture_reason: Whether to capture judge explanations into trial metadata.
         **kwargs: Additional parameters passed directly to the deepeval constructor.
     """
+    _ensure_supported_deepeval_version(require_installed=False)
+
     kind_lower = kind.lower().strip()
     if kind_lower == "json":
         kind_lower = "json_correctness"
@@ -437,11 +504,68 @@ def deepeval_metric(
             f"Unknown DeepEval metric kind '{kind}'. Supported kinds: {list(DEEPEVAL_METRIC_SPECS.keys())}"
         )
 
+    effective_kwargs: Dict[str, Any] = dict(kwargs)
     if kind_lower == "json_correctness":
-        if "expected_schema" not in kwargs and "schema" not in kwargs:
+        has_exp = "expected_schema" in effective_kwargs
+        has_alias = "schema" in effective_kwargs
+        if not has_exp and not has_alias:
             raise ValueError(
                 "deepeval_metric('json_correctness') requires an explicit 'expected_schema' (or 'schema') pydantic model."
             )
+        if has_exp and has_alias:
+            if effective_kwargs["expected_schema"] is not effective_kwargs["schema"]:
+                raise ValueError(
+                    "Pass either 'expected_schema' or 'schema' to deepeval_metric('json_correctness'), not two different schemas."
+                )
+            effective_kwargs.pop("schema")
+        elif has_alias:
+            effective_kwargs["expected_schema"] = effective_kwargs.pop("schema")
+
+    g_eval_steps: Optional[List[str]] = None
+    g_eval_param_names: Optional[List[str]] = None
+    explicit_eval_params: Optional[List[Any]] = None
+    if kind_lower == "g_eval":
+        has_criteria = criteria is not None
+        has_steps = evaluation_steps is not None
+        if has_criteria and has_steps:
+            raise ValueError(
+                "deepeval_metric('g_eval') accepts either 'criteria' or 'evaluation_steps', not both."
+            )
+        if not has_criteria and not has_steps:
+            raise ValueError(
+                "deepeval_metric('g_eval') requires either 'criteria' or 'evaluation_steps'."
+            )
+        if has_criteria:
+            if not isinstance(criteria, str) or not criteria.strip():
+                raise ValueError(
+                    "deepeval_metric('g_eval') requires a non-empty 'criteria' string."
+                )
+        if has_steps:
+            assert evaluation_steps is not None
+            g_eval_steps = [str(s) for s in evaluation_steps]
+            if not g_eval_steps or any(not s.strip() for s in g_eval_steps):
+                raise ValueError(
+                    "deepeval_metric('g_eval') requires a non-empty 'evaluation_steps' sequence of non-empty strings."
+                )
+
+        if evaluation_params is not None:
+            explicit_eval_params = list(evaluation_params)
+            if not explicit_eval_params:
+                raise ValueError(
+                    "deepeval_metric('g_eval') 'evaluation_params' cannot be empty."
+                )
+            g_eval_param_names = [
+                p.name.upper() if isinstance(p, enum.Enum) else str(p).strip().upper()
+                for p in explicit_eval_params
+            ]
+        else:
+            g_eval_param_names = ["INPUT", "ACTUAL_OUTPUT"]
+            if expected_output_key is not None:
+                g_eval_param_names.append("EXPECTED_OUTPUT")
+            if context_key is not None:
+                g_eval_param_names.append("CONTEXT")
+            if retrieval_context_key is not None:
+                g_eval_param_names.append("RETRIEVAL_CONTEXT")
 
     spec = DEEPEVAL_METRIC_SPECS[kind_lower]
     metric_name = name or spec["default_name"]
@@ -469,23 +593,26 @@ def deepeval_metric(
 
     # Everything that changes what the judge scores must reach the cache key, or two
     # differently-configured metrics sharing a name collide in a persistent JudgeCache.
-    # That includes **kwargs, which carries expected_schema for json_correctness.
+    # Only include g_eval-specific fields when kind_lower == "g_eval" so unused
+    # parameters (e.g., criteria passed alongside summarization) do not pollute cache keys.
     config_metadata: Dict[str, Any] = {
         "threshold": threshold,
-        "criteria": criteria,
-        "evaluation_steps": evaluation_steps,
-        "evaluation_params": evaluation_params,
         "model": model,
-        **kwargs,
+        **effective_kwargs,
     }
+    if kind_lower == "g_eval":
+        config_metadata["criteria"] = criteria
+        config_metadata["evaluation_steps"] = g_eval_steps
+        config_metadata["evaluation_params"] = g_eval_param_names
 
     def factory():
+        _ensure_supported_deepeval_version(require_installed=True)
         try:
             import deepeval.metrics as dm
         except ImportError as e:
             raise ImportError(
-                "DeepEval metrics require the 'deepeval' extra.\n"
-                "Install it using: pip install prompt-prism[deepeval]"
+                "DeepEval metrics require the 'deepeval' extra (>=4.2.0).\n"
+                "Install it using: pip install 'prompt-prism[deepeval]'"
             ) from e
 
         cls_name = spec["class_name"]
@@ -499,23 +626,41 @@ def deepeval_metric(
             "threshold": threshold,
             "async_mode": False,
             "strict_mode": False,
-            **kwargs,
+            **effective_kwargs,
         }
         if model is not None:
             m_kwargs["model"] = model
 
         if kind_lower == "g_eval":
-            if criteria:
-                m_kwargs["criteria"] = criteria
-            if evaluation_steps:
-                m_kwargs["evaluation_steps"] = evaluation_steps
-            if evaluation_params:
-                m_kwargs["evaluation_params"] = evaluation_params
-            return metric_cls(name=metric_name, **m_kwargs)
+            try:
+                from deepeval.test_case import SingleTurnParams as _EvalParams
+            except ImportError:
+                from deepeval.test_case import LLMTestCaseParams as _EvalParams
 
-        if kind_lower == "json_correctness":
-            if "expected_schema" not in m_kwargs and "schema" in m_kwargs:
-                m_kwargs["expected_schema"] = m_kwargs.pop("schema")
+            if criteria is not None:
+                m_kwargs["criteria"] = criteria
+            if g_eval_steps is not None:
+                m_kwargs["evaluation_steps"] = list(g_eval_steps)
+
+            raw_params = (
+                explicit_eval_params
+                if explicit_eval_params is not None
+                else (g_eval_param_names or ["INPUT", "ACTUAL_OUTPUT"])
+            )
+            resolved_params: List[Any] = []
+            for p in raw_params:
+                if isinstance(p, str):
+                    attr = p.strip().upper()
+                    if not hasattr(_EvalParams, attr):
+                        raise ValueError(
+                            f"Unknown DeepEval evaluation_param {p!r}. "
+                            f"Expected a {_EvalParams.__name__} member or valid parameter name."
+                        )
+                    resolved_params.append(getattr(_EvalParams, attr))
+                else:
+                    resolved_params.append(p)
+            m_kwargs["evaluation_params"] = resolved_params
+            return metric_cls(name=metric_name, **m_kwargs)
 
         return metric_cls(**m_kwargs)
 
