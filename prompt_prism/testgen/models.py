@@ -431,9 +431,10 @@ class TestSet:
     ) -> TestSet:
         """Stratify cases into `discovery` and `confirmation` splits.
 
-        Baseline cases are split randomly; targeted cases are stratified by `intended_factor`
-        (falling back to their sorted effective factor tuple) so every factor with >= 2
-        targeted items has representation in both splits.
+        Baseline cases are split randomly; targeted cases are stratified by
+        `(intended_factor, tagger_agrees)` (falling back to their sorted effective
+        factor tuple when `intended_factor` is unset) so every factor and its
+        tagger-agreement strata are balanced across both splits.
         """
         if self.is_frozen:
             raise ValueError("Cannot split an already-frozen TestSet.")
@@ -466,6 +467,50 @@ class TestSet:
             for pos, idx in enumerate(order):
                 group[idx].split = "discovery" if pos < n_disc else "confirmation"
 
+        def _agrees_rank(val: Optional[bool]) -> int:
+            if val is True:
+                return 0
+            if val is False:
+                return 1
+            return 2
+
+        def _assign_stratified_targeted(
+            group: List[TestCase], target_disc: Optional[int]
+        ) -> None:
+            if not group:
+                return
+            total_n = len(group)
+            if target_disc is not None:
+                total_disc = max(0, min(total_n, int(target_disc)))
+            elif total_n == 1:
+                total_disc = 1
+            else:
+                total_disc = int(round(total_n * discovery_ratio))
+                total_disc = max(1, min(total_n - 1, total_disc))
+
+            strata_map: Dict[int, List[TestCase]] = {}
+            for item in group:
+                strata_map.setdefault(_agrees_rank(item.tagger_agrees), []).append(item)
+            ordered_strata = [strata_map[r] for r in sorted(strata_map.keys())]
+
+            # Largest-remainder (Hamilton) allocation preserves exact total_disc while
+            # balancing each tagger_agrees stratum proportionally across splits.
+            quotas = [total_disc * len(s) / float(total_n) for s in ordered_strata]
+            allocs = [int(q) for q in quotas]
+            remainder = total_disc - sum(allocs)
+            if remainder > 0:
+                frac_order = sorted(
+                    range(len(ordered_strata)),
+                    key=lambda i: (-(quotas[i] - allocs[i]), i),
+                )
+                for idx in frac_order[:remainder]:
+                    allocs[idx] += 1
+
+            for stratum, n_disc in zip(ordered_strata, allocs):
+                order = list(rng.permutation(len(stratum)))
+                for pos, idx in enumerate(order):
+                    stratum[idx].split = "discovery" if pos < n_disc else "confirmation"
+
         active_baseline = [
             c for c in self.cases if c.review != "rejected" and c.kind == "baseline"
         ]
@@ -491,7 +536,7 @@ class TestSet:
             targeted_groups.setdefault(key, []).append(c)
 
         for key in sorted(targeted_groups.keys()):
-            _assign_group(targeted_groups[key], n_per_factor_discovery)
+            _assign_stratified_targeted(targeted_groups[key], n_per_factor_discovery)
 
         self.recompute_metadata()
         return self

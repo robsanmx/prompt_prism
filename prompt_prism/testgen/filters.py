@@ -13,19 +13,24 @@ from ..evaluation.check_suite import CheckSuiteMetric
 from ..evaluation.checks import RESERVED_TEST_CASE_KEYS, CheckSpec
 from .models import TestCase
 
-# Conservative static detector for nested quantifiers prone to catastrophic backtracking (ReDoS),
-# e.g., `(a+)+`, `([a-z]*)*`, `(a|aa)+` nested inside a repeated group.
-_NESTED_QUANTIFIER_RE = re.compile(r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]")
+DEFAULT_MAX_REGEX_LENGTH: int = 512
+DEFAULT_MAX_REGEX_INPUT_LENGTH: int = 16_384
 
 
-def is_safe_regex(pattern: str, *, max_length: int = 512) -> Tuple[bool, str]:
-    """Validate that a regex compiles cleanly and avoids obvious ReDoS patterns."""
+def is_safe_regex(
+    pattern: Any,
+    *,
+    max_length: int = DEFAULT_MAX_REGEX_LENGTH,
+    sample_input: Optional[str] = None,
+    max_input_length: int = DEFAULT_MAX_REGEX_INPUT_LENGTH,
+) -> Tuple[bool, str]:
+    """Validate regex pattern length, optional input length cap, and compilation."""
     if not isinstance(pattern, str) or not pattern:
         return False, "empty regex pattern"
     if len(pattern) > max_length:
         return False, f"regex exceeds max_length={max_length}"
-    if _NESTED_QUANTIFIER_RE.search(pattern):
-        return False, "regex contains nested quantifiers (potential ReDoS)"
+    if sample_input is not None and len(sample_input) > max_input_length:
+        return False, f"regex input exceeds max_input_length={max_input_length}"
     try:
         re.compile(pattern)
     except re.error as exc:
@@ -101,6 +106,7 @@ def check_deterministic_sanity(
     case: TestCase,
     *,
     metric: Optional[CheckSuiteMetric] = None,
+    max_regex_input_length: int = DEFAULT_MAX_REGEX_INPUT_LENGTH,
 ) -> Tuple[bool, str]:
     """Verify deterministic checks on `case` are both passable and failable.
 
@@ -132,6 +138,18 @@ def check_deterministic_sanity(
     )
     if pass_candidate is None:
         return False, "missing reference_pass/target to verify passability"
+
+    input_echo = " ".join(
+        "" if v is None else str(v) for v in case.inputs.values()
+    ).strip()
+
+    if any(c.kind == "regex" for c in det_checks):
+        for probe_text in (pass_candidate, case.reference_fail, input_echo):
+            if probe_text is not None and len(probe_text) > max_regex_input_length:
+                return (
+                    False,
+                    f"regex input exceeds max_input_length={max_regex_input_length}",
+                )
 
     try:
         pass_score = evaluator.compute(
@@ -165,7 +183,6 @@ def check_deterministic_sanity(
             if empty_score >= 1.0 - 1e-9:
                 return False, "deterministic checks pass empty string"
 
-        input_echo = " ".join(str(v) for v in case.inputs.values()).strip()
         if input_echo and input_echo.lower() != pass_candidate.strip().lower():
             echo_score = evaluator.compute(
                 input_echo, target=case.target, input_data=probe_ctx
@@ -186,15 +203,27 @@ class CaseFilterPipeline:
         judge_fallback: bool = True,
         dedup_jaccard_threshold: float = 0.9,
         existing_cases: Optional[Sequence[TestCase]] = None,
+        allow_empty_inputs: bool = False,
+        max_regex_length: int = DEFAULT_MAX_REGEX_LENGTH,
+        max_regex_input_length: int = DEFAULT_MAX_REGEX_INPUT_LENGTH,
     ):
         if not (0.0 < dedup_jaccard_threshold <= 1.0):
             raise ValueError(
                 f"dedup_jaccard_threshold must lie in (0, 1], got {dedup_jaccard_threshold}"
             )
+        if max_regex_length < 1:
+            raise ValueError(f"max_regex_length must be >= 1, got {max_regex_length}")
+        if max_regex_input_length < 1:
+            raise ValueError(
+                f"max_regex_input_length must be >= 1, got {max_regex_input_length}"
+            )
 
         self.required_vars: Set[str] = {str(v) for v in required_vars}
         self.judge_fallback = bool(judge_fallback)
         self.dedup_jaccard_threshold = float(dedup_jaccard_threshold)
+        self.allow_empty_inputs = bool(allow_empty_inputs)
+        self.max_regex_length = int(max_regex_length)
+        self.max_regex_input_length = int(max_regex_input_length)
         self._metric = CheckSuiteMetric()
         self.stats = FilterStats()
 
@@ -256,7 +285,11 @@ class CaseFilterPipeline:
             for v in self.required_vars
             if v not in inputs
             or inputs[v] is None
-            or (isinstance(inputs[v], str) and not inputs[v].strip())
+            or (
+                not self.allow_empty_inputs
+                and isinstance(inputs[v], str)
+                and not inputs[v].strip()
+            )
         ]
         if missing_vars:
             self.stats.record_drop(
@@ -264,7 +297,7 @@ class CaseFilterPipeline:
             )
             return None
 
-        # 2. Check parsing, security, ReDoS, and judge_fallback enforcement
+        # 2. Check parsing, security, regex caps, and judge_fallback enforcement
         raw_checks = raw_case.get("checks") or []
         target = raw_case.get("target")
         if not raw_checks and target is not None:
@@ -273,33 +306,54 @@ class CaseFilterPipeline:
             self.stats.record_drop("dropped_schema", "missing checks and target")
             return None
 
+        ref_pass = _stringify_reference(raw_case.get("reference_pass"))
+        ref_fail = _stringify_reference(raw_case.get("reference_fail"))
+        target_str = _stringify_reference(target)
+        input_echo = " ".join(
+            "" if v is None else str(v) for v in inputs.values()
+        ).strip()
+
         validated_checks: List[CheckSpec] = []
         for raw_chk in raw_checks:
             if not isinstance(raw_chk, dict):
                 self.stats.record_drop("dropped_schema", "non-dict check entry")
                 return None
             chk_kind = raw_chk.get("kind")
-            if chk_kind == "custom" and source == "synthetic":
+            if chk_kind == "custom":
                 self.stats.record_drop(
-                    "dropped_security", "custom check forbidden on synthetic"
+                    "dropped_security", "custom check kind is not supported"
                 )
                 return None
             if chk_kind == "llm_judge" and not self.judge_fallback:
                 self.stats.record_drop("dropped_judge_disabled", "llm_judge disabled")
                 return None
             if chk_kind == "regex":
-                ok_re, re_reason = is_safe_regex(str(raw_chk.get("value") or ""))
+                raw_pat = raw_chk.get("value")
+                ok_re, re_reason = is_safe_regex(
+                    raw_pat,
+                    max_length=self.max_regex_length,
+                    max_input_length=self.max_regex_input_length,
+                )
                 if not ok_re:
                     self.stats.record_drop("dropped_security", re_reason)
                     return None
+                for probe in (ref_pass, ref_fail, target_str, input_echo):
+                    if probe is not None:
+                        ok_inp, inp_reason = is_safe_regex(
+                            raw_pat,
+                            max_length=self.max_regex_length,
+                            sample_input=probe,
+                            max_input_length=self.max_regex_input_length,
+                        )
+                        if not ok_inp:
+                            self.stats.record_drop("dropped_security", inp_reason)
+                            return None
             try:
                 validated_checks.append(CheckSpec.model_validate(raw_chk))
             except Exception as exc:
                 self.stats.record_drop("dropped_schema", f"invalid CheckSpec: {exc}")
                 return None
 
-        ref_pass = _stringify_reference(raw_case.get("reference_pass"))
-        ref_fail = _stringify_reference(raw_case.get("reference_fail"))
         try:
             case = TestCase(
                 inputs=inputs,
@@ -316,7 +370,11 @@ class CaseFilterPipeline:
             return None
 
         # 3. Passable / failable deterministic sanity filter
-        ok_sanity, sanity_reason = check_deterministic_sanity(case, metric=self._metric)
+        ok_sanity, sanity_reason = check_deterministic_sanity(
+            case,
+            metric=self._metric,
+            max_regex_input_length=self.max_regex_input_length,
+        )
         if not ok_sanity:
             self.stats.record_drop("dropped_sanity", sanity_reason)
             return None

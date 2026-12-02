@@ -2,8 +2,8 @@
 YAML/JSON configuration and LLM client loaders for PromptPrism test set generation.
 
 Supports:
-- Loading binary/general Factor definitions (`factors.yaml` / `factors.json`)
-- Loading PromptTemplate definitions (`template.yaml` / `template.json`)
+- Loading binary/general Factor definitions (`factors.yaml` / `factors.json`) via Pydantic schemas
+- Loading PromptTemplate definitions (`template.yaml` / `template.json`) via Pydantic schemas
 - Loading optional seed example files (`.jsonl`, `.json`, `.yaml`, `.csv`)
 - Resolving `--client module:callable` (core) and optional `--model <name>` via LiteLLM (`cloud` extra)
 """
@@ -12,62 +12,29 @@ from __future__ import annotations
 
 import importlib
 import json
-import os
-import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 import pandas as pd
 import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..core.factors import Factor, FactorSet, FactorType
 from ..core.llm import CallableLLM, LLMClient
 from ..runner.client import LiteLLMClient
-from ..template.composer import PromptTemplate
+from ..template.composer import PromptSection, PromptTemplate, TemplateMode
 
-_VALID_CLAUSE_ROLES = {"conditional_rule", "global_scaffold"}
-_BINARY_SHORTHAND_KEYS = {
-    "level_0",
-    "level_1",
-    "level_0_content",
-    "level_1_content",
-    "level_0_name",
-    "level_1_name",
-}
-_ALLOWED_BINARY_FACTOR_KEYS = {
-    "id",
-    "name",
-    "description",
-    "position",
-    "factor_type",
-    "metadata",
-    "default_level_code",
-    "clause_role",
-    *_BINARY_SHORTHAND_KEYS,
-}
-_ALLOWED_FULL_FACTOR_KEYS = {
-    "id",
-    "name",
-    "description",
-    "position",
-    "factor_type",
-    "levels",
-    "metadata",
-    "default_level_code",
-    "clause_role",
-}
-_ALLOWED_TEMPLATE_DICT_KEYS = {
-    "sections",
-    "master_template",
-    "default_role",
-    "delimiter",
-}
-_ALLOWED_TEMPLATE_SHORTHAND_KEYS = {
-    "system_prompt",
-    "data_template",
-    "default_role",
-    "delimiter",
-}
+_VALID_CLAUSE_ROLES = frozenset({"conditional_rule", "global_scaffold"})
+_BINARY_SHORTHAND_KEYS = frozenset(
+    {
+        "level_0",
+        "level_1",
+        "level_0_content",
+        "level_1_content",
+        "level_0_name",
+        "level_1_name",
+    }
+)
 
 
 def _load_yaml_or_json(path: Union[str, Path]) -> Any:
@@ -103,77 +70,93 @@ def _coerce_factor_type(raw: Any) -> FactorType:
     raise ValueError(f"Invalid factor_type {raw!r}; expected string or FactorType.")
 
 
-def load_factors_file(path: Union[str, Path]) -> FactorSet:
-    """Load a `FactorSet` from a YAML or JSON file.
+def _reject_bool_int(val: Any, field_name: str) -> Optional[int]:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"Field '{field_name}' must be an integer, got bool.")
+    return int(val)
 
-    Accepts either a top-level list of factor definitions or a mapping with a
-    `"factors"` list. Each factor maps 1:1 to `Factor.binary(...)` (supporting
-    `level_0`/`level_0_content`, `level_1`/`level_1_content`, `level_0_name`,
-    `level_1_name`, and optional `clause_role`) or full `Factor(levels=[...])`.
-    """
-    raw = _load_yaml_or_json(path)
-    if isinstance(raw, dict):
-        if "factors" not in raw:
+
+class _FactorEntrySchema(BaseModel):
+    """Strict Pydantic schema for a single factor entry in YAML/JSON."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: Optional[Union[str, int]] = None
+    name: str
+    description: Optional[str] = None
+    position: Optional[int] = None
+    factor_type: Optional[FactorType] = None
+    metadata: Optional[Dict[str, Any]] = None
+    default_level_code: Optional[int] = None
+    clause_role: Optional[str] = None
+    levels: Optional[List[Any]] = None
+    level_0: Any = None
+    level_1: Any = None
+    level_0_content: Any = None
+    level_1_content: Any = None
+    level_0_name: Optional[str] = None
+    level_1_name: Optional[str] = None
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _validate_id(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if isinstance(v, bool):
+            raise ValueError("Factor 'id' must be a string or integer, got bool.")
+        return str(v).strip()
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _validate_name(cls, v: Any) -> str:
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError("Factor requires a non-empty string 'name'.")
+        return v.strip()
+
+    @field_validator("factor_type", mode="before")
+    @classmethod
+    def _validate_factor_type(cls, v: Any) -> Optional[FactorType]:
+        if v is None:
+            return None
+        return _coerce_factor_type(v)
+
+    @field_validator("position", mode="before")
+    @classmethod
+    def _validate_position(cls, v: Any) -> Optional[int]:
+        return _reject_bool_int(v, "position")
+
+    @field_validator("default_level_code", mode="before")
+    @classmethod
+    def _validate_default_level_code(cls, v: Any) -> Optional[int]:
+        return _reject_bool_int(v, "default_level_code")
+
+    @model_validator(mode="after")
+    def _validate_entry(self) -> _FactorEntrySchema:
+        fields_set = self.model_fields_set
+        has_levels = "levels" in fields_set and self.levels is not None
+        shorthand_used = fields_set & _BINARY_SHORTHAND_KEYS
+        if has_levels and shorthand_used:
             raise ValueError(
-                f"Factors file '{path}' must be a list or a mapping containing a 'factors' key."
+                f"Factor {self.name!r} specifies both 'levels' and binary shorthand keys "
+                f"({sorted(shorthand_used)})."
             )
-        extra_top = sorted(set(raw.keys()) - {"factors"})
-        if extra_top:
+        if "level_0" in fields_set and "level_0_content" in fields_set:
             raise ValueError(
-                f"Factors file '{path}' contains unexpected top-level keys: {extra_top}."
+                f"Factor {self.name!r} specifies both 'level_0' and 'level_0_content'."
             )
-        items = raw["factors"]
-    elif isinstance(raw, list):
-        items = raw
-    else:
-        raise ValueError(
-            f"Factors file '{path}' must contain a list of factors or a mapping with 'factors'."
-        )
-
-    if not isinstance(items, list) or not items:
-        raise ValueError(f"Factors file '{path}' must define at least one factor.")
-
-    factors: List[Factor] = []
-    seen_ids: set[str] = set()
-    seen_names: set[str] = set()
-
-    for idx, item in enumerate(items):
-        if not isinstance(item, dict):
+        if "level_1" in fields_set and "level_1_content" in fields_set:
             raise ValueError(
-                f"Factor entry #{idx} in '{path}' must be a mapping, got {type(item).__name__}."
+                f"Factor {self.name!r} specifies both 'level_1' and 'level_1_content'."
             )
-        entry = dict(item)
-        name = entry.get("name")
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError(
-                f"Factor entry #{idx} in '{path}' requires a non-empty 'name'."
-            )
-        name = name.strip()
-        if name in seen_names:
-            raise ValueError(f"Duplicate factor name {name!r} in '{path}'.")
-        seen_names.add(name)
 
-        raw_id = entry.get("id")
-        fid = "" if raw_id is None else str(raw_id).strip()
-        if fid:
-            if fid in seen_ids:
-                raise ValueError(f"Duplicate factor id {fid!r} in '{path}'.")
-            seen_ids.add(fid)
-
-        raw_meta = entry.get("metadata")
-        if raw_meta is None:
-            meta: Dict[str, Any] = {}
-        elif isinstance(raw_meta, dict):
-            meta = dict(raw_meta)
-        else:
-            raise ValueError(f"Factor {name!r} 'metadata' must be a mapping.")
-
-        clause_role = entry.get("clause_role")
-        if clause_role is not None:
-            role_str = str(clause_role).strip()
+        meta = dict(self.metadata) if self.metadata is not None else {}
+        if self.clause_role is not None:
+            role_str = self.clause_role.strip()
             if role_str not in _VALID_CLAUSE_ROLES:
                 raise ValueError(
-                    f"Factor {name!r} has invalid clause_role {clause_role!r}; "
+                    f"Factor {self.name!r} has invalid clause_role {self.clause_role!r}; "
                     f"expected one of {sorted(_VALID_CLAUSE_ROLES)}."
                 )
             meta["clause_role"] = role_str
@@ -181,99 +164,165 @@ def load_factors_file(path: Union[str, Path]) -> FactorSet:
             role_str = str(meta["clause_role"]).strip()
             if role_str not in _VALID_CLAUSE_ROLES:
                 raise ValueError(
-                    f"Factor {name!r} has invalid metadata.clause_role {meta['clause_role']!r}; "
-                    f"expected one of {sorted(_VALID_CLAUSE_ROLES)}."
+                    f"Factor {self.name!r} has invalid metadata.clause_role "
+                    f"{meta['clause_role']!r}; expected one of {sorted(_VALID_CLAUSE_ROLES)}."
                 )
             meta["clause_role"] = role_str
+        self.metadata = meta
+        return self
 
-        has_levels = "levels" in entry
-        has_shorthand = bool(set(entry.keys()) & _BINARY_SHORTHAND_KEYS)
-        if has_levels and has_shorthand:
-            raise ValueError(
-                f"Factor {name!r} specifies both 'levels' and binary shorthand keys "
-                f"({sorted(set(entry.keys()) & _BINARY_SHORTHAND_KEYS)})."
-            )
+    def to_factor(self) -> Factor:
+        fid = "" if self.id is None else str(self.id)
+        meta = dict(self.metadata or {})
+        fields_set = self.model_fields_set
 
-        if has_levels:
-            unknown = sorted(set(entry.keys()) - _ALLOWED_FULL_FACTOR_KEYS)
-            if unknown:
-                raise ValueError(f"Factor {name!r} has unknown key(s): {unknown}.")
-            entry.pop("clause_role", None)
-            entry["name"] = name
-            entry["id"] = fid
-            entry["metadata"] = meta
-            if entry.get("factor_type") is None:
-                entry.pop("factor_type", None)
-            else:
-                entry["factor_type"] = _coerce_factor_type(entry["factor_type"])
-            if entry.get("position") is None:
-                entry.pop("position", None)
-            if entry.get("default_level_code") is None:
-                entry.pop("default_level_code", None)
-            factors.append(Factor(**entry))
-        else:
-            unknown = sorted(set(entry.keys()) - _ALLOWED_BINARY_FACTOR_KEYS)
-            if unknown:
-                raise ValueError(f"Factor {name!r} has unknown key(s): {unknown}.")
-            if "level_0" in entry and "level_0_content" in entry:
-                raise ValueError(
-                    f"Factor {name!r} specifies both 'level_0' and 'level_0_content'."
-                )
-            if "level_1" in entry and "level_1_content" in entry:
-                raise ValueError(
-                    f"Factor {name!r} specifies both 'level_1' and 'level_1_content'."
-                )
-            raw_l0 = (
-                entry["level_0_content"]
-                if "level_0_content" in entry
-                else entry.get("level_0", "")
-            )
-            raw_l1 = (
-                entry["level_1_content"]
-                if "level_1_content" in entry
-                else entry.get("level_1", "")
-            )
-            l0 = "" if raw_l0 is None else raw_l0
-            l1 = "" if raw_l1 is None else raw_l1
-            raw_l0_name = entry.get("level_0_name")
-            raw_l1_name = entry.get("level_1_name")
-            l0_name = "Off" if raw_l0_name is None else str(raw_l0_name)
-            l1_name = "On" if raw_l1_name is None else str(raw_l1_name)
-            raw_ftype = entry.get("factor_type")
-            ftype = (
-                FactorType.SECTION
-                if raw_ftype is None
-                else _coerce_factor_type(raw_ftype)
-            )
-            raw_pos = entry.get("position")
-            pos = idx if raw_pos is None else int(raw_pos)
-            factor = Factor.binary(
-                name=name,
-                level_0_content=l0,
-                level_1_content=l1,
-                id=fid,
-                description=entry.get("description"),
-                level_0_name=l0_name,
-                level_1_name=l1_name,
-                position=pos,
-                factor_type=ftype,
-                metadata=meta,
-            )
-            if entry.get("default_level_code") is not None:
-                factor.default_level_code = int(entry["default_level_code"])
-            factors.append(factor)
+        if "levels" in fields_set and self.levels is not None:
+            kwargs: Dict[str, Any] = {
+                "id": fid,
+                "name": self.name,
+                "levels": self.levels,
+                "description": self.description,
+                "metadata": meta,
+            }
+            if self.factor_type is not None:
+                kwargs["factor_type"] = self.factor_type
+            if self.position is not None:
+                kwargs["position"] = self.position
+            if self.default_level_code is not None:
+                kwargs["default_level_code"] = self.default_level_code
+            return Factor(**kwargs)
 
-    fset = FactorSet(factors)
-    if len(set(fset.ids)) != len(fset):
-        counts: Dict[str, int] = {}
-        for f in fset:
-            counts[f.id] = counts.get(f.id, 0) + 1
-        dups = sorted(k for k, v in counts.items() if v > 1)
-        raise ValueError(
-            f"Factor ID collision in '{path}' (explicit and auto-assigned IDs overlap): {dups}. "
-            "Specify explicit unique 'id' values for all factors or omit 'id' on all factors."
+        raw_l0 = (
+            self.level_0_content if "level_0_content" in fields_set else self.level_0
         )
-    return fset
+        raw_l1 = (
+            self.level_1_content if "level_1_content" in fields_set else self.level_1
+        )
+        bin_kwargs: Dict[str, Any] = {
+            "name": self.name,
+            "level_0_content": "" if raw_l0 is None else raw_l0,
+            "level_1_content": "" if raw_l1 is None else raw_l1,
+            "id": fid,
+            "description": self.description,
+            "level_0_name": "Off" if self.level_0_name is None else self.level_0_name,
+            "level_1_name": "On" if self.level_1_name is None else self.level_1_name,
+            "factor_type": (
+                FactorType.SECTION if self.factor_type is None else self.factor_type
+            ),
+            "metadata": meta,
+        }
+        # Only pass position when explicitly specified in YAML so binary factors
+        # do not fabricate position=idx and collide with PromptTemplate.from_factors().
+        if self.position is not None:
+            bin_kwargs["position"] = self.position
+        factor = Factor.binary(**bin_kwargs)
+        if self.default_level_code is not None:
+            factor.default_level_code = self.default_level_code
+        return factor
+
+
+class _FactorsFileSchema(BaseModel):
+    """Strict Pydantic schema for a factors YAML/JSON file."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    factors: List[_FactorEntrySchema] = Field(min_length=1)
+
+
+class _PromptSectionSchema(BaseModel):
+    """Strict Pydantic schema for a PromptSection entry in template YAML/JSON."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    factor_id: Optional[str] = None
+    content: Optional[str] = ""
+    role: Optional[str] = None
+    position: Optional[int] = 0
+    prefix: Optional[str] = ""
+    suffix: Optional[str] = ""
+    is_active: Optional[bool] = True
+    interpolate: Optional[bool] = False
+    metadata: Optional[Dict[str, Any]] = None
+
+    @field_validator("position", mode="before")
+    @classmethod
+    def _validate_position(cls, v: Any) -> Optional[int]:
+        return _reject_bool_int(v, "position")
+
+    def to_prompt_section(self) -> PromptSection:
+        return PromptSection(
+            id=self.id,
+            factor_id=self.factor_id,
+            content="" if self.content is None else self.content,
+            role=self.role,
+            position=0 if self.position is None else self.position,
+            prefix="" if self.prefix is None else self.prefix,
+            suffix="" if self.suffix is None else self.suffix,
+            is_active=True if self.is_active is None else self.is_active,
+            interpolate=False if self.interpolate is None else self.interpolate,
+            metadata={} if self.metadata is None else dict(self.metadata),
+        )
+
+
+class _TemplateFileSchema(BaseModel):
+    """Strict Pydantic schema for template YAML/JSON files (direct or shorthand)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sections: Optional[List[_PromptSectionSchema]] = None
+    master_template: Optional[str] = None
+    system_prompt: Optional[str] = None
+    data_template: Optional[str] = None
+    default_role: Optional[str] = None
+    delimiter: Optional[str] = None
+    mode: Optional[TemplateMode] = None
+
+    @model_validator(mode="after")
+    def _validate_template_mode_fields(self) -> _TemplateFileSchema:
+        has_sections = "sections" in self.model_fields_set and self.sections is not None
+        has_master = self.master_template is not None
+        has_direct = has_sections or has_master
+        has_shorthand = bool(self.model_fields_set & {"system_prompt", "data_template"})
+
+        if has_direct and has_shorthand:
+            raise ValueError(
+                "Template file mixes direct ('sections'/'master_template') and "
+                "shorthand ('system_prompt'/'data_template') fields."
+            )
+        if self.sections and self.master_template is not None:
+            raise ValueError(
+                "Template file cannot specify both 'sections' and 'master_template'."
+            )
+        if not has_direct and not has_shorthand:
+            raise ValueError(
+                "Template file must specify 'sections', 'master_template', or "
+                "'system_prompt'/'data_template'."
+            )
+        return self
+
+
+def load_factors_file(path: Union[str, Path]) -> FactorSet:
+    """Load a `FactorSet` from a YAML or JSON file validated via strict Pydantic schemas.
+
+    Accepts either a top-level list of factor definitions or a mapping with a
+    `"factors"` list. Each factor maps 1:1 to `Factor.binary(...)` (supporting
+    `level_0`/`level_0_content`, `level_1`/`level_1_content`, `level_0_name`,
+    `level_1_name`, and optional `clause_role`) or full `Factor(levels=[...])`.
+    """
+    raw = _load_yaml_or_json(path)
+    if isinstance(raw, list):
+        payload: Dict[str, Any] = {"factors": raw}
+    elif isinstance(raw, dict):
+        payload = raw
+    else:
+        raise ValueError(
+            f"Factors file '{path}' must contain a list of factors or a mapping with 'factors'."
+        )
+
+    parsed = _FactorsFileSchema.model_validate(payload)
+    factors = [entry.to_factor() for entry in parsed.factors]
+    return FactorSet(factors)
 
 
 def load_template_file(
@@ -281,11 +330,11 @@ def load_template_file(
     *,
     factors: Optional[Union[FactorSet, Sequence[Factor]]] = None,
 ) -> PromptTemplate:
-    """Load a `PromptTemplate` from a YAML or JSON file.
+    """Load a `PromptTemplate` from a YAML or JSON file validated via strict Pydantic schemas.
 
     Supports three schemas:
-    1. Canonical `PromptTemplate.to_dict()` / `from_dict()` format (`sections`, `default_role`, `delimiter`).
-    2. Jinja2 `master_template` format (`master_template`, optional `default_role`, `delimiter`).
+    1. Canonical `PromptTemplate.to_dict()` / `from_dict()` format (`sections`, `default_role`, `delimiter`, `mode`).
+    2. Jinja2 `master_template` format (`master_template`, optional `default_role`, `delimiter`, `mode`).
     3. Convenience `PromptTemplate.from_factors()` shorthand (`system_prompt`, `data_template`),
        which requires `factors` to be provided.
     """
@@ -295,37 +344,13 @@ def load_template_file(
             f"Template file '{path}' must contain a YAML/JSON mapping, got {type(raw).__name__}."
         )
 
-    keys = set(raw.keys())
-    has_direct = bool(keys & {"sections", "master_template"})
-    has_shorthand = bool(keys & {"system_prompt", "data_template"})
+    cfg = _TemplateFileSchema.model_validate(raw)
+    default_role = "user" if cfg.default_role is None else cfg.default_role
+    delimiter = "\n\n" if cfg.delimiter is None else cfg.delimiter
+    mode: TemplateMode = "auto" if cfg.mode is None else cfg.mode
 
-    if has_direct and has_shorthand:
-        raise ValueError(
-            f"Template file '{path}' mixes direct ('sections'/'master_template') and "
-            "shorthand ('system_prompt'/'data_template') fields."
-        )
-
-    if has_direct:
-        unknown = sorted(keys - _ALLOWED_TEMPLATE_DICT_KEYS)
-        if unknown:
-            raise ValueError(f"Template file '{path}' has unknown key(s): {unknown}.")
-        if "sections" in raw:
-            if not isinstance(raw["sections"], list):
-                raise ValueError(
-                    f"Template file '{path}' field 'sections' must be a list."
-                )
-            for idx, sec in enumerate(raw["sections"]):
-                if not isinstance(sec, dict):
-                    raise ValueError(
-                        f"Template file '{path}' section #{idx} must be a mapping, "
-                        f"got {type(sec).__name__}."
-                    )
-        return PromptTemplate.from_dict(raw)
-
+    has_shorthand = bool(cfg.model_fields_set & {"system_prompt", "data_template"})
     if has_shorthand:
-        unknown = sorted(keys - _ALLOWED_TEMPLATE_SHORTHAND_KEYS)
-        if unknown:
-            raise ValueError(f"Template file '{path}' has unknown key(s): {unknown}.")
         if factors is None:
             raise ValueError(
                 f"Template file '{path}' uses 'system_prompt'/'data_template' shorthand, "
@@ -333,18 +358,28 @@ def load_template_file(
             )
         tmpl = PromptTemplate.from_factors(
             factors,
-            system_prompt=raw.get("system_prompt"),
-            data_template=raw.get("data_template"),
+            system_prompt=cfg.system_prompt,
+            data_template=cfg.data_template,
+            mode=mode,
         )
-        if "default_role" in raw and raw["default_role"] is not None:
-            tmpl.default_role = str(raw["default_role"])
-        if "delimiter" in raw and raw["delimiter"] is not None:
-            tmpl.delimiter = str(raw["delimiter"])
+        tmpl.default_role = default_role
+        tmpl.delimiter = delimiter
         return tmpl
 
-    raise ValueError(
-        f"Template file '{path}' must specify 'sections', 'master_template', or "
-        "'system_prompt'/'data_template'."
+    if cfg.master_template is not None:
+        return PromptTemplate(
+            master_template=cfg.master_template,
+            default_role=default_role,
+            delimiter=delimiter,
+            mode=mode,
+        )
+
+    sections = [sec.to_prompt_section() for sec in (cfg.sections or [])]
+    return PromptTemplate(
+        sections=sections,
+        default_role=default_role,
+        delimiter=delimiter,
+        mode=mode,
     )
 
 
@@ -401,7 +436,11 @@ def load_seed_examples_file(path: Union[str, Path]) -> List[Dict[str, Any]]:
 
 
 def load_client_from_spec(spec: str) -> LLMClient:
-    """Resolve a `'module.path:callable_or_client'` reference into an `LLMClient`."""
+    """Resolve a `'module.path:callable_or_client'` reference into an `LLMClient`.
+
+    Requires ``module.path`` to be importable from the normal Python module search
+    path (installed package or ``PYTHONPATH``); does not mutate ``sys.path``.
+    """
     if not isinstance(spec, str) or ":" not in spec:
         raise ValueError(
             f"Invalid client spec {spec!r}; expected 'module.path:callable' "
@@ -415,22 +454,14 @@ def load_client_from_spec(spec: str) -> LLMClient:
             f"Invalid client spec {spec!r}; expected non-empty 'module:callable'."
         )
 
-    cwd = os.getcwd()
-    added_cwd = False
-    top_pkg = module_name.split(".", 1)[0]
     try:
-        try:
-            mod = importlib.import_module(module_name)
-        except ModuleNotFoundError as exc:
-            if exc.name == top_pkg and cwd not in sys.path and "" not in sys.path:
-                sys.path.insert(0, cwd)
-                added_cwd = True
-                mod = importlib.import_module(module_name)
-            else:
-                raise
-    finally:
-        if added_cwd and sys.path and sys.path[0] == cwd:
-            sys.path.pop(0)
+        mod = importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        raise ImportError(
+            f"Could not import client module '{module_name}' from spec {spec!r}: {exc}. "
+            "Install the package or add its directory to PYTHONPATH "
+            "(PromptPrism does not add the current working directory to sys.path)."
+        ) from exc
 
     obj: Any = mod
     for part in attr_path.split("."):
@@ -468,7 +499,7 @@ def resolve_cli_client(
     if not client_spec and not model:
         raise ValueError(
             f"Must specify a {role} backend: pass {client_flag} module:callable "
-            f"or {model_flag} <name> (requires prompt-prism[cloud])."
+            f"or {model_flag} <name> (requires 'prompt-prism[cloud]')."
         )
     if client_spec:
         return load_client_from_spec(client_spec)

@@ -1,11 +1,6 @@
 """
-Review export/import (CSV & Markdown) and coverage statistics for PromptPrism TestSets.
-
-Supports:
-- Exporting cases sorted with tagger-disagreed and untagged items first (`csv` or `md`)
-- Importing human/agent review decisions (`accepted` / `rejected` / `pending`), retaining
-  rejected rows in `cases.jsonl` for audit, syncing effective coverage tags, and re-freezing
-- Computing and formatting per-split, per-factor, clause-role, and judge-share stats
+CSV review export/import (with spreadsheet formula neutralization) and coverage
+statistics for PromptPrism TestSets.
 """
 
 from __future__ import annotations
@@ -13,15 +8,12 @@ from __future__ import annotations
 import csv
 import io
 import json
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
-from tabulate import tabulate
-
 from .models import SplitSelector, TestCase, TestSet
 
-ReviewFormat = Literal["csv", "md"]
+ReviewFormat = Literal["csv"]
 
 REVIEW_CSV_COLUMNS: List[str] = [
     "id",
@@ -39,51 +31,24 @@ REVIEW_CSV_COLUMNS: List[str] = [
     "accept",
 ]
 
-_ACCEPT_TRUE_TOKENS = {"yes", "y", "true", "1", "accept", "accepted", "[x]", "x"}
-_ACCEPT_FALSE_TOKENS = {
-    "no",
-    "n",
-    "false",
-    "0",
-    "reject",
-    "rejected",
-    "[!]",
-    "[-]",
-    "-",
-}
-_ACCEPT_PENDING_TOKENS = {"", "pending", "[ ]"}
-_VALID_REVIEW_STATUSES = {"pending", "accepted", "rejected"}
-
-_MD_CASE_HEADER_RE = re.compile(r"^##\s+Case\s+`?([^\s`]+)`?\s*$")
-_MD_GFM_ACCEPT_RE = re.compile(
-    r"^\s*-\s*\[([ xX!\-])\]\s*(?:\*\*)?accept:?(?:\*\*)?:?\s*(.*)$", re.IGNORECASE
-)
-_MD_ACCEPT_RE = re.compile(r"^\s*-\s*\*\*accept:?\*\*:?\s*(.*)$", re.IGNORECASE)
-_MD_REVIEW_RE = re.compile(r"^\s*-\s*\*\*review:?\*\*:?\s*(.*)$", re.IGNORECASE)
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->")
+_ACCEPT_TRUE_TOKENS = frozenset({"yes", "y", "true", "1", "accept", "accepted"})
+_ACCEPT_FALSE_TOKENS = frozenset({"no", "n", "false", "0", "reject", "rejected"})
+_ACCEPT_PENDING_TOKENS = frozenset({"", "pending"})
+_VALID_REVIEW_STATUSES = frozenset({"pending", "accepted", "rejected"})
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
-def _clean_md_value(raw: str) -> str:
-    cleaned = _HTML_COMMENT_RE.sub("", raw).strip()
-    if len(cleaned) >= 2 and cleaned.startswith("`") and cleaned.endswith("`"):
-        cleaned = cleaned[1:-1].strip()
-    return cleaned
+def _neutralize_csv_cell(value: str) -> str:
+    """Prefix leading spreadsheet formula triggers with `'` in CSV display columns."""
+    if value and value[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + value
+    return value
 
 
-def _detect_format(path: Path, text: Optional[str] = None) -> ReviewFormat:
-    suffix = path.suffix.lower()
-    if suffix in {".md", ".markdown"}:
-        return "md"
-    if suffix == ".csv":
-        return "csv"
-    if text is not None:
-        for line in text.splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if stripped.startswith("# ") or stripped.startswith("## Case "):
-                return "md"
-            break
+def _validate_review_format(fmt: Optional[str]) -> ReviewFormat:
+    resolved = "csv" if fmt is None else str(fmt).strip().lower()
+    if resolved != "csv":
+        raise ValueError(f"Unsupported review format {fmt!r}; only 'csv' is supported.")
     return "csv"
 
 
@@ -104,81 +69,12 @@ def sort_cases_for_review(cases: Sequence[TestCase]) -> List[TestCase]:
     return sorted(cases, key=_key)
 
 
-def _default_accept_token(review_status: str, *, fmt: ReviewFormat) -> str:
-    if fmt == "md":
-        if review_status == "accepted":
-            return "[x]"
-        if review_status == "rejected":
-            return "[!]"
-        return "[ ]"
+def _default_accept_token(review_status: str) -> str:
     if review_status == "accepted":
         return "yes"
     if review_status == "rejected":
         return "no"
     return ""
-
-
-def _render_markdown_review(
-    cases: Sequence[TestCase], factor_id_to_name: Dict[str, str]
-) -> str:
-    lines: List[str] = [
-        "# PromptPrism Test Set Review",
-        "",
-        "> Edit each case's **accept** line to `[x]` / `yes` (accept), `[!]` / `no` (reject), or leave `[ ]` (unchanged).",
-        "> Tagger-disagreed and untagged targeted cases are listed first.",
-        "",
-    ]
-    for c in cases:
-        intended_label = ""
-        if c.intended_factor:
-            fname = factor_id_to_name.get(c.intended_factor)
-            intended_label = (
-                f"`{c.intended_factor}` ({fname})"
-                if fname
-                else f"`{c.intended_factor}`"
-            )
-        else:
-            intended_label = "`-`"
-
-        inputs_json = json.dumps(c.inputs, sort_keys=True, ensure_ascii=False)
-        checks_json = json.dumps(
-            [chk.model_dump(mode="json") for chk in c.checks],
-            sort_keys=True,
-            ensure_ascii=False,
-        )
-        tagger_json = json.dumps(c.tagger_factors, ensure_ascii=False)
-        ref_pass = (
-            json.dumps(c.reference_pass, ensure_ascii=False)
-            if c.reference_pass is not None
-            else "null"
-        )
-        ref_fail = (
-            json.dumps(c.reference_fail, ensure_ascii=False)
-            if c.reference_fail is not None
-            else "null"
-        )
-        accept_tok = _default_accept_token(c.review, fmt="md")
-        agrees_str = "null" if c.tagger_agrees is None else str(c.tagger_agrees)
-
-        lines.extend(
-            [
-                f"## Case `{c.id}`",
-                "",
-                f"- **accept:** `{accept_tok}` <!-- set to [x] / yes (accept) or [!] / no (reject) -->",
-                f"- **review:** `{c.review}`",
-                f"- **split:** `{c.split or 'unassigned'}`",
-                f"- **kind:** `{c.kind}`",
-                f"- **intended_factor:** {intended_label}",
-                f"- **tagger_agrees:** `{agrees_str}`",
-                f"- **tagger_factors:** `{tagger_json}`",
-                f"- **inputs:** `{inputs_json}`",
-                f"- **checks:** `{checks_json}`",
-                f"- **reference_pass:** `{ref_pass}`",
-                f"- **reference_fail:** `{ref_fail}`",
-                "",
-            ]
-        )
-    return "\n".join(lines)
 
 
 def export_review(
@@ -189,13 +85,9 @@ def export_review(
     split: SplitSelector = "all",
     only_disagreed: bool = False,
 ) -> Dict[str, Any]:
-    """Export test cases for human or agent review in CSV or Markdown format."""
+    """Export test cases for human or agent review in CSV format with formula neutralization."""
+    resolved_fmt = _validate_review_format(fmt)
     target_path = Path(out_path)
-    resolved_fmt: ReviewFormat = fmt or _detect_format(target_path)
-    if resolved_fmt not in ("csv", "md"):
-        raise ValueError(
-            f"Unsupported review format {resolved_fmt!r}; expected 'csv' or 'md'."
-        )
 
     selected = test_set.cases_for_split(split=split, include_rejected=True)
     if only_disagreed:
@@ -210,51 +102,48 @@ def export_review(
     id_to_name = dict(test_set.manifest.factor_id_to_name)
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if resolved_fmt == "csv":
-        with target_path.open("w", encoding="utf-8", newline="") as out_f:
-            writer = csv.DictWriter(
-                out_f, fieldnames=REVIEW_CSV_COLUMNS, lineterminator="\n"
+    with target_path.open("w", encoding="utf-8", newline="") as out_f:
+        writer = csv.DictWriter(
+            out_f, fieldnames=REVIEW_CSV_COLUMNS, lineterminator="\n"
+        )
+        writer.writeheader()
+        for c in ordered:
+            intended_name = (
+                id_to_name.get(c.intended_factor, "") if c.intended_factor else ""
             )
-            writer.writeheader()
-            for c in ordered:
-                writer.writerow(
-                    {
-                        "id": c.id,
-                        "split": c.split or "",
-                        "kind": c.kind,
-                        "intended_factor": c.intended_factor or "",
-                        "intended_factor_name": (
-                            id_to_name.get(c.intended_factor, "")
-                            if c.intended_factor
-                            else ""
-                        ),
-                        "tagger_factors": json.dumps(
-                            c.tagger_factors, ensure_ascii=False
-                        ),
-                        "tagger_agrees": (
-                            "" if c.tagger_agrees is None else str(c.tagger_agrees)
-                        ),
-                        "inputs": json.dumps(
-                            c.inputs, sort_keys=True, ensure_ascii=False
-                        ),
-                        "checks": json.dumps(
+            writer.writerow(
+                {
+                    "id": c.id,
+                    "split": c.split or "",
+                    "kind": c.kind,
+                    "intended_factor": _neutralize_csv_cell(c.intended_factor or ""),
+                    "intended_factor_name": _neutralize_csv_cell(intended_name),
+                    "tagger_factors": _neutralize_csv_cell(
+                        json.dumps(c.tagger_factors, ensure_ascii=False)
+                    ),
+                    "tagger_agrees": (
+                        "" if c.tagger_agrees is None else str(c.tagger_agrees)
+                    ),
+                    "inputs": _neutralize_csv_cell(
+                        json.dumps(c.inputs, sort_keys=True, ensure_ascii=False)
+                    ),
+                    "checks": _neutralize_csv_cell(
+                        json.dumps(
                             [chk.model_dump(mode="json") for chk in c.checks],
                             sort_keys=True,
                             ensure_ascii=False,
-                        ),
-                        "reference_pass": (
-                            "" if c.reference_pass is None else c.reference_pass
-                        ),
-                        "reference_fail": (
-                            "" if c.reference_fail is None else c.reference_fail
-                        ),
-                        "review": c.review,
-                        "accept": _default_accept_token(c.review, fmt="csv"),
-                    }
-                )
-    else:
-        md_text = _render_markdown_review(ordered, id_to_name)
-        target_path.write_text(md_text, encoding="utf-8")
+                        )
+                    ),
+                    "reference_pass": _neutralize_csv_cell(
+                        "" if c.reference_pass is None else c.reference_pass
+                    ),
+                    "reference_fail": _neutralize_csv_cell(
+                        "" if c.reference_fail is None else c.reference_fail
+                    ),
+                    "review": c.review,
+                    "accept": _default_accept_token(c.review),
+                }
+            )
 
     n_disagreed = sum(1 for c in ordered if c.tagger_agrees is False)
     return {
@@ -266,15 +155,15 @@ def export_review(
 
 
 def parse_review_decision(
-    accept_val: Optional[str],
-    review_val: Optional[str],
+    accept_val: Any,
+    review_val: Any,
     current_review: str,
     *,
     case_id: str,
 ) -> Literal["pending", "accepted", "rejected"]:
     """Resolve a reviewer's `accept` / `review` fields into a valid review status."""
-    acc = _clean_md_value(str(accept_val or "")).lower()
-    rev = _clean_md_value(str(review_val or "")).lower()
+    acc = ("" if accept_val is None else str(accept_val)).strip().lower()
+    rev = ("" if review_val is None else str(review_val)).strip().lower()
 
     acc_target: Optional[Literal["pending", "accepted", "rejected"]]
     if acc in _ACCEPT_TRUE_TOKENS:
@@ -288,7 +177,7 @@ def parse_review_decision(
     else:
         raise ValueError(
             f"Invalid accept value {accept_val!r} for case {case_id!r}. "
-            "Use yes/[x]/accept, no/[!]/reject, or blank/[ ]/pending."
+            "Use yes/accept, no/reject, or blank/pending."
         )
 
     rev_target: Optional[Literal["pending", "accepted", "rejected"]] = None
@@ -329,70 +218,19 @@ def _parse_csv_review(text: str) -> List[Tuple[str, str, str]]:
         )
     rows: List[Tuple[str, str, str]] = []
     for row in reader:
-        cid = str(row.get("id") or "").strip()
+        raw_id = row.get("id")
+        cid = ("" if raw_id is None else str(raw_id)).strip()
         if not cid:
             continue
-        rows.append((cid, str(row.get("accept") or ""), str(row.get("review") or "")))
-    return rows
-
-
-def _parse_markdown_review(text: str) -> List[Tuple[str, str, str]]:
-    rows: List[Tuple[str, str, str]] = []
-    current_id: Optional[str] = None
-    current_accept = ""
-    current_review = ""
-
-    def _flush() -> None:
-        if current_id is not None:
-            rows.append((current_id, current_accept, current_review))
-
-    for line in text.splitlines():
-        hdr = _MD_CASE_HEADER_RE.match(line.strip())
-        if hdr:
-            _flush()
-            current_id = hdr.group(1).strip()
-            current_accept = ""
-            current_review = ""
-            continue
-        if current_id is None:
-            continue
-
-        gfm_m = _MD_GFM_ACCEPT_RE.match(line)
-        if gfm_m:
-            box = gfm_m.group(1).lower()
-            rest = _clean_md_value(gfm_m.group(2))
-            rest_lower = rest.lower()
-            if box == "x":
-                if rest_lower in _ACCEPT_FALSE_TOKENS:
-                    raise ValueError(
-                        f"Conflicting checkbox '[x]' and value {rest!r} for case {current_id!r}."
-                    )
-                current_accept = "[x]"
-            elif box in ("!", "-"):
-                if rest_lower in _ACCEPT_TRUE_TOKENS:
-                    raise ValueError(
-                        f"Conflicting checkbox '[{box}]' and value {rest!r} for case {current_id!r}."
-                    )
-                current_accept = "[!]"
-            elif rest:
-                current_accept = rest
-            else:
-                current_accept = "[ ]"
-            continue
-
-        acc_m = _MD_ACCEPT_RE.match(line)
-        if acc_m:
-            current_accept = _clean_md_value(acc_m.group(1))
-            continue
-
-        rev_m = _MD_REVIEW_RE.match(line)
-        if rev_m:
-            current_review = _clean_md_value(rev_m.group(1))
-            continue
-
-    _flush()
-    if not rows:
-        raise ValueError("No '## Case <id>' sections found in Markdown review file.")
+        raw_acc = row.get("accept")
+        raw_rev = row.get("review")
+        rows.append(
+            (
+                cid,
+                "" if raw_acc is None else str(raw_acc),
+                "" if raw_rev is None else str(raw_rev),
+            )
+        )
     return rows
 
 
@@ -403,23 +241,19 @@ def import_review(
     fmt: Optional[ReviewFormat] = None,
     freeze: bool = True,
 ) -> Dict[str, Any]:
-    """Import review decisions from CSV or Markdown, keep rejected rows, and re-freeze."""
+    """Import review decisions from CSV, keep rejected rows, and re-freeze.
+
+    Only updates ``review`` and ``targets_factors`` on rows whose review decision
+    actually changed so manual ``targets_factors`` on untouched rows are preserved.
+    Handles valid 0-row CSV review files cleanly without crashing.
+    """
+    resolved_fmt = _validate_review_format(fmt)
     src_path = Path(review_path)
     if not src_path.exists():
         raise FileNotFoundError(f"Review file not found: {src_path}")
 
     text = src_path.read_text(encoding="utf-8-sig")
-    resolved_fmt: ReviewFormat = fmt or _detect_format(src_path, text=text)
-    if resolved_fmt not in ("csv", "md"):
-        raise ValueError(
-            f"Unsupported review format {resolved_fmt!r}; expected 'csv' or 'md'."
-        )
-
-    parsed_rows = (
-        _parse_csv_review(text)
-        if resolved_fmt == "csv"
-        else _parse_markdown_review(text)
-    )
+    parsed_rows = _parse_csv_review(text)
 
     by_id: Dict[str, TestCase] = {c.id: c for c in test_set.cases}
     seen_ids: set[str] = set()
@@ -441,12 +275,12 @@ def import_review(
     for case, new_status in updates:
         if case.review != new_status:
             changed += 1
-        case.review = new_status
-        # Sync effective targets_factors so human acceptance of tagger-disagreed cases
-        # immediately restores intended_factor coverage (and reversion removes it).
-        case.targets_factors = case.effective_targets_factors(
-            require_tag_agreement=True
-        )
+            case.review = new_status
+            # Sync effective targets_factors ONLY on rows whose review status changed
+            # so untouched rows preserve any existing targets_factors.
+            case.targets_factors = case.effective_targets_factors(
+                require_tag_agreement=True
+            )
 
     if freeze:
         test_set.freeze(force=True)
@@ -474,115 +308,110 @@ def import_review(
 def compute_testset_stats(
     test_set: TestSet, *, min_targeted_items: int = 20
 ) -> Dict[str, Any]:
-    """Compute per-split, per-factor, clause-role, and judge-share statistics + warnings."""
-    active = [c for c in test_set.cases if c.review != "rejected"]
-    rejected = [c for c in test_set.cases if c.review == "rejected"]
-    accepted = [c for c in test_set.cases if c.review == "accepted"]
-    pending = [c for c in test_set.cases if c.review == "pending"]
+    """Compute per-split, per-factor, clause-role, and judge-share statistics + warnings.
 
-    split_buckets: Dict[str, List[TestCase]] = {
-        "discovery": [],
-        "confirmation": [],
-        "unassigned": [],
+    Delegates canonical active/split/factor/judge counts to ``TestSet.recompute_counts()``.
+    """
+    base = test_set.recompute_counts()
+    by_split_counts: Dict[str, int] = base["by_split"]
+    by_factor_split: Dict[str, Dict[str, int]] = base["by_factor_split"]
+
+    n_accepted = 0
+    n_pending = 0
+    split_extra: Dict[str, Dict[str, int]] = {
+        s: {"baseline": 0, "targeted": 0, "judge_items": 0}
+        for s in ("discovery", "confirmation", "unassigned")
     }
-    for c in active:
-        split_buckets[c.split or "unassigned"].append(c)
+    factor_extra: Dict[str, Dict[str, int]] = {}
+
+    def _f_extra(fid: str) -> Dict[str, int]:
+        return factor_extra.setdefault(
+            fid,
+            {
+                "discovery_intended": 0,
+                "confirmation_intended": 0,
+                "tagger_disagreed": 0,
+                "tagger_untagged": 0,
+            },
+        )
+
+    for c in test_set.cases:
+        if c.review == "rejected":
+            continue
+        if c.review == "accepted":
+            n_accepted += 1
+        elif c.review == "pending":
+            n_pending += 1
+
+        s_key = c.split or "unassigned"
+        split_extra[s_key][c.kind] += 1
+        if any(chk.kind == "llm_judge" for chk in c.checks):
+            split_extra[s_key]["judge_items"] += 1
+
+        if c.kind == "targeted" and c.intended_factor:
+            fid = test_set._canonical_factor_key(c.intended_factor, key_by="id")
+            fe = _f_extra(fid)
+            if c.split == "discovery":
+                fe["discovery_intended"] += 1
+            elif c.split == "confirmation":
+                fe["confirmation_intended"] += 1
+            if c.tagger_agrees is False and c.review != "accepted":
+                fe["tagger_disagreed"] += 1
+            elif c.tagger_agrees is None:
+                fe["tagger_untagged"] += 1
 
     splits_summary: Dict[str, Dict[str, Any]] = {}
     for s_name in ("discovery", "confirmation", "unassigned"):
-        bucket = split_buckets[s_name]
-        if s_name == "unassigned" and not bucket:
+        n_tot = by_split_counts.get(s_name, 0)
+        if s_name == "unassigned" and n_tot == 0:
             continue
-        n_tot = len(bucket)
-        n_base = sum(1 for c in bucket if c.kind == "baseline")
-        n_targ = sum(1 for c in bucket if c.kind == "targeted")
-        n_judge = sum(
-            1 for c in bucket if any(chk.kind == "llm_judge" for chk in c.checks)
-        )
+        ex = split_extra[s_name]
         splits_summary[s_name] = {
             "total": n_tot,
-            "baseline": n_base,
-            "targeted": n_targ,
-            "judge_items": n_judge,
-            "judge_fraction": float(n_judge / n_tot) if n_tot > 0 else 0.0,
+            "baseline": ex["baseline"],
+            "targeted": ex["targeted"],
+            "judge_items": ex["judge_items"],
+            "judge_fraction": float(ex["judge_items"] / n_tot) if n_tot > 0 else 0.0,
         }
 
-    all_judge = sum(
-        1 for c in active if any(chk.kind == "llm_judge" for chk in c.checks)
-    )
+    active_n = base["active"]
     judge_fractions = {
-        "all": float(all_judge / len(active)) if active else 0.0,
+        "all": float(base["judge_check_items"] / active_n) if active_n > 0 else 0.0,
         "discovery": splits_summary["discovery"]["judge_fraction"],
         "confirmation": splits_summary["confirmation"]["judge_fraction"],
     }
 
-    # Collect all canonical factor IDs (manifest + any appearing on active cases)
-    factor_ids: List[str] = list(test_set.manifest.factor_id_to_name.keys())
-    known_fids = set(factor_ids)
-    for c in active:
-        candidates = list(c.effective_targets_factors(require_tag_agreement=True))
-        if c.intended_factor:
-            candidates.append(c.intended_factor)
-        for raw_fid in candidates:
-            canon = test_set._canonical_factor_key(raw_fid, key_by="id")
-            if canon not in known_fids:
-                known_fids.add(canon)
-                factor_ids.append(canon)
-
+    factor_ids: List[str] = list(
+        dict.fromkeys(
+            (
+                *test_set.manifest.factor_id_to_name.keys(),
+                *by_factor_split.keys(),
+                *factor_extra.keys(),
+            )
+        )
+    )
+    has_discovery = by_split_counts.get("discovery", 0) > 0
     per_factor: List[Dict[str, Any]] = []
-    has_discovery = len(split_buckets["discovery"]) > 0
     for fid in factor_ids:
-        fname = test_set.manifest.factor_id_to_name.get(fid, fid)
-        role = test_set.manifest.factor_roles.get(fid, "unknown")
-        disc_cov = 0
-        conf_cov = 0
-        unass_cov = 0
-        disc_int = 0
-        conf_int = 0
-        disagreed_pending = 0
-        untagged = 0
-
-        for c in active:
-            eff_tags = {
-                test_set._canonical_factor_key(t, key_by="id")
-                for t in c.effective_targets_factors(require_tag_agreement=True)
-            }
-            if fid in eff_tags:
-                if c.split == "discovery":
-                    disc_cov += 1
-                elif c.split == "confirmation":
-                    conf_cov += 1
-                else:
-                    unass_cov += 1
-
-            if c.kind == "targeted" and c.intended_factor:
-                int_canon = test_set._canonical_factor_key(
-                    c.intended_factor, key_by="id"
-                )
-                if int_canon == fid:
-                    if c.split == "discovery":
-                        disc_int += 1
-                    elif c.split == "confirmation":
-                        conf_int += 1
-                    if c.tagger_agrees is False and c.review != "accepted":
-                        disagreed_pending += 1
-                    elif c.tagger_agrees is None:
-                        untagged += 1
-
-        effective_check_n = disc_cov if has_discovery else (disc_cov + unass_cov)
+        cov_s = by_factor_split.get(fid, {})
+        disc_cov = cov_s.get("discovery", 0)
+        conf_cov = cov_s.get("confirmation", 0)
+        unass_cov = cov_s.get("unassigned", 0)
+        fe = factor_extra.get(fid, {})
+        eff_n = disc_cov if has_discovery else (disc_cov + unass_cov)
         per_factor.append(
             {
                 "factor_id": fid,
-                "factor_name": fname,
-                "clause_role": role,
+                "factor_name": test_set.manifest.factor_id_to_name.get(fid, fid),
+                "clause_role": test_set.manifest.factor_roles.get(fid, "unknown"),
                 "discovery_covered": disc_cov,
                 "confirmation_covered": conf_cov,
                 "unassigned_covered": unass_cov,
-                "discovery_intended": disc_int,
-                "confirmation_intended": conf_int,
-                "tagger_disagreed": disagreed_pending,
-                "tagger_untagged": untagged,
-                "thin_discovery": effective_check_n < min_targeted_items,
+                "discovery_intended": fe.get("discovery_intended", 0),
+                "confirmation_intended": fe.get("confirmation_intended", 0),
+                "tagger_disagreed": fe.get("tagger_disagreed", 0),
+                "tagger_untagged": fe.get("tagger_untagged", 0),
+                "thin_discovery": eff_n < min_targeted_items,
             }
         )
 
@@ -591,12 +420,11 @@ def compute_testset_stats(
         warnings_list.append(
             "TestSet is unfrozen (draft). Run `prism tests freeze <dir>` before running diagnose."
         )
-    if split_buckets["unassigned"]:
+    if by_split_counts.get("unassigned", 0) > 0:
         warnings_list.append(
-            f"{len(split_buckets['unassigned'])} active item(s) have no split assignment (split=None); "
+            f"{by_split_counts['unassigned']} active item(s) have no split assignment (split=None); "
             "call split_cases() before running discovery/confirmation experiments."
         )
-
     for row in per_factor:
         cov_n = (
             row["discovery_covered"]
@@ -606,7 +434,7 @@ def compute_testset_stats(
         if cov_n == 0:
             warnings_list.append(
                 f"Factor '{row['factor_id']}' ({row['factor_name']}) has 0 effective covered items "
-                f"in discovery -> diagnose will mark it UNTESTED (or CONFLICT_REVIEW if baseline-harmful)."
+                "in discovery -> diagnose will mark it UNTESTED (or CONFLICT_REVIEW if baseline-harmful)."
             )
         elif cov_n < min_targeted_items:
             warnings_list.append(
@@ -621,13 +449,11 @@ def compute_testset_stats(
             f"{total_disagreed} active targeted item(s) have pending tagger disagreements "
             "(excluded from strict coverage until accepted). Run `prism tests review export` to inspect."
         )
-
     total_untagged = sum(r["tagger_untagged"] for r in per_factor)
     if total_untagged > 0:
         warnings_list.append(
             f"{total_untagged} active targeted item(s) were not tagged by the blind tagger (tagger_agrees=None)."
         )
-
     if judge_fractions["discovery"] > 0.5:
         warnings_list.append(
             f"High LLM-judge share in discovery ({judge_fractions['discovery']:.0%}): "
@@ -641,7 +467,7 @@ def compute_testset_stats(
         )
     if gen_meta.get("confirmation_shortfalls"):
         warnings_list.append(
-            f"Generator recorded post-filter shortfalls during confirmation refresh: "
+            "Generator recorded post-filter shortfalls during confirmation refresh: "
             f"{gen_meta['confirmation_shortfalls']}"
         )
 
@@ -655,17 +481,39 @@ def compute_testset_stats(
         "tagger_model_id": gen_meta.get("tagger_model_id"),
         "min_targeted_items": min_targeted_items,
         "counts": {
-            "total": len(test_set.cases),
-            "active": len(active),
-            "accepted": len(accepted),
-            "pending": len(pending),
-            "rejected": len(rejected),
+            "total": base["total"],
+            "active": active_n,
+            "accepted": n_accepted,
+            "pending": n_pending,
+            "rejected": base["rejected"],
         },
         "judge_scored_fraction": judge_fractions,
         "splits": splits_summary,
         "factors": per_factor,
         "warnings": warnings_list,
     }
+
+
+def _format_markdown_table(
+    headers: Sequence[str], rows: Sequence[Sequence[Any]]
+) -> str:
+    """Render a plain fixed-width Markdown table with zero third-party table dependencies."""
+    str_headers = [str(h) for h in headers]
+    str_rows = [[str(cell) for cell in row] for row in rows]
+    widths = [
+        max([len(str_headers[i])] + [len(r[i]) for r in str_rows if i < len(r)])
+        for i in range(len(str_headers))
+    ]
+
+    def _fmt_row(cells: Sequence[str]) -> str:
+        padded = [
+            cells[i].ljust(widths[i]) if i < len(cells) else " " * widths[i]
+            for i in range(len(widths))
+        ]
+        return "| " + " | ".join(padded) + " |"
+
+    sep = "| " + " | ".join("-" * w for w in widths) + " |"
+    return "\n".join([_fmt_row(str_headers), sep, *(_fmt_row(r) for r in str_rows)])
 
 
 def format_testset_stats(test_set: TestSet, *, min_targeted_items: int = 20) -> str:
@@ -701,10 +549,9 @@ def format_testset_stats(test_set: TestSet, *, min_targeted_items: int = 20) -> 
         for s_name, s_info in stats["splits"].items()
     ]
     lines.append(
-        tabulate(
+        _format_markdown_table(
+            ["Split", "Active", "Baseline", "Targeted", "Judge Items"],
             split_rows,
-            headers=["Split", "Active", "Baseline", "Targeted", "Judge Items"],
-            tablefmt="github",
         )
     )
 
@@ -737,13 +584,7 @@ def format_testset_stats(test_set: TestSet, *, min_targeted_items: int = 20) -> 
         if has_unassigned:
             headers.append("Unassigned")
         headers.extend(["Disagreed", "Gate Ready"])
-        lines.append(
-            tabulate(
-                factor_rows,
-                headers=headers,
-                tablefmt="github",
-            )
-        )
+        lines.append(_format_markdown_table(headers, factor_rows))
 
     if stats["warnings"]:
         lines.extend(["", "Warnings:"])

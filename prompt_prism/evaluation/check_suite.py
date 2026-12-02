@@ -28,6 +28,7 @@ from typing import (
 import pandas as pd
 
 from ..core.llm import CallableLLM, LLMClient
+from ..core.retry import PERMANENT_HTTP_STATUS_CODES, call_with_retry
 from .checks import (
     RESERVED_TEST_CASE_KEYS,
     VALID_CHECK_KINDS,
@@ -70,6 +71,22 @@ _JUDGE_SYSTEM_PROMPT = (
 def _escape_judge_delimiters(text: str) -> str:
     """Escape XML section delimiters inside untrusted judge payloads to prevent tag breakout."""
     return _JUDGE_DELIMITER_TAG_RE.sub(r"&lt;\1&gt;", text)
+
+
+def _is_retryable_judge_response(resp: Any) -> bool:
+    """Return True when an LLMResponse indicates a retryable transient failure."""
+    if not getattr(resp, "error", None):
+        return False
+    meta = getattr(resp, "metadata", None)
+    if isinstance(meta, dict):
+        status_code = meta.get("status_code")
+        if (
+            isinstance(status_code, int)
+            and not isinstance(status_code, bool)
+            and status_code in PERMANENT_HTTP_STATUS_CODES
+        ):
+            return False
+    return True
 
 
 def _extract_clean_input(input_data: Optional[Dict[str, Any]]) -> str:
@@ -397,7 +414,13 @@ class CheckSuiteMetric(Metric):
                 {"role": "user", "content": "\n\n".join(user_blocks)},
             ]
 
-            resp = self.judge_client.generate(judge_messages)
+            judge_client = self.judge_client
+            resp = call_with_retry(
+                lambda: judge_client.generate(judge_messages),
+                max_retries=2,
+                base_delay=0.1,
+                retry_if_result=_is_retryable_judge_response,
+            )
             if resp.error:
                 raise RuntimeError(f"Judge client error: {resp.error}")
             raw_score, reason = _parse_judge_client_response(resp.content)
@@ -432,8 +455,12 @@ class CheckSuiteMetric(Metric):
             if k != "__prompt__" and not str(k).startswith("__")
         }
         isolated_data[_CLEAN_INPUT_KEY] = clean_input
-        score = de_metric.compute(
-            prediction=prediction, target=target, input_data=isolated_data
+        score = call_with_retry(
+            lambda: de_metric.compute(
+                prediction=prediction, target=target, input_data=isolated_data
+            ),
+            max_retries=2,
+            base_delay=0.1,
         )
         return float(score), de_metric.pop_reason()
 
