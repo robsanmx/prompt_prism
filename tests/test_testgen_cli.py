@@ -1269,3 +1269,195 @@ def test_review_csv_formula_neutralization_unchanged_rows_zero_rows_and_no_tabul
     assert "| Split" in stats_out
     assert "| ID" in stats_out
     assert "@admin_rule" in stats_out
+
+
+def test_cli_tests_temperature_flag_client_loader_and_zero_disagreed_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    """Task 6.3 regressions: --temperature default 0.7 for generator vs 0.0 for tagger, client_loader, and clean 0-disagreed export copy."""
+    from prompt_prism.cli.client_loader import load_client_from_spec as cli_load_client
+    from prompt_prism.cli.client_loader import resolve_cli_client as cli_resolve_client
+
+    # 1. cli.client_loader preserves no-CWD-hijack guarantee and supports temperature
+    _write_mock_client_module(tmp_path, module_name="cli_loader_isolated_mod")
+    monkeypatch.chdir(tmp_path)
+    clean_path = [p for p in sys.path if p not in ("", str(tmp_path))]
+    monkeypatch.setattr(sys, "path", list(clean_path))
+    monkeypatch.delitem(sys.modules, "cli_loader_isolated_mod", raising=False)
+    with pytest.raises(ImportError, match="PYTHONPATH"):
+        cli_load_client("cli_loader_isolated_mod:generator_fn")
+    assert sys.path == clean_path
+
+    # Stub LiteLLM to verify generator temperature (default 0.7 & custom) vs tagger (always 0.0)
+    created_clients: List[Dict[str, Any]] = []
+    cfg = _write_sample_yaml_configs(tmp_path)
+
+    def _fake_completion(**kwargs):
+        created_clients.append(
+            {"model": kwargs.get("model"), "temperature": kwargs.get("temperature")}
+        )
+        raw_msgs = kwargs.get("messages", [])
+        msg = "\n".join(
+            str(m.get("content", "")) if isinstance(m, dict) else str(m)
+            for m in raw_msgs
+        )
+        if "[PROMPTPRISM_TASK:CLASSIFY_ROLES]" in msg:
+            content = json.dumps(
+                {"roles": {"A": "global_scaffold", "B": "conditional_rule"}}
+            )
+        elif "Cases:\n[" in msg:
+            import re
+
+            m = re.search(r"Cases:\n(\[.*\])\s*$", msg, flags=re.DOTALL)
+            items = json.loads(m.group(1)) if m else []
+            tags = {it["id"]: [] for it in items}
+            content = json.dumps({"tags": tags})
+        else:
+            idx = len(created_clients)
+            content = json.dumps(
+                {
+                    "cases": [
+                        {
+                            "inputs": {
+                                "query": f"Synthetic banking inquiry token_{idx}_{k}"
+                            },
+                            "target": "billing",
+                            "checks": [
+                                {
+                                    "kind": "exact",
+                                    "value": "billing",
+                                    "weight": 1.0,
+                                    "description": "label",
+                                }
+                            ],
+                            "reference_pass": "billing",
+                            "reference_fail": "shipping",
+                        }
+                        for k in range(3)
+                    ]
+                }
+            )
+        return {"choices": [{"message": {"content": content}}]}
+
+    monkeypatch.setitem(
+        sys.modules, "litellm", types.SimpleNamespace(completion=_fake_completion)
+    )
+
+    gen_llm = cli_resolve_client(model="gen-m", role="generator", temperature=0.7)
+    tag_llm = cli_resolve_client(model="tag-m", role="tagger", temperature=0.0)
+    assert isinstance(gen_llm, LiteLLMClient) and gen_llm.temperature == 0.7
+    assert isinstance(tag_llm, LiteLLMClient) and tag_llm.temperature == 0.0
+
+    with pytest.raises(ValueError, match="temperature"):
+        cli_resolve_client(model="gen-m", temperature=-0.1)
+
+    # 2. CLI `tests generate --model ... --tagger-model ...` uses default temperature=0.7 for generator and 0.0 for tagger
+    out_dir_default = tmp_path / "gen_temp_default"
+    cli_main(
+        [
+            "tests",
+            "generate",
+            "--factors",
+            str(cfg["factors"]),
+            "--template",
+            str(cfg["template"]),
+            "--n-baseline-discovery",
+            "1",
+            "--n-baseline-confirmation",
+            "1",
+            "--n-per-factor-discovery",
+            "1",
+            "--n-per-factor-confirmation",
+            "1",
+            "--max-oversample-factor",
+            "1.0",
+            "--model",
+            "gen-model-a",
+            "--tagger-model",
+            "tag-model-b",
+            "--out",
+            str(out_dir_default),
+        ]
+    )
+    capsys.readouterr()
+    gen_temps = {
+        c["temperature"] for c in created_clients if c["model"] == "gen-model-a"
+    }
+    tag_temps = {
+        c["temperature"] for c in created_clients if c["model"] == "tag-model-b"
+    }
+    assert gen_temps == {0.7}
+    assert tag_temps == {0.0}
+
+    # Custom --temperature overrides generator only; tagger stays 0.0
+    created_clients.clear()
+    out_dir_custom = tmp_path / "gen_temp_custom"
+    cli_main(
+        [
+            "tests",
+            "generate",
+            "--factors",
+            str(cfg["factors"]),
+            "--template",
+            str(cfg["template"]),
+            "--n-baseline-discovery",
+            "1",
+            "--n-baseline-confirmation",
+            "1",
+            "--n-per-factor-discovery",
+            "1",
+            "--n-per-factor-confirmation",
+            "1",
+            "--max-oversample-factor",
+            "1.0",
+            "--model",
+            "gen-model-a",
+            "--temperature",
+            "0.25",
+            "--tagger-model",
+            "tag-model-b",
+            "--out",
+            str(out_dir_custom),
+        ]
+    )
+    capsys.readouterr()
+    assert {
+        c["temperature"] for c in created_clients if c["model"] == "gen-model-a"
+    } == {0.25}
+    assert {
+        c["temperature"] for c in created_clients if c["model"] == "tag-model-b"
+    } == {0.0}
+
+    # 3. `tests review export` with 0 tagger-disagreed cases omits awkward "(0 tagger-disagreed first)"
+    c_agreed = TestCase(
+        inputs={"query": "agreed question"},
+        target="ok",
+        checks=[CheckSpec(kind="exact", value="ok")],
+        kind="targeted",
+        intended_factor="A",
+        tagger_factors=["A"],
+        tagger_agrees=True,
+        targets_factors=["A"],
+        split="discovery",
+    )
+    ts_agreed = TestSet.create([c_agreed], freeze=True)
+    agreed_dir = tmp_path / "agreed_ts"
+    ts_agreed.save(agreed_dir)
+    nested_csv = tmp_path / "nested_reviews" / "dir" / "review.csv"
+
+    cli_main(
+        [
+            "tests",
+            "review",
+            "export",
+            str(agreed_dir),
+            "--out",
+            str(nested_csv),
+        ]
+    )
+    export_out = capsys.readouterr().out
+    assert nested_csv.exists()
+    assert "Exported 1 case(s) to " in export_out
+    assert "tagger-disagreed first" not in export_out
