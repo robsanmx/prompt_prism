@@ -1,5 +1,5 @@
 """
-PromptPrism 2.0 Calibrated Attribution, Item-Sampling Noise-Floor, and Token-Pruning Diagnostics.
+PromptPrism Calibrated Attribution, Item-Sampling Noise-Floor, and Token-Pruning Diagnostics.
 
 Grounded in the 1,033-cube retrospective empirical-null calibration audit and 501,300-call
 prospective Real-v4 study:
@@ -9,9 +9,10 @@ prospective Real-v4 study:
   heterogeneous contrast variance).
 - Adds optional Rademacher sign-flip randomization checks (recommended whenever N < 100).
 - Decomposes observed main-effect RMS into expected item-sampling noise vs. noise-corrected signal.
-- Uses paired Two-One-Sided-Tests (TOST) against an explicit practical equivalence margin so
-  factors are marked `SAFE_TO_PRUNE` only when statistically negligible, separating true bloat
-  from underpowered `INCONCLUSIVE_NEED_MORE_ITEMS` factors.
+- Uses paired Two-One-Sided-Tests (TOST) against an explicit practical equivalence margin (with
+  exact Clopper-Pearson finite-sample bounds for zero-variance `[0, 1]` scores and fail-closed
+  conservatism for unbounded metrics) so factors are marked `SAFE_TO_PRUNE` only when statistically
+  negligible, separating true bloat from underpowered `INCONCLUSIVE_NEED_MORE_ITEMS` factors.
 """
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
 from scipy import stats
+
+from ..core.schema import CoverageSpec, validate_schema_version
 
 PRUNING_VERDICTS: Tuple[str, ...] = (
     "KEEP",
@@ -44,19 +47,18 @@ VALID_COVERAGE_SOURCES: Tuple[str, ...] = (
     "none",
 )
 
-_ZERO_VAR_T_SENTINEL: float = 1e6
-
 
 class CalibratedFactorDiagnostic(BaseModel):
     """Per-factor calibrated item-clustered attribution and TOST token-pruning diagnostic."""
 
     factor_id: str
+    factor_name: Optional[str] = None
     mean_level_0: float
     mean_level_1: float
     effect_delta: float
     oriented_effect: float
     se_item_clustered: float
-    t_statistic: float
+    t_statistic: Optional[float] = None
     p_value_clustered: float
     q_value_bh: float
     p_value_sign_flip: Optional[float] = None
@@ -95,7 +97,7 @@ class NoiseFloorSummary(BaseModel):
 
 
 class CalibratedAttributionAudit(BaseModel):
-    """Complete PromptPrism 2.0 calibrated attribution and token-pruning audit report."""
+    """Complete PromptPrism calibrated attribution and token-pruning audit report."""
 
     schema_version: str = "2.1.0"
     target_metric: str
@@ -113,6 +115,7 @@ class CalibratedAttributionAudit(BaseModel):
     estimated_prunable_tokens: Optional[int] = None
     test_set_sha256: Optional[str] = None
     coverage_source: str = "none"
+    split: Optional[str] = None
     evidence_tier: str = "predicted"
     judge_scored_fraction: Optional[float] = None
     generator_model_id: Optional[str] = None
@@ -132,8 +135,16 @@ class CalibratedAttributionAudit(BaseModel):
             if self.baseline_only_full_set
             else ""
         )
+        ci_pct = (1.0 - self.alpha) * 100.0
+        ci_pct_str = (
+            f"{int(round(ci_pct))}"
+            if abs(ci_pct - round(ci_pct)) < 1e-9
+            else f"{ci_pct:g}"
+        )
+        ci_hdr = f"{ci_pct_str}% Interval"
+
         lines = [
-            f"# PromptPrism 2.0 Calibrated Attribution & Token-Pruning Audit (`{self.target_metric}`)",
+            f"# PromptPrism Calibrated Attribution & Token-Pruning Audit (`{self.target_metric}`)",
             "",
             f"- **Optimization Direction:** `{direction}`",
             f"- **Primary Inference:** Contrast-specific item-clustered `t`-test + Benjamini-Hochberg FDR (`alpha={self.alpha}`)",
@@ -176,20 +187,21 @@ class CalibratedAttributionAudit(BaseModel):
             lines.extend(
                 [
                     "",
-                    f"| Factor | Lvl 0 | Lvl 1 | Delta (L1-L0) | SE (Clust.) | 95% Interval | p (Clust.) | q (BH) | p (Flip) | TOST p | Covered N | Δ targeted | NI p (T) |{extra_hdr} Verdict | Tokens |",
-                    f"|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|{extra_sep}:---|:---:|",
+                    f"| Factor | Lvl 0 | Lvl 1 | Δ (L1-L0) | SE (Clust.) | {ci_hdr} | p (Clust.) | q (BH) | p (Flip) | TOST p | Covered N | Δ targeted | q (T) | NI p (T) |{extra_hdr} Verdict | Tokens |",
+                    f"|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|{extra_sep}:---|:---:|",
                 ]
             )
         else:
             lines.extend(
                 [
                     "",
-                    f"| Factor | Lvl 0 | Lvl 1 | Delta (L1-L0) | SE (Clust.) | 95% Interval | p (Clust.) | q (BH) | p (Flip) | TOST p |{extra_hdr} Verdict | Tokens |",
+                    f"| Factor | Lvl 0 | Lvl 1 | Δ (L1-L0) | SE (Clust.) | {ci_hdr} | p (Clust.) | q (BH) | p (Flip) | TOST p |{extra_hdr} Verdict | Tokens |",
                     f"|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|{extra_sep}:---|:---:|",
                 ]
             )
 
         for f in self.factors:
+            display_label = f.factor_name if f.factor_name else f.factor_id
             flip_str = (
                 f"{f.p_value_sign_flip:.4g}" if f.p_value_sign_flip is not None else "-"
             )
@@ -208,45 +220,67 @@ class CalibratedAttributionAudit(BaseModel):
                 delta_t_str = (
                     f"{f.delta_targeted:+.4f}" if f.delta_targeted is not None else "-"
                 )
+                q_t_str = (
+                    f"{f.q_value_bh_targeted:.4g}"
+                    if f.q_value_bh_targeted is not None
+                    else "-"
+                )
                 ni_t_str = (
                     f"{f.p_noninferiority_targeted:.4g}"
                     if f.p_noninferiority_targeted is not None
                     else "-"
                 )
                 lines.append(
-                    f"| **{f.factor_id}** | {f.mean_level_0:.4f} | {f.mean_level_1:.4f} | "
+                    f"| **{display_label}** | {f.mean_level_0:.4f} | {f.mean_level_1:.4f} | "
                     f"{f.effect_delta:+.4f} | {f.se_item_clustered:.4f} | "
                     f"[{f.ci95_low:+.4f}, {f.ci95_high:+.4f}] | "
                     f"{f.p_value_clustered:.4g} | {f.q_value_bh:.4g} | {flip_str} | "
-                    f"{f.tost_p_value:.4g} | {cov_n_str} | {delta_t_str} | {ni_t_str} |{stab_cells} "
+                    f"{f.tost_p_value:.4g} | {cov_n_str} | {delta_t_str} | {q_t_str} | {ni_t_str} |{stab_cells} "
                     f"`{f.pruning_verdict}` | {tok_str} |"
                 )
             else:
                 lines.append(
-                    f"| **{f.factor_id}** | {f.mean_level_0:.4f} | {f.mean_level_1:.4f} | "
+                    f"| **{display_label}** | {f.mean_level_0:.4f} | {f.mean_level_1:.4f} | "
                     f"{f.effect_delta:+.4f} | {f.se_item_clustered:.4f} | "
                     f"[{f.ci95_low:+.4f}, {f.ci95_high:+.4f}] | "
                     f"{f.p_value_clustered:.4g} | {f.q_value_bh:.4g} | {flip_str} | "
                     f"{f.tost_p_value:.4g} |{stab_cells} `{f.pruning_verdict}` | {tok_str} |"
                 )
 
-        lines.extend(
-            [
-                "",
+        is_confirmation = (
+            self.split is not None and self.split.strip().lower() == "confirmation"
+        ) or "confirmation" in self.evidence_tier.lower()
+        if is_confirmation:
+            footer_note = (
+                f"> **Evidence Tier:** `{self.evidence_tier}` (confirmation-split diagnostic on evaluated "
+                "confirmation items; do not iteratively tune or prune further on this split — issue a "
+                "hashed `OperatingEnvelopeSpec` certificate before claiming perturbation stability)."
+            )
+        else:
+            footer_note = (
                 f"> **Evidence Tier:** `{self.evidence_tier}` (attribution diagnostic on evaluated items only; "
                 "validate any pruned or selected prompt on untouched confirmation items and issue a "
-                "hashed `OperatingEnvelopeSpec` certificate before claiming perturbation stability).",
-            ]
-        )
+                "hashed `OperatingEnvelopeSpec` certificate before claiming perturbation stability)."
+            )
+        lines.extend(["", footer_note])
         return "\n".join(lines)
 
 
 def _benjamini_hochberg(p_values: Sequence[float]) -> List[float]:
-    m = len(p_values)
+    arr = np.asarray(p_values, dtype=float)
+    m = int(arr.size)
     if m == 0:
         return []
-    order = np.argsort(p_values)
-    ranked = np.asarray([p_values[i] for i in order], dtype=float)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(
+            f"Benjamini-Hochberg requires finite p-values (no NaN/inf), got {list(p_values)!r}"
+        )
+    if np.any((arr < 0.0) | (arr > 1.0)):
+        raise ValueError(
+            f"Benjamini-Hochberg p-values must lie in [0.0, 1.0], got {list(p_values)!r}"
+        )
+    order = np.argsort(arr)
+    ranked = arr[order]
     q_sorted = np.empty(m, dtype=float)
     running_min = 1.0
     for idx in range(m - 1, -1, -1):
@@ -266,6 +300,85 @@ def _exact_unanimous_sign_flip_p(n_eff: int) -> float:
     if n_eff > 1000:
         return 0.0
     return float(min(1.0, math.ldexp(1.0, 1 - n_eff)))
+
+
+def _exact_unpaired_separation_p(n0: int, n1: int) -> float:
+    """Exact two-sided permutation p-value for completely separated constant unpaired groups."""
+    if n0 <= 0 or n1 <= 0:
+        return 1.0
+    n_total = n0 + n1
+    if n_total <= 1000:
+        return float(min(1.0, 2.0 / math.comb(n_total, n0)))
+    log_comb = math.lgamma(n_total + 1) - math.lgamma(n0 + 1) - math.lgamma(n1 + 1)
+    if log_comb > 700.0:
+        return 0.0
+    return float(min(1.0, 2.0 * math.exp(-log_comb)))
+
+
+def _zero_var_tost_p(
+    delta: float,
+    margin: float,
+    n: int,
+    *,
+    bounded_unit_interval: bool,
+) -> float:
+    """Exact finite-sample Clopper-Pearson TOST p-value under zero variance (`se <= 1e-12`).
+
+    For bounded `[0, 1]` scores (paired contrasts in `[-1, +1]`), observing `n` identical
+    contrasts equal to `delta` with `|delta| < margin` bounds the tail probability by
+    `(1 - (margin - |delta|))^n`, so rejection at level `alpha` requires
+    `1 - alpha^(1/n) < margin - |delta|`. For unbounded metrics or `n < 2`, fails closed to `1.0`.
+    """
+    if not bounded_unit_interval or n < 2:
+        return 1.0
+    slack = margin - abs(delta)
+    if slack <= 0.0:
+        return 1.0
+    if slack >= 1.0:
+        return 0.0
+    return float((1.0 - slack) ** n)
+
+
+def _zero_var_ni_p(
+    oriented_delta: float,
+    margin: float,
+    n: int,
+    *,
+    bounded_unit_interval: bool,
+) -> float:
+    """Exact finite-sample Clopper-Pearson one-sided NI p-value under zero variance (`se <= 1e-12`).
+
+    Tests `H0: oriented_delta >= margin` vs `H1: oriented_delta < margin` on bounded `[0, 1]`
+    scores (oriented contrasts in `[-1, +1]`). Reduces to `(1 - (margin - oriented_delta))^n`
+    for `oriented_delta >= 0` and scales conservatively by `1 - oriented_delta` when
+    `oriented_delta < 0`. For unbounded metrics or `n < 2`, fails closed to `1.0`.
+    """
+    if not bounded_unit_interval or n < 2:
+        return 1.0
+    if oriented_delta >= margin:
+        return 1.0
+    denom = max(1.0, 1.0 - oriented_delta)
+    slack = (margin - oriented_delta) / denom
+    if slack <= 0.0:
+        return 1.0
+    if slack >= 1.0:
+        return 0.0
+    return float((1.0 - slack) ** n)
+
+
+def _welch_satterthwaite_df(v0: float, n0: int, v1: float, n1: int) -> float:
+    """Compute Welch-Satterthwaite effective degrees of freedom for unequal-variance two-sample t-tests."""
+    total_v = v0 + v1
+    if total_v <= 0.0:
+        return float(max(1, n0 + n1 - 2))
+    denom = 0.0
+    if n0 > 1 and v0 > 0.0:
+        denom += (v0 * v0) / float(n0 - 1)
+    if n1 > 1 and v1 > 0.0:
+        denom += (v1 * v1) / float(n1 - 1)
+    if denom <= 0.0:
+        return float(max(1, n0 + n1 - 2))
+    return float(max(1.0, (total_v * total_v) / denom))
 
 
 def _normalize_id_collection(
@@ -350,6 +463,7 @@ def _compute_targeted_stats(
     targeted_margin: float,
     n_sign_flip: int,
     rng: np.random.Generator,
+    bounded_unit_interval: bool,
 ) -> Dict[str, Any]:
     """Compute item-clustered targeted contrast stats and one-sided non-inferiority test on covered items."""
     empty_res: Dict[str, Any] = {
@@ -407,8 +521,13 @@ def _compute_targeted_stats(
             p_exact = _exact_unanimous_sign_flip_p(n_t)
             p_t = p_exact
             p_flip_t = p_exact if n_sign_flip > 0 else None
-        # Non-inferiority of removing clause: H0: oriented_t >= targeted_margin vs H1: oriented_t < targeted_margin
-        p_ni_t = 0.0 if oriented_t < targeted_margin else 1.0
+        # Exact finite-sample Clopper-Pearson NI bound (bounded [0, 1]) or fail-closed 1.0 (unbounded)
+        p_ni_t = _zero_var_ni_p(
+            oriented_t,
+            targeted_margin,
+            n_t,
+            bounded_unit_interval=bounded_unit_interval,
+        )
     else:
         t_stat_t = float(delta_t / se_t)
         p_t = float(2.0 * stats.t.sf(abs(t_stat_t), df=df_t))
@@ -425,8 +544,9 @@ def _compute_targeted_stats(
         if n_sign_flip > 0:
             signs = rng.choice((-1.0, 1.0), size=(n_sign_flip, n_t))
             perm_means = (signs @ c_vec) / float(n_t)
+            tol_t = 1e-12 * max(1.0, abs(delta_t))
             p_flip_t = float(
-                (1.0 + np.sum(np.abs(perm_means) >= abs(delta_t) - 1e-15))
+                (1.0 + np.sum(np.abs(perm_means) >= abs(delta_t) - tol_t))
                 / (n_sign_flip + 1.0)
             )
         else:
@@ -458,6 +578,7 @@ def run_calibrated_attribution_audit(
     n_sign_flip: int = 2000,
     seed: int = 42,
     coverage: Optional[Mapping[str, Collection[str]]] = None,
+    coverage_spec: Optional[CoverageSpec] = None,
     baseline_sample_ids: Optional[Collection[str]] = None,
     min_targeted_items: int = 20,
     targeted_margin: Optional[float] = None,
@@ -468,35 +589,108 @@ def run_calibrated_attribution_audit(
     model_id: Optional[str] = None,
     env_col: Optional[str] = None,
     ref_env: str = "ref",
+    factor_name_map: Optional[Mapping[str, str]] = None,
+    bounded_unit_interval: Optional[bool] = None,
+    split: Optional[str] = None,
 ) -> CalibratedAttributionAudit:
-    """Run PromptPrism 2.0 calibrated item-clustered attribution, noise-floor, TOST pruning, and coverage-gate audit."""
+    """Run PromptPrism calibrated item-clustered attribution, noise-floor, TOST pruning, and coverage-gate audit."""
     if not factor_cols:
         raise ValueError("factor_cols cannot be empty")
     if target_col not in data.columns:
         raise ValueError(f"target_col {target_col!r} not found in dataframe")
-    if not (0.0 < alpha < 0.5):
+    if not math.isfinite(alpha) or not (0.0 < alpha < 0.5):
         raise ValueError(f"alpha must lie in (0, 0.5), got {alpha}")
-    if equivalence_margin <= 0.0:
+    if not math.isfinite(equivalence_margin) or equivalence_margin <= 0.0:
         raise ValueError(f"equivalence_margin must be > 0, got {equivalence_margin}")
     if min_targeted_items < 1:
         raise ValueError(f"min_targeted_items must be >= 1, got {min_targeted_items}")
-    if targeted_margin is not None and targeted_margin <= 0.0:
+    if targeted_margin is not None and (
+        not math.isfinite(targeted_margin) or targeted_margin <= 0.0
+    ):
         raise ValueError(f"targeted_margin must be > 0, got {targeted_margin}")
-    if coverage_source is not None and coverage_source not in VALID_COVERAGE_SOURCES:
-        raise ValueError(
-            f"coverage_source must be one of {VALID_COVERAGE_SOURCES}, got {coverage_source!r}"
+
+    factor_cols_str = [str(c) for c in factor_cols]
+    factor_col_set = set(factor_cols_str)
+
+    # Unpack optional CoverageSpec defaults (explicit kwargs take precedence)
+    eff_coverage_arg = coverage
+    eff_baseline_arg = baseline_sample_ids
+    eff_cov_source_arg = coverage_source
+    eff_test_set_sha = test_set_sha256
+    eff_judge_frac = judge_scored_fraction
+    eff_gen_model = generator_model_id
+    eff_split = split
+    resolved_factor_names: Dict[str, str] = {}
+
+    if coverage_spec is not None:
+        if not isinstance(coverage_spec, CoverageSpec):
+            raise TypeError(
+                f"coverage_spec must be a CoverageSpec instance, got {type(coverage_spec).__name__}"
+            )
+        validate_schema_version(
+            coverage_spec.schema_version,
+            expected_major=1,
+            artifact_name="CoverageSpec",
         )
-    if judge_scored_fraction is not None and (
-        math.isnan(judge_scored_fraction) or not (0.0 <= judge_scored_fraction <= 1.0)
+        if coverage_spec.factor_id_to_name:
+            for fid, fname in coverage_spec.factor_id_to_name.items():
+                resolved_factor_names[str(fid)] = str(fname)
+        if eff_coverage_arg is None:
+            alias_to_col: Dict[str, str] = {col: col for col in factor_cols_str}
+            for fid, fname in coverage_spec.factor_id_to_name.items():
+                fid_s, fname_s = str(fid), str(fname)
+                if fid_s in factor_col_set and fname_s not in factor_col_set:
+                    alias_to_col[fname_s] = fid_s
+                elif fname_s in factor_col_set and fid_s not in factor_col_set:
+                    alias_to_col[fid_s] = fname_s
+            mapped_spec_cov: Dict[str, Set[str]] = {}
+            for raw_k, sids in coverage_spec.coverage_sets().items():
+                target_k = alias_to_col.get(str(raw_k), str(raw_k))
+                mapped_spec_cov.setdefault(target_k, set()).update(sids)
+            eff_coverage_arg = mapped_spec_cov
+        if eff_baseline_arg is None and coverage_spec.baseline_sample_ids is not None:
+            eff_baseline_arg = coverage_spec.baseline_sample_ids
+        if eff_cov_source_arg is None and coverage_spec.source is not None:
+            eff_cov_source_arg = coverage_spec.source
+        if eff_test_set_sha is None and coverage_spec.test_set_sha256 is not None:
+            eff_test_set_sha = coverage_spec.test_set_sha256
+        if eff_judge_frac is None and coverage_spec.judge_scored_fraction is not None:
+            eff_judge_frac = coverage_spec.judge_scored_fraction
+        if eff_gen_model is None and coverage_spec.generator_model_id is not None:
+            eff_gen_model = coverage_spec.generator_model_id
+        if eff_split is None and coverage_spec.split is not None:
+            eff_split = coverage_spec.split
+
+    if factor_name_map is not None:
+        for fid, fname in factor_name_map.items():
+            resolved_factor_names[str(fid)] = str(fname)
+
+    if (
+        eff_cov_source_arg is not None
+        and eff_cov_source_arg not in VALID_COVERAGE_SOURCES
     ):
         raise ValueError(
-            f"judge_scored_fraction must lie in [0.0, 1.0], got {judge_scored_fraction}"
+            f"coverage_source must be one of {VALID_COVERAGE_SOURCES}, got {eff_cov_source_arg!r}"
+        )
+    if eff_judge_frac is not None and (
+        not math.isfinite(eff_judge_frac) or not (0.0 <= eff_judge_frac <= 1.0)
+    ):
+        raise ValueError(
+            f"judge_scored_fraction must lie in [0.0, 1.0], got {eff_judge_frac}"
         )
 
     df = data.copy()
     warnings_list: List[str] = []
 
-    if sample_col in df.columns:
+    has_sample_col = sample_col in df.columns
+    if has_sample_col:
+        sample_na_mask = df[sample_col].isna()
+        if sample_na_mask.any():
+            n_sample_na = int(sample_na_mask.sum())
+            df = df.loc[~sample_na_mask].copy()
+            warnings_list.append(
+                f"Dropped {n_sample_na} row(s) with missing (NaN) values in sample_col {sample_col!r}."
+            )
         df["_prism_item_id"] = df[sample_col].astype(str)
     else:
         warnings_list.append(
@@ -505,26 +699,72 @@ def run_calibrated_attribution_audit(
         )
         df["_prism_item_id"] = [f"row_{i}" for i in range(len(df))]
 
-    factor_cols_str = [str(c) for c in factor_cols]
-    factor_col_set = set(factor_cols_str)
-
     for col in factor_cols_str:
         if col not in df.columns:
             raise ValueError(f"Factor column {col!r} not found in dataframe")
-        vals = set(df[col].dropna().unique())
-        if not vals.issubset({0, 1, 0.0, 1.0, -1, -1.0}):
+
+    na_factor_cols = [col for col in factor_cols_str if df[col].isna().any()]
+    if na_factor_cols:
+        na_factor_mask = df[na_factor_cols].isna().any(axis=1)
+        n_dropped_factors = int(na_factor_mask.sum())
+        df = df.loc[~na_factor_mask].copy()
+        warnings_list.append(
+            f"Dropped {n_dropped_factors} row(s) with missing (NaN) values in factor column(s) {na_factor_cols}."
+        )
+
+    for col in factor_cols_str:
+        if df[col].empty:
+            raise ValueError(
+                f"Factor column {col!r} has no non-null observations after dropping NaN rows"
+            )
+        try:
+            num_col = pd.to_numeric(df[col], errors="raise")
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"Factor column {col!r} must be binary ({{0, 1}} or {{-1, +1}}), got non-numeric values"
+            ) from exc
+        col_arr = num_col.to_numpy(dtype=float)
+        if not np.all(np.isfinite(col_arr)):
+            raise ValueError(
+                f"Factor column {col!r} must be binary ({{0, 1}} or {{-1, +1}}), got non-finite values"
+            )
+        vals = set(num_col.unique().tolist())
+        is_zero_one = vals.issubset({0, 1, 0.0, 1.0})
+        is_neg_pos = vals.issubset({-1, 1, -1.0, 1.0})
+        if not (is_zero_one or is_neg_pos):
             raise ValueError(
                 f"Factor column {col!r} must be binary ({{0, 1}} or {{-1, +1}}), got {sorted(vals)}"
             )
-        if -1 in vals or -1.0 in vals:
-            df[col] = (df[col].astype(float) > 0).astype(int)
+        if is_neg_pos and (-1 in vals or -1.0 in vals):
+            df[col] = (num_col.astype(float) > 0).astype(int)
         else:
-            df[col] = df[col].astype(int)
+            df[col] = num_col.astype(int)
 
-    # Resolve coverage map from explicit argument or dataframe `targets_factors` column
+    # Filter non-finite (inf/-inf) values in target_col before any statistics
+    try:
+        target_numeric = pd.to_numeric(df[target_col], errors="raise").astype(float)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(
+            f"target_col {target_col!r} must contain numeric values"
+        ) from exc
+    inf_mask = np.isinf(target_numeric.to_numpy(dtype=float))
+    if inf_mask.any():
+        n_inf = int(np.sum(inf_mask))
+        target_numeric = target_numeric.mask(inf_mask, np.nan)
+        warnings_list.append(
+            f"Excluded {n_inf} non-finite (inf/-inf) value(s) in target column {target_col!r}."
+        )
+    df[target_col] = target_numeric
+    finite_targets = target_numeric.dropna().to_numpy(dtype=float)
+    if finite_targets.size == 0:
+        raise ValueError(
+            f"target_col {target_col!r} contains no finite numeric observations"
+        )
+
+    # Resolve coverage map from explicit argument, CoverageSpec, or dataframe `targets_factors` column
     coverage_map: Optional[Dict[str, Set[str]]] = None
-    if coverage is not None:
-        normalized_cov = {str(k): v for k, v in coverage.items()}
+    if eff_coverage_arg is not None:
+        normalized_cov = {str(k): v for k, v in eff_coverage_arg.items()}
         raw_cov_keys = set(normalized_cov.keys())
         matched_keys = raw_cov_keys & factor_col_set
         unmatched_keys = sorted(raw_cov_keys - factor_col_set)
@@ -554,8 +794,8 @@ def run_calibrated_attribution_audit(
 
     has_coverage = coverage_map is not None
     eff_coverage_source = (
-        coverage_source
-        if coverage_source is not None
+        eff_cov_source_arg
+        if eff_cov_source_arg is not None
         else ("human" if has_coverage else "none")
     )
     eff_targeted_margin: Optional[float] = (
@@ -576,21 +816,37 @@ def run_calibrated_attribution_audit(
         )
 
     if (
-        generator_model_id
+        eff_gen_model
         and model_id
-        and generator_model_id.strip().lower() == model_id.strip().lower()
+        and eff_gen_model.strip().lower() == model_id.strip().lower()
     ):
         warnings_list.append(
-            f"Generator model ({generator_model_id!r}) equals model under test ({model_id!r}): "
+            f"Generator model ({eff_gen_model!r}) equals model under test ({model_id!r}): "
             "synthetic checks may share model-specific blind spots."
         )
 
+    baseline_id_set: Optional[Set[str]] = None
+    if eff_baseline_arg is not None:
+        baseline_id_set = _normalize_id_collection(
+            eff_baseline_arg, param_name="baseline_sample_ids"
+        )
+
     # Optional stability-aware perturbation decomposition when `env_col` is supplied
-    df_all_envs = df
     pert_drop_df: Optional[pd.DataFrame] = None
     if env_col is not None:
         if env_col not in df.columns:
             raise ValueError(f"env_col {env_col!r} not found in dataframe")
+        env_na_mask = df[env_col].isna()
+        if env_na_mask.any():
+            n_env_na = int(env_na_mask.sum())
+            df = df.loc[~env_na_mask].copy()
+            warnings_list.append(
+                f"Dropped {n_env_na} row(s) with missing (NaN) values in env_col {env_col!r}."
+            )
+        if df.empty:
+            raise ValueError(
+                f"env_col {env_col!r} has no non-null observations after dropping NaN rows"
+            )
         env_series = df[env_col].astype(str)
         ref_mask = env_series == str(ref_env)
         if not ref_mask.any():
@@ -599,38 +855,56 @@ def run_calibrated_attribution_audit(
                 f"available={sorted(env_series.unique().tolist())}"
             )
         pert_mask = ~ref_mask
-        df = df[ref_mask].copy()
-        if pert_mask.any():
-            sign_s = 1.0 if maximize else -1.0
-            key_cols = (
-                ["run_id", "_prism_item_id"] + factor_cols_str
-                if "run_id" in df_all_envs.columns
-                else ["_prism_item_id"] + factor_cols_str
+        df_all_envs = df.copy()
+        df_all_envs["_prism_env_id"] = env_series
+        df = df.loc[ref_mask].copy()
+        if not pert_mask.any():
+            warnings_list.append(
+                f"Column {env_col!r} contains only reference environment {ref_env!r} rows "
+                "(no perturbation environments found); stability-drop attribution skipped."
             )
-            ref_agg = (
-                df_all_envs.loc[ref_mask]
-                .groupby(key_cols, as_index=False)[target_col]
-                .mean()
-                .rename(columns={target_col: "_ref_score"})
+        else:
+            df_env_scope = (
+                df_all_envs[df_all_envs["_prism_item_id"].isin(baseline_id_set)]
+                if baseline_id_set is not None
+                else df_all_envs
             )
-            pert_agg = (
-                df_all_envs.loc[pert_mask]
-                .groupby(key_cols, as_index=False)[target_col]
-                .mean()
-                .rename(columns={target_col: "_pert_score"})
-            )
-            merged_env = pd.merge(ref_agg, pert_agg, on=key_cols, how="inner")
-            if not merged_env.empty:
-                merged_env["_stab_drop"] = sign_s * (
-                    merged_env["_ref_score"] - merged_env["_pert_score"]
+            scope_ref_mask = df_env_scope["_prism_env_id"] == str(ref_env)
+            scope_pert_mask = ~scope_ref_mask
+            if scope_ref_mask.any() and scope_pert_mask.any():
+                sign_s = 1.0 if maximize else -1.0
+                key_cols = (
+                    ["run_id", "_prism_item_id"] + factor_cols_str
+                    if "run_id" in df_env_scope.columns
+                    else ["_prism_item_id"] + factor_cols_str
                 )
-                pert_drop_df = merged_env
+                ref_agg = (
+                    df_env_scope.loc[scope_ref_mask]
+                    .groupby(key_cols, as_index=False)[target_col]
+                    .mean()
+                    .rename(columns={target_col: "_ref_score"})
+                )
+                pert_agg = (
+                    df_env_scope.loc[scope_pert_mask]
+                    .groupby(key_cols + ["_prism_env_id"], as_index=False)[target_col]
+                    .mean()
+                    .rename(columns={target_col: "_pert_score"})
+                )
+                merged_env = pd.merge(ref_agg, pert_agg, on=key_cols, how="inner")
+                merged_env = merged_env.dropna(subset=["_ref_score", "_pert_score"])
+                if not merged_env.empty:
+                    merged_env["_stab_drop"] = sign_s * (
+                        merged_env["_ref_score"] - merged_env["_pert_score"]
+                    )
+                    pert_drop_df = merged_env
+            elif baseline_id_set is not None:
+                warnings_list.append(
+                    f"No paired perturbation rows found within baseline_sample_ids for env_col {env_col!r}; "
+                    "stability-drop attribution skipped."
+                )
 
     # Separate baseline-only primary estimand F when baseline_sample_ids is provided
-    if baseline_sample_ids is not None:
-        baseline_id_set = _normalize_id_collection(
-            baseline_sample_ids, param_name="baseline_sample_ids"
-        )
+    if baseline_id_set is not None:
         df_full = df[df["_prism_item_id"].isin(baseline_id_set)]
         if df_full.empty:
             raise ValueError("baseline_sample_ids matched no rows in dataframe")
@@ -638,6 +912,19 @@ def run_calibrated_attribution_audit(
     else:
         df_full = df
         baseline_only_full_set = False
+
+    ref_finite_targets = df[target_col].dropna().to_numpy(dtype=float)
+    if ref_finite_targets.size == 0:
+        raise ValueError(
+            f"target_col {target_col!r} contains no finite numeric observations"
+        )
+    if bounded_unit_interval is not None:
+        is_bounded_unit = bool(bounded_unit_interval)
+    else:
+        is_bounded_unit = bool(
+            float(np.min(ref_finite_targets)) >= 0.0
+            and float(np.max(ref_finite_targets)) <= 1.0
+        )
 
     n_runs = (
         int(df_full["run_id"].nunique())
@@ -652,6 +939,12 @@ def run_calibrated_attribution_audit(
     n_items_per_factor: List[int] = []
     obs_sq_list: List[float] = []
     noise_var_list: List[float] = []
+    imbalanced_factors: List[str] = []
+    total_imbalanced_pairs = 0
+    total_partial_items = 0
+    unpaired_fallback_factors: List[str] = []
+
+    df_full_valid = df_full[df_full[target_col].notna()]
 
     for fid in factor_cols_str:
         # Compute paired per-item mean at level 1 minus level 0 on primary estimand F
@@ -661,6 +954,22 @@ def run_calibrated_attribution_audit(
         if 0 in piv.columns and 1 in piv.columns:
             paired = piv[[0, 1]].dropna()
             if len(paired) >= 2:
+                counts = df_full_valid.pivot_table(
+                    index="_prism_item_id",
+                    columns=fid,
+                    values=target_col,
+                    aggfunc="count",
+                    fill_value=0,
+                )
+                n_unequal = int(
+                    (counts.loc[paired.index, 0] != counts.loc[paired.index, 1]).sum()
+                )
+                n_partial = int(len(counts) - len(paired))
+                if n_unequal > 0 or n_partial > 0:
+                    imbalanced_factors.append(fid)
+                    total_imbalanced_pairs += n_unequal
+                    total_partial_items += n_partial
+
                 c_vec = (paired[1] - paired[0]).to_numpy(dtype=float)
                 mean_0 = float(paired[0].mean())
                 mean_1 = float(paired[1].mean())
@@ -668,8 +977,11 @@ def run_calibrated_attribution_audit(
                 delta = float(np.mean(c_vec))
                 sd = float(np.std(c_vec, ddof=1))
                 se = float(sd / np.sqrt(n_eff))
-                df_t = n_eff - 1
+                df_t = float(n_eff - 1)
+                n0_unpaired = 0
+                n1_unpaired = 0
             else:
+                unpaired_fallback_factors.append(fid)
                 g0 = (
                     df_full.loc[df_full[fid] == 0, target_col]
                     .dropna()
@@ -680,15 +992,21 @@ def run_calibrated_attribution_audit(
                     .dropna()
                     .to_numpy(dtype=float)
                 )
+                if g0.size == 0 or g1.size == 0:
+                    raise ValueError(
+                        f"Factor {fid!r} must contain finite observations for both level 0 and level 1"
+                    )
                 c_vec = None
-                mean_0 = float(np.mean(g0)) if g0.size else 0.0
-                mean_1 = float(np.mean(g1)) if g1.size else 0.0
+                mean_0 = float(np.mean(g0))
+                mean_1 = float(np.mean(g1))
                 delta = mean_1 - mean_0
-                n_eff = int(min(g0.size, g1.size))
-                v0 = float(np.var(g0, ddof=1)) / max(1, g0.size) if g0.size > 1 else 0.0
-                v1 = float(np.var(g1, ddof=1)) / max(1, g1.size) if g1.size > 1 else 0.0
+                n0_unpaired = int(g0.size)
+                n1_unpaired = int(g1.size)
+                n_eff = int(min(n0_unpaired, n1_unpaired))
+                v0 = float(np.var(g0, ddof=1)) / n0_unpaired if n0_unpaired > 1 else 0.0
+                v1 = float(np.var(g1, ddof=1)) / n1_unpaired if n1_unpaired > 1 else 0.0
                 se = float(np.sqrt(v0 + v1))
-                df_t = max(1, g0.size + g1.size - 2)
+                df_t = _welch_satterthwaite_df(v0, n0_unpaired, v1, n1_unpaired)
         else:
             raise ValueError(
                 f"Factor {fid!r} must contain both level 0 and level 1 observations"
@@ -699,17 +1017,27 @@ def run_calibrated_attribution_audit(
         noise_var_list.append(se**2)
 
         # Zero-variance guard:
-        # - Exact null (delta == 0, se == 0) -> conservative p = 1.0 (matches empirical-null suite).
-        # - Unanimous non-zero paired contrast (c_vec len >= 2, |delta| > 0, se == 0) -> exact Rademacher p = 2^(1 - n).
+        # - Exact null (delta == 0, se == 0) -> p_clust = 1.0, finite-sample Clopper-Pearson TOST bound.
+        # - Unanimous non-zero paired contrast (c_vec len >= 2, |delta| > 0, se == 0) -> exact Rademacher p = 2^(1 - n), t_statistic = None.
+        # - Separated constant unpaired groups (|delta| > 0, se == 0) -> exact permutation p = min(1, 2 / C(n0+n1, n0)), t_statistic = None.
         if se <= 1e-12:
             ci_low = delta
             ci_high = delta
-            p_tost = 0.0 if abs(delta) < equivalence_margin else 1.0
-            if c_vec is not None and len(c_vec) >= 2 and abs(delta) > 1e-12:
-                t_stat = float(math.copysign(_ZERO_VAR_T_SENTINEL, delta))
-                p_exact = _exact_unanimous_sign_flip_p(n_eff)
-                p_clust = p_exact
-                p_flip = p_exact if n_sign_flip > 0 else None
+            p_tost = _zero_var_tost_p(
+                delta,
+                equivalence_margin,
+                n_eff,
+                bounded_unit_interval=is_bounded_unit,
+            )
+            if abs(delta) > 1e-12:
+                t_stat: Optional[float] = None
+                if c_vec is not None and len(c_vec) >= 2:
+                    p_exact = _exact_unanimous_sign_flip_p(n_eff)
+                    p_clust = p_exact
+                    p_flip = p_exact if n_sign_flip > 0 else None
+                else:
+                    p_clust = _exact_unpaired_separation_p(n0_unpaired, n1_unpaired)
+                    p_flip = None
             else:
                 t_stat = 0.0
                 p_clust = 1.0
@@ -731,8 +1059,9 @@ def run_calibrated_attribution_audit(
             if c_vec is not None and n_sign_flip > 0:
                 signs = rng.choice((-1.0, 1.0), size=(n_sign_flip, len(c_vec)))
                 perm_means = (signs @ c_vec) / float(len(c_vec))
+                tol = 1e-12 * max(1.0, abs(delta))
                 p_flip = float(
-                    (1.0 + np.sum(np.abs(perm_means) >= abs(delta) - 1e-15))
+                    (1.0 + np.sum(np.abs(perm_means) >= abs(delta) - tol))
                     / (n_sign_flip + 1.0)
                 )
             else:
@@ -741,6 +1070,7 @@ def run_calibrated_attribution_audit(
         raw_stats.append(
             {
                 "factor_id": fid,
+                "factor_name": resolved_factor_names.get(fid),
                 "mean_level_0": mean_0,
                 "mean_level_1": mean_1,
                 "effect_delta": delta,
@@ -755,7 +1085,22 @@ def run_calibrated_attribution_audit(
             }
         )
 
-    # Compute targeted stats after F loop so RNG sequence for F sign-flips is bit-for-bit preserved
+    if imbalanced_factors:
+        warnings_list.append(
+            f"Imbalanced per-item run counts across level 0 vs. level 1 detected for factor(s) "
+            f"{imbalanced_factors} ({total_imbalanced_pairs} imbalanced paired item-factor cell(s), "
+            f"{total_partial_items} partially observed item-factor cell(s)): missing/failed trials "
+            "can break design orthogonality and leak active factor effects across contrasts."
+        )
+
+    if has_sample_col and unpaired_fallback_factors:
+        warnings_list.append(
+            f"Factor(s) {unpaired_fallback_factors} have fewer than 2 paired items despite "
+            f"sample_col {sample_col!r} being present; falling back to unpaired Welch t-test "
+            "(item-clustered pairing unavailable)."
+        )
+
+    # Compute targeted stats after F loop so RNG sequence for F sign-flips is preserved
     targeted_stats_list: List[Optional[Dict[str, Any]]] = []
     if has_coverage and coverage_map is not None and eff_targeted_margin is not None:
         for fid in factor_cols_str:
@@ -770,6 +1115,7 @@ def run_calibrated_attribution_audit(
                     targeted_margin=eff_targeted_margin,
                     n_sign_flip=n_sign_flip,
                     rng=rng,
+                    bounded_unit_interval=is_bounded_unit,
                 )
             )
     else:
@@ -777,12 +1123,14 @@ def run_calibrated_attribution_audit(
 
     q_vals = _benjamini_hochberg([r["p_value_clustered"] for r in raw_stats])
 
-    # Separate BH family across only factors with a valid paired T-test (n_targeted >= 2)
+    # Separate BH family across only sufficiently covered factors (n_targeted >= min_targeted_items)
     q_vals_t: List[Optional[float]] = [None for _ in raw_stats]
     valid_t_indices = [
         idx
         for idx, ts in enumerate(targeted_stats_list)
-        if ts is not None and ts["p_value_targeted"] is not None
+        if ts is not None
+        and ts["p_value_targeted"] is not None
+        and ts["n_targeted"] >= min_targeted_items
     ]
     if valid_t_indices:
         bh_t = _benjamini_hochberg(
@@ -794,10 +1142,16 @@ def run_calibrated_attribution_audit(
     n_items_min = int(min(n_items_per_factor)) if n_items_per_factor else 0
     small_n_warn = n_items_min < 100
     if small_n_warn:
-        warnings_list.append(
-            f"Small paired item count (N={n_items_min} < 100): asymptotic item-clustered t-tests can exhibit "
-            "mild discrete-skewness inflation; verify p (Flip) randomization bounds or collect >=100 items."
-        )
+        if n_sign_flip > 0:
+            warnings_list.append(
+                f"Small paired item count (N={n_items_min} < 100): asymptotic item-clustered t-tests can exhibit "
+                "mild discrete-skewness inflation; verify p (Flip) randomization bounds or collect >=100 items."
+            )
+        else:
+            warnings_list.append(
+                f"Small paired item count (N={n_items_min} < 100): asymptotic item-clustered t-tests can exhibit "
+                "mild discrete-skewness inflation; re-run with n_sign_flip >= 1000 for randomization bounds or collect >=100 items."
+            )
 
     rms_obs_sq = float(np.mean(obs_sq_list))
     rms_noise_sq = float(np.mean(noise_var_list))
@@ -817,24 +1171,77 @@ def run_calibrated_attribution_audit(
         small_sample_warning=small_n_warn,
     )
 
-    # Optional stability-drop attribution across paired perturbation environments
+    # Optional stability-drop attribution aggregated per-environment first
     stab_stats_list: List[Optional[Dict[str, Any]]] = [None for _ in factor_cols_str]
     if pert_drop_df is not None:
+        all_pert_envs = sorted(pert_drop_df["_prism_env_id"].unique().tolist())
         raw_stab: List[Optional[Dict[str, Any]]] = []
+        per_env_stats_by_factor: List[Dict[str, Tuple[float, float, int]]] = []
         valid_stab_indices: List[int] = []
+        unbalanced_env_records: List[str] = []
+        partial_env_items_dropped = 0
+        disjoint_env_factors: List[str] = []
+
         for idx, fid in enumerate(factor_cols_str):
-            piv_s = pert_drop_df.pivot_table(
-                index="_prism_item_id", columns=fid, values="_stab_drop", aggfunc="mean"
-            )
-            if 0 not in piv_s.columns or 1 not in piv_s.columns:
+            per_env_contrasts: Dict[str, pd.Series] = {}
+            env_stats_for_fid: Dict[str, Tuple[float, float, int]] = {}
+            unbalanced_envs_for_fid: List[str] = []
+
+            for env_name in all_pert_envs:
+                env_sub = pert_drop_df[pert_drop_df["_prism_env_id"] == env_name]
+                piv_e = env_sub.pivot_table(
+                    index="_prism_item_id",
+                    columns=fid,
+                    values="_stab_drop",
+                    aggfunc="mean",
+                )
+                if 0 not in piv_e.columns or 1 not in piv_e.columns:
+                    unbalanced_envs_for_fid.append(env_name)
+                    continue
+                paired_e = piv_e[[0, 1]].dropna()
+                n_e = int(len(paired_e))
+                if n_e < 2:
+                    unbalanced_envs_for_fid.append(env_name)
+                    continue
+                c_e = paired_e[1] - paired_e[0]
+                per_env_contrasts[env_name] = c_e
+                c_e_arr = c_e.to_numpy(dtype=float)
+                d_e = float(np.mean(c_e_arr))
+                se_e = float(np.std(c_e_arr, ddof=1) / np.sqrt(n_e))
+                if se_e <= 1e-12:
+                    p_e = (
+                        1.0 if abs(d_e) <= 1e-12 else _exact_unanimous_sign_flip_p(n_e)
+                    )
+                else:
+                    p_e = float(2.0 * stats.t.sf(abs(d_e / se_e), df=n_e - 1))
+                env_stats_for_fid[env_name] = (d_e, p_e, n_e)
+
+            per_env_stats_by_factor.append(env_stats_for_fid)
+            if unbalanced_envs_for_fid:
+                unbalanced_env_records.append(f"{fid}:{unbalanced_envs_for_fid}")
+
+            if not per_env_contrasts:
                 raw_stab.append(None)
                 continue
-            paired_s = piv_s[[0, 1]].dropna()
-            n_s = int(len(paired_s))
-            if n_s < 2:
-                raw_stab.append(None)
-                continue
-            c_s = (paired_s[1] - paired_s[0]).to_numpy(dtype=float)
+
+            env_contrast_df = pd.DataFrame(per_env_contrasts)
+            complete_env_df = env_contrast_df.dropna(axis=0, how="any")
+            if len(complete_env_df) < len(env_contrast_df):
+                partial_env_items_dropped += int(
+                    len(env_contrast_df) - len(complete_env_df)
+                )
+
+            if len(complete_env_df) >= 2:
+                c_s = complete_env_df.mean(axis=1).to_numpy(dtype=float)
+            else:
+                avail_means = env_contrast_df.mean(axis=1).dropna()
+                if len(avail_means) < 2:
+                    raw_stab.append(None)
+                    continue
+                disjoint_env_factors.append(fid)
+                c_s = avail_means.to_numpy(dtype=float)
+
+            n_s = int(len(c_s))
             d_s = float(np.mean(c_s))
             se_s = float(np.std(c_s, ddof=1) / np.sqrt(n_s))
             if se_s <= 1e-12:
@@ -850,6 +1257,22 @@ def run_calibrated_attribution_audit(
             )
             valid_stab_indices.append(idx)
 
+        if unbalanced_env_records:
+            warnings_list.append(
+                "Excluded perturbation environment(s) lacking balanced level 0/level 1 coverage "
+                f"from stability-drop pooling: {', '.join(unbalanced_env_records)}."
+            )
+        if partial_env_items_dropped > 0 and not disjoint_env_factors:
+            warnings_list.append(
+                f"Excluded {partial_env_items_dropped} item-factor cell(s) with incomplete "
+                "cross-environment coverage so stability-drop contrasts stay balanced across environments."
+            )
+        if disjoint_env_factors:
+            warnings_list.append(
+                f"Perturbation environments cover disjoint item subsets for factor(s) {disjoint_env_factors}; "
+                "stability drops averaged over available level-balanced environments per item."
+            )
+
         if valid_stab_indices:
             bh_s = _benjamini_hochberg(
                 [float(raw_stab[i]["p_value_stability_drop"]) for i in valid_stab_indices]  # type: ignore[index]
@@ -864,6 +1287,28 @@ def run_calibrated_attribution_audit(
                 else:
                     entry["stability_verdict"] = "NEUTRAL"
                 stab_stats_list[idx] = entry
+
+                env_stats_for_fid = per_env_stats_by_factor[idx]
+                if (
+                    len(env_stats_for_fid) >= 2
+                    and entry["stability_verdict"] != "FRAGILE"
+                ):
+                    adverse_envs = [
+                        (env_name, d_e, p_e, n_e)
+                        for env_name, (d_e, p_e, n_e) in env_stats_for_fid.items()
+                        if d_e >= equivalence_margin and d_e > 0.0 and p_e < alpha
+                    ]
+                    if adverse_envs:
+                        worst_env, worst_d, worst_p, worst_n = max(
+                            adverse_envs, key=lambda item: item[1]
+                        )
+                        warnings_list.append(
+                            f"Exploratory per-environment stability warning for factor {factor_cols_str[idx]!r}: "
+                            f"environment {worst_env!r} shows an adverse perturbation drop "
+                            f"(delta_drop={worst_d:+.4f}, p={worst_p:.4g}, n={worst_n}) masked by "
+                            f"the cross-environment mean (delta_drop={entry['stability_drop_delta']:+.4f}, "
+                            f"verdict={entry['stability_verdict']})."
+                        )
 
     factor_diags: List[CalibratedFactorDiagnostic] = []
     prunable_tokens = 0
@@ -893,7 +1338,7 @@ def run_calibrated_attribution_audit(
         t_helps = t_sig and oriented_t is not None and oriented_t > 0.0
         t_hurts = t_sig and oriented_t is not None and oriented_t < 0.0
 
-        # 11-row coverage-aware verdict truth table (reduces identically to 4 verdicts when coverage=None)
+        # Coverage- and stability-aware verdict truth table (reduces identically to 4 verdicts when coverage=None)
         if f_helps and t_hurts:
             verdict = "CONFLICT_REVIEW"
         elif f_helps:
@@ -911,6 +1356,19 @@ def run_calibrated_attribution_audit(
             warnings_list.append(
                 f"Factor {fid!r} hurts clean accuracy but significantly stabilizes perturbation drops; routed to CONFLICT_REVIEW."
             )
+        elif (
+            f_hurts
+            and has_coverage
+            and not t_hurts
+            and (p_ni_t is None or p_ni_t >= alpha)
+        ):
+            verdict = "CONFLICT_REVIEW"
+            p_ni_str = f"{p_ni_t:.4g}" if p_ni_t is not None else "None"
+            warnings_list.append(
+                f"Factor {fid!r} hurts primary metric but targeted non-inferiority did not pass "
+                f"(p_noninferiority_targeted={p_ni_str} >= {alpha}); cannot rule out targeted benefit >= "
+                f"{eff_targeted_margin:.4f}, routed to CONFLICT_REVIEW instead of REMOVE_HARMFUL."
+            )
         elif f_hurts:
             verdict = "REMOVE_HARMFUL"
         elif has_coverage and (n_t is None or n_t == 0):
@@ -919,6 +1377,11 @@ def run_calibrated_attribution_audit(
             verdict = "INCONCLUSIVE_NEED_MORE_ITEMS"
         elif t_helps:
             verdict = "KEEP_TARGETED"
+        elif t_hurts and stab_verdict == "STABILIZING":
+            verdict = "CONFLICT_REVIEW"
+            warnings_list.append(
+                f"Factor {fid!r} hurts targeted items but significantly stabilizes perturbation drops; routed to CONFLICT_REVIEW."
+            )
         elif t_hurts:
             verdict = "REMOVE_HARMFUL"
         elif stab_verdict == "STABILIZING":
@@ -954,8 +1417,15 @@ def run_calibrated_attribution_audit(
             )
         )
 
-    # Rank by |t_statistic| descending so strongest drivers appear first
-    factor_diags.sort(key=lambda d: (-abs(d.t_statistic), d.factor_id))
+    # Rank by BH q-value, then raw p-value, then |effect_delta| descending, then factor_id
+    factor_diags.sort(
+        key=lambda d: (
+            d.q_value_bh,
+            d.p_value_clustered,
+            -abs(d.effect_delta),
+            d.factor_id,
+        )
+    )
 
     return CalibratedAttributionAudit(
         target_metric=target_col,
@@ -970,11 +1440,12 @@ def run_calibrated_attribution_audit(
         noise_floor=noise_summary,
         factors=factor_diags,
         estimated_prunable_tokens=prunable_tokens if has_any_token_cost else None,
-        test_set_sha256=test_set_sha256,
+        test_set_sha256=eff_test_set_sha,
         coverage_source=eff_coverage_source,
+        split=eff_split,
         evidence_tier=evidence_tier,
-        judge_scored_fraction=judge_scored_fraction,
-        generator_model_id=generator_model_id,
+        judge_scored_fraction=eff_judge_frac,
+        generator_model_id=eff_gen_model,
         model_id=model_id,
         warnings=warnings_list,
     )

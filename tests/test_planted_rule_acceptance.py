@@ -470,9 +470,9 @@ def test_planted_rule_end_to_end_acceptance():
     gen = TestSetGenerator(
         client=_build_mock_generator_client(),
         tagger_client=_build_mock_tagger_client(),
-        n_baseline_discovery=100,
+        n_baseline_discovery=160,
         n_baseline_confirmation=20,
-        n_per_factor_discovery=25,
+        n_per_factor_discovery=40,
         n_per_factor_confirmation=10,
         seed=42,
     )
@@ -496,11 +496,11 @@ def test_planted_rule_end_to_end_acceptance():
     disc_base = [
         c for c in test_set.cases_for_split("discovery") if c.kind == "baseline"
     ]
-    assert len(disc_base) == 100
+    assert len(disc_base) == 160
     n_base_missing = sum(
         1 for c in disc_base if "BASE_MISSING_DATE" in c.inputs["document"]
     )
-    assert 2 <= n_base_missing <= 8
+    assert 4 <= n_base_missing <= 12
 
     # Run 16-run 2^(6-2)IV orthogonal experiment on the frozen discovery split
     exp = Experiment(
@@ -572,16 +572,16 @@ def test_planted_rule_end_to_end_acceptance():
     assert not any("equals model under test" in w for w in audit_full.warnings)
 
     by_f_full = {d.factor_id: d for d in audit_full.factors}
-    # Targeted-only stats on E: check pure targeted subset (25 items -> delta_T=+1.0, se_T=0.0)
-    # Note: E's effective coverage includes both the 25 targeted items AND the ~5 tagged
+    # Targeted-only stats on E: check pure targeted subset (40 items -> delta_T=+1.0, se_T=0.0)
+    # Note: E's effective coverage includes both the 40 targeted items AND the ~8 tagged
     # BASE_MISSING_DATE baseline items, all of which are positive -> KEEP_TARGETED!
     assert by_f_full["E"].pruning_verdict == "KEEP_TARGETED"
     assert by_f_full["E"].pruning_verdict != "SAFE_TO_PRUNE"
-    assert by_f_full["E"].n_targeted >= 25
+    assert by_f_full["E"].n_targeted >= 40
     assert by_f_full["E"].delta_targeted is not None
     assert by_f_full["E"].delta_targeted > 0.70
 
-    # Also verify exact se_T == 0.0, delta_T == +1.0 when evaluated on E's 25 targeted items alone
+    # Also verify exact se_T == 0.0, delta_T == +1.0 when evaluated on E's 40 targeted items alone
     targeted_e_only = {
         c.id
         for c in test_set.cases_for_split("discovery")
@@ -599,17 +599,36 @@ def test_planted_rule_end_to_end_acceptance():
         seed=42,
     )
     e_diag = next(d for d in audit_exact_e.factors if d.factor_id == "E")
-    assert e_diag.n_targeted == 25
+    assert e_diag.n_targeted == 40
     assert np.isclose(e_diag.delta_targeted, 1.0, atol=1e-12)
     assert np.isclose(e_diag.se_targeted, 0.0, atol=1e-12)
     assert e_diag.pruning_verdict == "KEEP_TARGETED"
 
-    # Other 5 planted factors receive their exact ground-truth verdicts
+    # Other 5 planted factors receive their exact ground-truth verdicts (Clopper-Pearson bounds
+    # pass cleanly at N=160, margin=0.02 -> 0.98^160=0.039 and n_T=40, margin=0.08 -> 0.92^40=0.036)
     assert by_f_full["A"].pruning_verdict == "SAFE_TO_PRUNE"  # dead global_scaffold
     assert by_f_full["B"].pruning_verdict == "REMOVE_HARMFUL"  # harmful global_scaffold
     assert by_f_full["C"].pruning_verdict == "KEEP"  # helpful global_scaffold
     assert by_f_full["D"].pruning_verdict == "KEEP"  # helpful conditional_rule
     assert by_f_full["F"].pruning_verdict == "SAFE_TO_PRUNE"  # dead conditional_rule
+
+    # Verify CoverageSpec leaf contract directly feeds run_calibrated_attribution_audit
+    cov_spec = test_set.to_coverage_spec(split="discovery")
+    audit_from_spec = run_calibrated_attribution_audit(
+        data=df_all.drop(columns=["targets_factors"], errors="ignore"),
+        factor_cols=factors.ids,
+        target_col="check_suite",
+        coverage_spec=cov_spec,
+        equivalence_margin=0.02,
+        min_targeted_items=20,
+        n_sign_flip=0,
+        seed=42,
+    )
+    by_f_spec = {d.factor_id: d for d in audit_from_spec.factors}
+    assert by_f_spec["E"].pruning_verdict == "KEEP_TARGETED"
+    assert by_f_spec["A"].pruning_verdict == "SAFE_TO_PRUNE"
+    assert by_f_spec["E"].factor_name == "null_date_rule"
+    assert "**null_date_rule**" in audit_from_spec.to_markdown()
 
     # ------------------------------------------------------------------
     # Criterion 4: Untested rule with -0.03 baseline penalty => CONFLICT_REVIEW

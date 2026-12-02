@@ -332,3 +332,259 @@ def test_cli_diagnose_env_col_and_certify_diagnostics(tmp_path):
     assert "[fmt_delimiter]" in res_cert.stdout
     assert "Repeat Noise SE:" in res_cert.stdout
     assert "Genuine perturbation drop" in res_cert.stdout
+
+
+def test_env_col_nan_rejection_and_ref_only_warning():
+    """NaN in env_col must be dropped (not coerced to 'nan' env) and ref-only env_col emits a warning."""
+    rng = np.random.default_rng(31)
+    rows = []
+    for run_id, a in enumerate((0, 1)):
+        for i in range(30):
+            base = 0.80 + 0.01 * (i % 5)
+            rows.append(
+                {
+                    "run_id": run_id,
+                    "sample_id": f"s_{i:02d}",
+                    "env_id": "ref",
+                    "A": a,
+                    "score": float(base + rng.normal(0.0, 0.003)),
+                }
+            )
+            # Inject NaN env rows with huge score drops; if coerced to "nan" env, A would look STABILIZING!
+            rows.append(
+                {
+                    "run_id": run_id,
+                    "sample_id": f"s_{i:02d}",
+                    "env_id": np.nan,
+                    "A": a,
+                    "score": float(base - (0.50 if a == 0 else 0.0)),
+                }
+            )
+    df = pd.DataFrame(rows)
+    audit = run_calibrated_attribution_audit(
+        data=df,
+        factor_cols=["A"],
+        target_col="score",
+        env_col="env_id",
+        ref_env="ref",
+        n_sign_flip=0,
+    )
+    a = audit.factors[0]
+    assert a.stability_drop_delta is None
+    assert a.stability_verdict is None
+    assert any("missing (NaN) values in env_col" in w for w in audit.warnings)
+    assert any("only reference environment" in w for w in audit.warnings)
+
+
+def test_env_col_per_env_aggregation_prevents_unbalanced_fabrication_and_masks_warn():
+    """Per-env-first aggregation prevents unbalanced harsh envs from fabricating STABILIZING,
+    respects baseline_sample_ids, and emits an exploratory warning when a single env adverse drop is masked.
+    """
+    rng = np.random.default_rng(42)
+
+    # 1. Unbalanced harsh env present ONLY on A=0 (missing A=1): must NOT fabricate STABILIZING!
+    rows_unbal = []
+    for run_id, a in enumerate((0, 1)):
+        for i in range(40):
+            ref_s = float(0.85 + rng.normal(0.0, 0.002))
+            rows_unbal.append(
+                {
+                    "run_id": run_id,
+                    "sample_id": f"b_{i:02d}",
+                    "env_id": "ref",
+                    "A": a,
+                    "score": ref_s,
+                }
+            )
+            # mild_env is balanced across A=0 and A=1 with ZERO factor effect on drop (0.05 both levels)
+            rows_unbal.append(
+                {
+                    "run_id": run_id,
+                    "sample_id": f"b_{i:02d}",
+                    "env_id": "mild_env",
+                    "A": a,
+                    "score": float(ref_s - 0.05 + rng.normal(0.0, 0.002)),
+                }
+            )
+            # harsh_env only exists at A=0 (drop = 0.45)! Old row-pooling fabricated STABILIZING!
+            if a == 0:
+                rows_unbal.append(
+                    {
+                        "run_id": run_id,
+                        "sample_id": f"b_{i:02d}",
+                        "env_id": "harsh_env",
+                        "A": a,
+                        "score": float(ref_s - 0.45),
+                    }
+                )
+    audit_unbal = run_calibrated_attribution_audit(
+        data=pd.DataFrame(rows_unbal),
+        factor_cols=["A"],
+        target_col="score",
+        env_col="env_id",
+        ref_env="ref",
+        n_sign_flip=0,
+    )
+    a_unbal = audit_unbal.factors[0]
+    assert a_unbal.stability_drop_delta is not None
+    assert abs(a_unbal.stability_drop_delta) < 0.01
+    assert a_unbal.stability_verdict == "NEUTRAL"
+    assert any(
+        "lacking balanced level 0/level 1 coverage" in w and "harsh_env" in w
+        for w in audit_unbal.warnings
+    )
+
+    # 2. Masked single-env adverse drop + baseline_sample_ids isolation:
+    # - Baseline items: env_good has delta_drop = -0.15, env_bad has delta_drop = +0.15 -> mean = 0.0 (NEUTRAL)
+    #   AND exploratory warning must flag env_bad!
+    # - Targeted-only items: huge extra drop (+0.60) that must NOT leak into baseline stability when baseline_sample_ids is set!
+    base_ids = [f"b_{i:02d}" for i in range(40)]
+    targ_ids = [f"t_{i:02d}" for i in range(25)]
+    rows_mask = []
+    for run_id, a in enumerate((0, 1)):
+        for sid in base_ids:
+            ref_s = float(0.85 + rng.normal(0.0, 0.002))
+            drop_good = (0.20 - 0.15 * a) + float(rng.normal(0.0, 0.003))
+            drop_bad = (0.05 + 0.15 * a) + float(rng.normal(0.0, 0.003))
+            rows_mask.append(
+                {
+                    "run_id": run_id,
+                    "sample_id": sid,
+                    "env_id": "ref",
+                    "A": a,
+                    "score": ref_s,
+                }
+            )
+            rows_mask.append(
+                {
+                    "run_id": run_id,
+                    "sample_id": sid,
+                    "env_id": "env_good",
+                    "A": a,
+                    "score": ref_s - drop_good,
+                }
+            )
+            rows_mask.append(
+                {
+                    "run_id": run_id,
+                    "sample_id": sid,
+                    "env_id": "env_bad",
+                    "A": a,
+                    "score": ref_s - drop_bad,
+                }
+            )
+        for sid in targ_ids:
+            ref_s = 0.85
+            # Targeted items have huge adverse drop (+0.60 when A=1) in BOTH envs; must be excluded by baseline_sample_ids
+            drop_t = 0.60 * a
+            rows_mask.append(
+                {
+                    "run_id": run_id,
+                    "sample_id": sid,
+                    "env_id": "ref",
+                    "A": a,
+                    "score": ref_s,
+                }
+            )
+            rows_mask.append(
+                {
+                    "run_id": run_id,
+                    "sample_id": sid,
+                    "env_id": "env_good",
+                    "A": a,
+                    "score": ref_s - drop_t,
+                }
+            )
+            rows_mask.append(
+                {
+                    "run_id": run_id,
+                    "sample_id": sid,
+                    "env_id": "env_bad",
+                    "A": a,
+                    "score": ref_s - drop_t,
+                }
+            )
+
+    audit_mask = run_calibrated_attribution_audit(
+        data=pd.DataFrame(rows_mask),
+        factor_cols=["A"],
+        target_col="score",
+        coverage={"A": targ_ids},
+        baseline_sample_ids=base_ids,
+        env_col="env_id",
+        ref_env="ref",
+        equivalence_margin=0.02,
+        n_sign_flip=0,
+    )
+    a_mask = audit_mask.factors[0]
+    assert a_mask.stability_drop_delta is not None
+    # Baseline-only mean is ~0.0 (not contaminated by +0.60 targeted drops!)
+    assert abs(a_mask.stability_drop_delta) < 0.015
+    assert a_mask.stability_verdict == "NEUTRAL"
+    assert any(
+        "Exploratory per-environment stability warning" in w and "env_bad" in w
+        for w in audit_mask.warnings
+    )
+
+
+def test_t_hurts_and_stabilizing_routes_to_conflict_review():
+    """Symmetry check: t_hurts paired with STABILIZING must route to CONFLICT_REVIEW, not REMOVE_HARMFUL."""
+    rng = np.random.default_rng(88)
+    base_ids = [f"b_{i:02d}" for i in range(50)]
+    targ_ids = [f"t_{i:02d}" for i in range(30)]
+    rows = []
+    for run_id, a in enumerate((0, 1)):
+        for sid in base_ids:
+            # Neutral on clean baseline, strongly STABILIZING under perturbation (-0.15 drop when A=1)
+            ref_s = float(0.80 + rng.normal(0.0, 0.003))
+            drop = (0.20 - 0.15 * a) + float(rng.normal(0.0, 0.004))
+            rows.append(
+                {
+                    "run_id": run_id,
+                    "sample_id": sid,
+                    "env_id": "ref",
+                    "A": a,
+                    "score": ref_s,
+                }
+            )
+            rows.append(
+                {
+                    "run_id": run_id,
+                    "sample_id": sid,
+                    "env_id": "fmt_noise",
+                    "A": a,
+                    "score": ref_s - drop,
+                }
+            )
+        for sid in targ_ids:
+            # Hurts targeted items on ref (-0.30 when A=1)
+            ref_s = float(0.80 - 0.30 * a + rng.normal(0.0, 0.004))
+            rows.append(
+                {
+                    "run_id": run_id,
+                    "sample_id": sid,
+                    "env_id": "ref",
+                    "A": a,
+                    "score": ref_s,
+                }
+            )
+
+    audit = run_calibrated_attribution_audit(
+        data=pd.DataFrame(rows),
+        factor_cols=["A"],
+        target_col="score",
+        coverage={"A": targ_ids},
+        baseline_sample_ids=base_ids,
+        min_targeted_items=20,
+        env_col="env_id",
+        ref_env="ref",
+        n_sign_flip=0,
+    )
+    a = audit.factors[0]
+    assert abs(a.effect_delta) < 0.01
+    assert a.delta_targeted is not None and a.delta_targeted < -0.25
+    assert a.stability_verdict == "STABILIZING"
+    assert a.pruning_verdict == "CONFLICT_REVIEW"
+    assert any(
+        "hurts targeted items" in w and "CONFLICT_REVIEW" in w for w in audit.warnings
+    )
