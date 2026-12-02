@@ -656,8 +656,8 @@ def test_cache_key_covers_factory_kwargs(tmp_path):
     ), "identical config must produce a stable key, or nothing caches"
 
     # evaluation_params / evaluation_steps also change the key
-    g1 = deepeval_metric("g_eval", name="g", criteria="c", evaluation_steps=["one"])
-    g2 = deepeval_metric("g_eval", name="g", criteria="c", evaluation_steps=["two"])
+    g1 = deepeval_metric("g_eval", name="g", evaluation_steps=["one"])
+    g2 = deepeval_metric("g_eval", name="g", evaluation_steps=["two"])
     assert g1._get_config_str() != g2._get_config_str()
 
     # No memory addresses: the key must be reproducible in another process.
@@ -830,3 +830,188 @@ def test_judge_reasons_are_thread_local():
         th.join()
 
     assert seen == {f"w{i}": f"w{i}" for i in range(4)}
+
+
+def test_deepeval_runtime_version_guard_and_mode_validation(monkeypatch):
+    import importlib.metadata
+
+    # Invalid mode rejected immediately
+    with pytest.raises(ValueError, match="Invalid mode"):
+        DeepEvalMetric(metric_factory=lambda: StubDeepEvalJudge(), mode="binary")
+    with pytest.raises(ValueError, match="Invalid mode"):
+        deepeval_metric("faithfulness", mode="raw")
+
+    # Unsupported deepeval <= 4.1.10 raises informative ImportError
+    monkeypatch.setattr(importlib.metadata, "version", lambda pkg: "4.1.10")
+    with pytest.raises(ImportError, match="deepeval >= 4.2.0"):
+        deepeval_metric("toxicity")
+    with pytest.raises(ImportError, match="prompt-prism\\[deepeval\\]"):
+        DeepEvalMetric(metric_factory=lambda: StubDeepEvalJudge())
+
+    # Supported version >= 4.2.0 passes
+    monkeypatch.setattr(importlib.metadata, "version", lambda pkg: "4.2.0")
+    m = deepeval_metric("toxicity")
+    assert m.higher_is_better is True
+
+
+@requires_deepeval
+def test_deepeval_geval_validation_defaults_and_real_construction():
+    from deepeval.models.base_model import DeepEvalBaseLLM
+    from deepeval.test_case import SingleTurnParams
+
+    class _DummyJudge(DeepEvalBaseLLM):
+        def load_model(self):
+            return None
+
+        def generate(self, prompt: str) -> str:
+            return '{"score": 9, "reason": "ok"}'
+
+        async def a_generate(self, prompt: str) -> str:
+            return '{"score": 9, "reason": "ok"}'
+
+        def get_model_name(self):
+            return "dummy-geval"
+
+    # Both criteria and evaluation_steps -> ValueError
+    with pytest.raises(ValueError, match="not both"):
+        deepeval_metric(
+            "g_eval",
+            criteria="Be concise",
+            evaluation_steps=["Step 1"],
+        )
+
+    # Neither criteria nor evaluation_steps -> ValueError
+    with pytest.raises(
+        ValueError, match="requires either 'criteria' or 'evaluation_steps'"
+    ):
+        deepeval_metric("g_eval")
+
+    # Empty criteria / evaluation_steps / evaluation_params -> ValueError
+    with pytest.raises(ValueError, match="non-empty 'criteria'"):
+        deepeval_metric("g_eval", criteria="   ")
+    with pytest.raises(ValueError, match="non-empty 'evaluation_steps'"):
+        deepeval_metric("g_eval", evaluation_steps=[])
+    with pytest.raises(ValueError, match="cannot be empty"):
+        deepeval_metric("g_eval", criteria="Good", evaluation_params=[])
+
+    # Defaults evaluation_params cleanly to [INPUT, ACTUAL_OUTPUT]
+    m_criteria = deepeval_metric("g_eval", criteria="Be concise", model=_DummyJudge())
+    inst_c = m_criteria.metric_factory()
+    assert inst_c.evaluation_params == [
+        SingleTurnParams.INPUT,
+        SingleTurnParams.ACTUAL_OUTPUT,
+    ]
+
+    # Adds EXPECTED_OUTPUT automatically when expected_output_key is specified
+    m_exp = deepeval_metric(
+        "g_eval",
+        evaluation_steps=["Compare against expected output."],
+        expected_output_key="gold_answer",
+        model=_DummyJudge(),
+    )
+    inst_e = m_exp.metric_factory()
+    assert inst_e.evaluation_params == [
+        SingleTurnParams.INPUT,
+        SingleTurnParams.ACTUAL_OUTPUT,
+        SingleTurnParams.EXPECTED_OUTPUT,
+    ]
+
+
+def test_deepeval_cache_key_summarization_schema_alias_and_pydantic_constraints():
+    from pydantic import BaseModel, Field
+
+    # 1. Unused `criteria` is dropped from non-g_eval ("summarization") config hash
+    s1 = deepeval_metric("summarization", name="sum", criteria="unused A")
+    s2 = deepeval_metric("summarization", name="sum", criteria="unused B")
+    s3 = deepeval_metric("summarization", name="sum")
+    assert s1._get_config_str() == s2._get_config_str() == s3._get_config_str()
+
+    # 2. `schema` and `expected_schema` aliases produce identical cache keys
+    class SimpleSchema(BaseModel):
+        count: int
+
+    j_alias = deepeval_metric("json_correctness", name="jc", schema=SimpleSchema)
+    j_canon = deepeval_metric(
+        "json_correctness", name="jc", expected_schema=SimpleSchema
+    )
+    assert j_alias._get_config_str() == j_canon._get_config_str()
+
+    # 3. Pydantic schemas hash via model_json_schema() so constraint changes alter the key
+    class TightSchema(BaseModel):
+        count: int = Field(ge=10, le=100)
+
+    class LooseSchema(BaseModel):
+        count: int = Field(ge=0, le=100)
+
+    # Same field names & Python type annotations (`count: int`), different constraints
+    m_tight = deepeval_metric(
+        "json_correctness", name="jc", expected_schema=TightSchema
+    )
+    m_loose = deepeval_metric(
+        "json_correctness", name="jc", expected_schema=LooseSchema
+    )
+    assert m_tight._get_config_str() != m_loose._get_config_str()
+    assert "0x" not in m_tight._get_config_str()
+
+
+@requires_deepeval
+def test_deepeval_no_prompt_leakage_and_falsy_values(tmp_path):
+    recorded_cases = []
+
+    def factory():
+        stub = StubDeepEvalJudge(score=0.91)
+
+        def measure_override(tc):
+            recorded_cases.append(tc)
+            return 0.91
+
+        stub.measure = measure_override
+        return stub
+
+    cache = JudgeCache(db_path=str(tmp_path / "no_leak.db"))
+    metric = DeepEvalMetric(
+        metric_factory=factory,
+        name="clean_judge",
+        cache=cache,
+        judge_model_id="stub-1",
+    )
+
+    # Dataset uses 'document' (not 'input'/'question'/'query') and carries '__prompt__'
+    s1 = metric.compute(
+        prediction=0,
+        target=0,
+        input_data={
+            "document": "Invoice total is zero.",
+            "__prompt__": "SECRET CLAUSE LEVEL 1 :: Invoice total is zero.",
+            "__run_id__": 1,
+        },
+    )
+    # Different __prompt__ must NOT leak into LLMTestCase.input and MUST hit JudgeCache
+    s2 = metric.compute(
+        prediction=0,
+        target=0,
+        input_data={
+            "document": "Invoice total is zero.",
+            "__prompt__": "DIFFERENT CLAUSE LEVEL 0 :: Invoice total is zero.",
+            "__run_id__": 2,
+        },
+    )
+    assert s1 == pytest.approx(0.91)
+    assert s2 == pytest.approx(0.91)
+    assert len(recorded_cases) == 1
+    tc = recorded_cases[0]
+    assert "Invoice total is zero." in tc.input
+    assert "SECRET CLAUSE" not in tc.input
+    assert "__run_id__" not in tc.input
+    assert tc.actual_output == "0"
+    assert tc.expected_output == "0"
+
+    # When only __prompt__ is present, input resolves to "" (never leaks __prompt__)
+    fields_only_prompt = metric._resolve_fields(
+        prediction=False,
+        target=0.0,
+        input_data={"__prompt__": "TOP_SECRET_SYSTEM_PROMPT"},
+    )
+    assert fields_only_prompt["input"] == ""
+    assert fields_only_prompt["actual_output"] == "False"
+    assert fields_only_prompt["expected_output"] == "0.0"

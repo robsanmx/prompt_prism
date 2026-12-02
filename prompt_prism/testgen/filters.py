@@ -119,9 +119,7 @@ def check_deterministic_sanity(
     if not det_checks:
         return True, ""
 
-    evaluator = (
-        metric if metric is not None else CheckSuiteMetric(allow_custom_checks=False)
-    )
+    evaluator = metric if metric is not None else CheckSuiteMetric()
     probe_ctx: Dict[str, Any] = {
         "checks": [c.model_dump(mode="json") for c in det_checks]
     }
@@ -197,7 +195,7 @@ class CaseFilterPipeline:
         self.required_vars: Set[str] = {str(v) for v in required_vars}
         self.judge_fallback = bool(judge_fallback)
         self.dedup_jaccard_threshold = float(dedup_jaccard_threshold)
-        self._metric = CheckSuiteMetric(allow_custom_checks=False)
+        self._metric = CheckSuiteMetric()
         self.stats = FilterStats()
 
         self._seen_ids: Set[str] = set()

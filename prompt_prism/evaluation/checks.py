@@ -1,9 +1,10 @@
-"""Declarative check specifications and reserved test-case dataset keys."""
+"""Declarative check specifications, reserved test-case keys, and clean-input helpers."""
 
 from __future__ import annotations
 
+import json
 import re
-from typing import Any, Literal
+from typing import Any, Collection, Dict, Literal, Optional, Tuple
 
 import jsonschema
 from pydantic import BaseModel, Field, model_validator
@@ -28,15 +29,47 @@ RESERVED_TEST_CASE_KEYS: frozenset[str] = frozenset(
     }
 )
 
+VALID_CHECK_KINDS: Tuple[str, ...] = (
+    "exact",
+    "regex",
+    "contains",
+    "not_contains",
+    "json_schema",
+    "llm_judge",
+)
+
 CheckKind = Literal[
     "exact",
     "regex",
     "contains",
     "not_contains",
     "json_schema",
-    "custom",
     "llm_judge",
 ]
+
+
+def extract_clean_input(
+    input_data: Optional[Dict[str, Any]],
+    *,
+    extra_exclude_keys: Collection[str] = (),
+) -> str:
+    """Build an input-only string for LLM judges that NEVER reads ``__prompt__`` or ``__*`` keys."""
+    data = input_data or {}
+    if "__test_inputs__" in data and data["__test_inputs__"] is not None:
+        return str(data["__test_inputs__"])
+    exclude = (
+        RESERVED_TEST_CASE_KEYS | set(extra_exclude_keys)
+        if extra_exclude_keys
+        else RESERVED_TEST_CASE_KEYS
+    )
+    clean = {
+        k: v
+        for k, v in data.items()
+        if k not in exclude and not str(k).startswith("__")
+    }
+    if not clean:
+        return ""
+    return json.dumps(clean, sort_keys=True, ensure_ascii=False, default=str)
 
 
 class CheckSpec(BaseModel):
@@ -44,7 +77,7 @@ class CheckSpec(BaseModel):
 
     kind: CheckKind
     value: Any = None
-    weight: float = Field(default=1.0, gt=0.0)
+    weight: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
     description: str = ""
 
     @model_validator(mode="after")
@@ -65,16 +98,6 @@ class CheckSpec(BaseModel):
                 raise ValueError(
                     f"CheckSpec(kind={self.kind!r}) requires a non-empty string value."
                 )
-        elif self.kind == "custom":
-            if not isinstance(self.value, str) or ":" not in self.value:
-                raise ValueError(
-                    "CheckSpec(kind='custom') requires a 'module.path:callable_name' string."
-                )
-            mod_part, fn_part = self.value.split(":", 1)
-            if not mod_part.strip() or not fn_part.strip():
-                raise ValueError(
-                    f"Invalid custom check reference {self.value!r}; expected 'module:callable'."
-                )
         elif self.kind == "json_schema":
             if not isinstance(self.value, dict):
                 raise ValueError(
@@ -90,6 +113,8 @@ class CheckSpec(BaseModel):
 
 __all__ = [
     "RESERVED_TEST_CASE_KEYS",
+    "VALID_CHECK_KINDS",
     "CheckKind",
     "CheckSpec",
+    "extract_clean_input",
 ]

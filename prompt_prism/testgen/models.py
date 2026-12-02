@@ -5,6 +5,9 @@ PromptPrism Test Set Schema, Content Hashing, Stratified Splitting, and Freezing
 from __future__ import annotations
 
 import json
+import os
+import tempfile
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import (
@@ -24,7 +27,11 @@ import numpy as np
 from pydantic import BaseModel, Field, model_validator
 
 from ..core.factors import Factor, FactorSet
-from ..core.schema import CoverageSpec, canonical_json_sha256
+from ..core.schema import (
+    CoverageSpec,
+    canonical_json_sha256,
+    validate_schema_version,
+)
 from ..evaluation.checks import RESERVED_TEST_CASE_KEYS, CheckKind, CheckSpec
 from ..template.composer import PromptTemplate
 
@@ -33,16 +40,75 @@ SplitName = Literal["discovery", "confirmation"]
 SplitSelector = Literal["discovery", "confirmation", "all"]
 
 
+def _write_temp_synced(directory: Path, prefix: str, content: str) -> Path:
+    """Write ``content`` to a new temp file in ``directory`` and ``fsync`` it to disk."""
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=str(directory))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return tmp_path
+
+
+def _write_temp_bytes_synced(directory: Path, prefix: str, data: bytes) -> Path:
+    """Write raw bytes to a synced temp file in ``directory`` (used for rollback backups)."""
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".bak", dir=str(directory))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return tmp_path
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Best-effort fsync on a directory descriptor after atomic ``os.replace``."""
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 def compute_case_id(
     inputs: Dict[str, Any],
     target: Optional[Any],
     checks: Sequence[Union[CheckSpec, Dict[str, Any]]],
 ) -> str:
     """Compute a stable content hash over immutable test-case fields only."""
-    norm_checks = [
-        c.model_dump(mode="json") if isinstance(c, CheckSpec) else dict(c)
-        for c in checks
-    ]
+    norm_checks: List[Dict[str, Any]] = []
+    for c in checks:
+        if isinstance(c, CheckSpec):
+            norm_checks.append(c.model_dump(mode="json", exclude_defaults=True))
+        else:
+            try:
+                norm_checks.append(
+                    CheckSpec.model_validate(c).model_dump(
+                        mode="json", exclude_defaults=True
+                    )
+                )
+            except Exception:
+                norm_checks.append(dict(c))
     digest = canonical_json_sha256(
         {"inputs": inputs, "target": target, "checks": norm_checks}
     )
@@ -76,10 +142,6 @@ class TestCase(BaseModel):
             raise ValueError(
                 f"TestCase.inputs contains reserved key(s) {collisions} that would collide with dataset fields."
             )
-        if self.source == "synthetic" and any(c.kind == "custom" for c in self.checks):
-            raise ValueError(
-                "CheckSpec(kind='custom') is forbidden on synthetic test cases (arbitrary code execution risk)."
-            )
         if self.kind == "baseline" and self.intended_factor is not None:
             raise ValueError(
                 "Baseline test cases cannot specify intended_factor (use kind='targeted')."
@@ -103,9 +165,12 @@ class TestCase(BaseModel):
     ) -> List[str]:
         """Return effective factor IDs/names covered by this case.
 
-        For targeted cases where the independent tagger disagreed (`tagger_agrees is False`),
-        `intended_factor` is excluded when `require_tag_agreement=True` unless explicitly
-        accepted in human review (`review == "accepted"`).
+        For targeted cases, when ``require_tag_agreement=True`` (the default),
+        ``intended_factor`` is included only when verified by the independent
+        blind tagger (``tagger_agrees is True``) or explicitly accepted in human
+        review (``review == "accepted"``). Unverified (``tagger_agrees is None``)
+        and disagreed (``tagger_agrees is False``) targeted cases fail closed and
+        retain only ``tagger_factors``.
         """
         tags: Set[str] = {str(x) for x in self.tagger_factors if str(x).strip()}
         if self.kind == "baseline":
@@ -113,11 +178,12 @@ class TestCase(BaseModel):
             return sorted(tags)
 
         if (
-            self.tagger_agrees is False
-            and require_tag_agreement
+            require_tag_agreement
+            and self.tagger_agrees is not True
             and self.review != "accepted"
         ):
-            # Exclude unverified intended_factor; keep only tagger-verified factors
+            # Fail closed: exclude unverified/disagreed intended_factor unless tagger
+            # explicitly agreed or a human reviewer accepted the case.
             return sorted(tags)
 
         tags.update(str(x) for x in self.targets_factors if str(x).strip())
@@ -146,13 +212,17 @@ class TestSetManifest(BaseModel):
 def compute_cases_sha256(
     cases: Sequence[TestCase], *, active_only: bool = False
 ) -> str:
-    """Canonical-JSON SHA-256 over cases sorted deterministically (OS line-ending independent)."""
+    """Canonical-JSON SHA-256 over cases sorted deterministically (OS line-ending independent).
+
+    Serializes cases with ``exclude_defaults=True`` so adding optional fields with
+    default values in future minor schema versions preserves existing frozen digests.
+    """
     filtered = [c for c in cases if (not active_only or c.review != "rejected")]
     ordered = sorted(
         filtered,
         key=lambda c: (c.id, c.kind, c.intended_factor or "", c.split or "", c.review),
     )
-    payload = [c.model_dump(mode="json") for c in ordered]
+    payload = [c.model_dump(mode="json", exclude_defaults=True) for c in ordered]
     return canonical_json_sha256(payload)
 
 
@@ -297,13 +367,22 @@ class TestSet:
             "judge_check_items": judge_items,
         }
 
-    def recompute_metadata(self) -> None:
-        """Refresh manifest counts and canonical hashes (draft sets only)."""
+    def _refresh_metadata(self) -> None:
+        """Internal helper refreshing manifest counts and canonical hashes."""
         self.manifest.counts = self.recompute_counts()
         self.manifest.cases_sha256 = compute_cases_sha256(self.cases, active_only=False)
         self.manifest.active_cases_sha256 = compute_cases_sha256(
             self.cases, active_only=True
         )
+
+    def recompute_metadata(self) -> None:
+        """Refresh manifest counts and canonical hashes (draft sets only)."""
+        if self.is_frozen:
+            raise ValueError(
+                "Cannot recompute metadata on an already-frozen TestSet. "
+                "Call freeze(force=True) to explicitly re-freeze."
+            )
+        self._refresh_metadata()
 
     def freeze(self, *, force: bool = False) -> TestSet:
         """Freeze this TestSet with canonical-JSON SHA-256 hashes and a UTC timestamp."""
@@ -312,23 +391,31 @@ class TestSet:
                 "TestSet is already frozen. Pass force=True to explicitly re-freeze."
             )
         self._assert_unique_ids()
-        self.recompute_metadata()
+        self._refresh_metadata()
         self.manifest.frozen_at = datetime.now(timezone.utc).isoformat()
         return self
 
     def verify_integrity(self) -> None:
         """Verify that current cases match the manifest's canonical SHA-256 hashes."""
+        if not self.manifest.cases_sha256 or not self.manifest.cases_sha256.strip():
+            raise ValueError(
+                "Frozen TestSet integrity check failed: manifest.cases_sha256 is empty."
+            )
         actual_all = compute_cases_sha256(self.cases, active_only=False)
         if actual_all != self.manifest.cases_sha256:
             raise ValueError(
                 "Frozen TestSet integrity check failed (cases_sha256 mismatch): "
                 f"expected {self.manifest.cases_sha256!r}, got {actual_all!r}."
             )
-        actual_active = compute_cases_sha256(self.cases, active_only=True)
         if (
-            self.manifest.active_cases_sha256
-            and actual_active != self.manifest.active_cases_sha256
+            not self.manifest.active_cases_sha256
+            or not self.manifest.active_cases_sha256.strip()
         ):
+            raise ValueError(
+                "Frozen TestSet integrity check failed: manifest.active_cases_sha256 is empty."
+            )
+        actual_active = compute_cases_sha256(self.cases, active_only=True)
+        if actual_active != self.manifest.active_cases_sha256:
             raise ValueError(
                 "Frozen TestSet integrity check failed (active_cases_sha256 mismatch): "
                 f"expected {self.manifest.active_cases_sha256!r}, got {actual_active!r}."
@@ -410,7 +497,13 @@ class TestSet:
         return self
 
     def save(self, directory: Union[str, Path]) -> Path:
-        """Write `cases.jsonl` and `manifest.json` into `directory`."""
+        """Atomically write ``cases.jsonl`` and ``manifest.json`` into ``directory``.
+
+        Writes synced temp files in ``directory`` and swaps them via ``os.replace()``.
+        If replacing ``manifest.json`` fails after ``cases.jsonl`` was replaced, the
+        previous ``cases.jsonl`` is restored (or removed if newly created) so the
+        on-disk manifest and cases files never diverge.
+        """
         out_dir = Path(directory)
         out_dir.mkdir(parents=True, exist_ok=True)
         self._assert_unique_ids()
@@ -433,24 +526,56 @@ class TestSet:
             )
             for c in ordered
         ]
-        cases_path.write_text(
-            ("\n".join(lines) + "\n") if lines else "", encoding="utf-8"
-        )
-        manifest_path.write_text(
+        cases_content = ("\n".join(lines) + "\n") if lines else ""
+        manifest_content = (
             json.dumps(
                 self.manifest.model_dump(mode="json"),
                 indent=2,
                 sort_keys=True,
                 ensure_ascii=False,
             )
-            + "\n",
-            encoding="utf-8",
+            + "\n"
         )
+
+        tmp_cases: Optional[Path] = None
+        tmp_manifest: Optional[Path] = None
+        backup_cases: Optional[Path] = None
+        cases_replaced = False
+        try:
+            tmp_cases = _write_temp_synced(out_dir, ".cases.", cases_content)
+            tmp_manifest = _write_temp_synced(out_dir, ".manifest.", manifest_content)
+            if cases_path.exists():
+                backup_cases = _write_temp_bytes_synced(
+                    out_dir, ".cases_backup.", cases_path.read_bytes()
+                )
+
+            os.replace(tmp_cases, cases_path)
+            cases_replaced = True
+            os.replace(tmp_manifest, manifest_path)
+            _fsync_directory(out_dir)
+        except Exception:
+            if cases_replaced:
+                try:
+                    if backup_cases is not None and backup_cases.exists():
+                        os.replace(backup_cases, cases_path)
+                    else:
+                        cases_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+        finally:
+            for leftover in (tmp_cases, tmp_manifest, backup_cases):
+                if leftover is not None:
+                    try:
+                        leftover.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
         return out_dir
 
     @classmethod
     def load(cls, directory: Union[str, Path]) -> TestSet:
-        """Load a TestSet directory, enforcing SHA-256 verification whenever frozen."""
+        """Load a TestSet directory, validating schema version and SHA-256 whenever frozen."""
         in_dir = Path(directory)
         cases_path = in_dir / cls.CASES_FILENAME
         manifest_path = in_dir / cls.MANIFEST_FILENAME
@@ -461,6 +586,11 @@ class TestSet:
 
         manifest = TestSetManifest.model_validate_json(
             manifest_path.read_text(encoding="utf-8")
+        )
+        validate_schema_version(
+            manifest.schema_version,
+            expected_major=1,
+            artifact_name="TestSetManifest",
         )
         cases: List[TestCase] = []
         for raw_line in cases_path.read_text(encoding="utf-8").splitlines():
@@ -480,7 +610,7 @@ class TestSet:
         *,
         include_rejected: bool = False,
     ) -> List[TestCase]:
-        """Return cases matching `split` (defaults to `discovery` to protect confirmation)."""
+        """Return cases matching ``split`` (defaults to ``discovery`` to protect confirmation)."""
         if split not in ("discovery", "confirmation", "all"):
             raise ValueError(
                 f"split must be 'discovery', 'confirmation', or 'all', got {split!r}"
@@ -497,6 +627,16 @@ class TestSet:
         if not has_any_split and pool:
             raise ValueError(
                 f"TestSet has no split assignments yet; call split_cases() or pass split='all' (requested split={split!r})."
+            )
+        unassigned_active = [
+            c for c in pool if c.split is None and c.review != "rejected"
+        ]
+        if unassigned_active:
+            warnings.warn(
+                f"{len(unassigned_active)} active case(s) have split=None and were excluded "
+                f"from split={split!r}; call split_cases() or pass split='all' to include them.",
+                UserWarning,
+                stacklevel=2,
             )
         return [c for c in pool if c.split == split]
 

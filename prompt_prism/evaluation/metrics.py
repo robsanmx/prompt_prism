@@ -4,11 +4,23 @@ Comprehensive Suite of Evaluation Metrics for Prompt Optimization Experiments.
 
 from __future__ import annotations
 
+import contextvars
 import inspect
 import json
 import re
 from collections import Counter
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+# Thread-/context-local propagation of active Evaluator.on_error mode so composite
+# metrics (such as CheckSuiteMetric) honor Evaluator(on_error="raise") rather
+# than swallowing exceptions into 0.0 / NaN.
+_EVALUATOR_ON_ERROR: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "_prompt_prism_evaluator_on_error",
+    default=None,
+)
+
+_TARGET_PARAM_NAMES = frozenset({"target", "expected_output"})
+_CONTEXT_PARAM_NAMES = frozenset({"input_data", "context"})
 
 
 class Metric:
@@ -77,7 +89,7 @@ class ExactMatch(Metric):
         self.ignore_punctuation = ignore_punctuation
 
     def _normalize(self, val: Any) -> str:
-        s = str(val or "")
+        s = "" if val is None else str(val)
         if self.strip:
             s = s.strip()
         if not self.case_sensitive:
@@ -106,7 +118,7 @@ class F1Score(Metric):
             )
 
     def _tokenize(self, text: Any) -> List[str]:
-        s = str(text or "").lower().strip()
+        s = ("" if text is None else str(text)).lower().strip()
         s = re.sub(r"[^\w\s]", " ", s)
         return s.split()
 
@@ -169,12 +181,53 @@ class JSONValidation(Metric):
             validator_cls.check_schema(schema)
             self._validator = validator_cls(schema)
 
-    def _extract_json_str(self, text: str) -> str:
-        s = str(text or "").strip()
+    @staticmethod
+    def _decode_embedded_json(text: str) -> Tuple[bool, Any]:
+        """Scan `text` for the first valid JSON object or array using `JSONDecoder.raw_decode`."""
+        decoder = json.JSONDecoder()
+        idx = 0
+        n = len(text)
+        while idx < n:
+            next_obj = text.find("{", idx)
+            next_arr = text.find("[", idx)
+            candidates = [pos for pos in (next_obj, next_arr) if pos != -1]
+            if not candidates:
+                break
+            pos = min(candidates)
+            try:
+                obj, _ = decoder.raw_decode(text, pos)
+                return True, obj
+            except (ValueError, TypeError):
+                idx = pos + 1
+        return False, None
+
+    def _extract_json_str(self, text: Any) -> str:
+        s = ("" if text is None else str(text)).strip()
+        if not s:
+            return s
+        # 1. Try parsing raw text BEFORE stripping markdown fences so valid JSON
+        #    containing triple-backtick code blocks inside string values is preserved.
+        try:
+            json.loads(s)
+            return s
+        except (ValueError, TypeError):
+            pass
+
+        # 2. Scan fenced code blocks for valid JSON when fence extraction is enabled.
         if self.extract_from_code_blocks:
-            match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", s)
-            if match:
-                return match.group(1).strip()
+            for match in re.finditer(
+                r"```(?:json)?\s*([\s\S]*?)\s*```", s, re.IGNORECASE
+            ):
+                block = match.group(1).strip()
+                if not block:
+                    continue
+                try:
+                    json.loads(block)
+                    return block
+                except (ValueError, TypeError):
+                    ok, _ = self._decode_embedded_json(block)
+                    if ok:
+                        return block
         return s
 
     def compute(
@@ -186,18 +239,16 @@ class JSONValidation(Metric):
         if isinstance(prediction, (dict, list)):
             parsed = prediction
         else:
-            json_str = self._extract_json_str(str(prediction))
+            raw_text = "" if prediction is None else str(prediction)
+            json_str = self._extract_json_str(raw_text)
+            if not json_str:
+                return 0.0
             try:
                 parsed = json.loads(json_str)
             except Exception:
-                # Fallback: look for embedded JSON in surrounding prose
-                match = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", json_str)
-                if match:
-                    try:
-                        parsed = json.loads(match.group(1))
-                    except Exception:
-                        return 0.0
-                else:
+                # Fallback: scan for first valid embedded JSON object/array without greedy regex
+                ok, parsed = self._decode_embedded_json(json_str)
+                if not ok:
                     return 0.0
 
         if self._validator is not None and not self._validator.is_valid(parsed):
@@ -232,23 +283,38 @@ class KeyValuesExtractionOverlap(Metric):
         self.case_sensitive = case_sensitive
 
     def _to_kv_dict(self, val: Any) -> Dict[str, str]:
+        d: Dict[Any, Any] = {}
         if isinstance(val, dict):
             d = val
         elif isinstance(val, str):
             s = val.strip()
+            parsed_raw = False
             if s.startswith("{") and s.endswith("}"):
                 try:
-                    d = json.loads(s)
+                    loaded = json.loads(s)
+                    if isinstance(loaded, dict):
+                        d = loaded
+                        parsed_raw = True
                 except Exception:
+                    pass
+
+            if not parsed_raw:
+                fence_match = re.search(r"```(?:[a-zA-Z0-9_-]+)?\s*([\s\S]*?)\s*```", s)
+                if fence_match:
+                    s = fence_match.group(1).strip()
+
+                if s.startswith("{") and s.endswith("}"):
+                    try:
+                        loaded = json.loads(s)
+                        d = loaded if isinstance(loaded, dict) else {}
+                    except Exception:
+                        d = {}
+                else:
                     d = {}
-            else:
-                d = {}
-                for line in s.splitlines():
-                    if ":" in line:
-                        k, v = line.split(":", 1)
-                        d[k.strip()] = v.strip()
-        else:
-            d = {}
+                    for line in s.splitlines():
+                        if ":" in line:
+                            k, v = line.split(":", 1)
+                            d[k.strip()] = v.strip()
 
         if not self.case_sensitive:
             return {
@@ -267,11 +333,9 @@ class KeyValuesExtractionOverlap(Metric):
         if not pred_dict or not target_dict:
             return 0.0
 
-        # Matched pairs
+        # Matched (key, value) pairs
         matched_keys = set(pred_dict.keys()) & set(target_dict.keys())
         exact_matches = sum(1 for k in matched_keys if pred_dict[k] == target_dict[k])
-
-        all_keys = set(pred_dict.keys()) | set(target_dict.keys())
 
         precision = exact_matches / len(pred_dict) if pred_dict else 0.0
         recall = exact_matches / len(target_dict) if target_dict else 0.0
@@ -281,7 +345,9 @@ class KeyValuesExtractionOverlap(Metric):
         elif self.mode == "recall":
             return recall
         elif self.mode == "jaccard":
-            return exact_matches / len(all_keys) if all_keys else 0.0
+            # True (key, value) pair-set Jaccard: |A ∩ B| / |A ∪ B|
+            pair_union = len(pred_dict) + len(target_dict) - exact_matches
+            return exact_matches / pair_union if pair_union else 0.0
         else:  # f1
             if precision + recall == 0:
                 return 0.0
@@ -297,8 +363,8 @@ class LevenshteinSimilarity(Metric):
     def compute(
         self, prediction: Any, target: Any, input_data: Optional[Dict[str, Any]] = None
     ) -> float:
-        s1 = str(prediction or "")
-        s2 = str(target or "")
+        s1 = "" if prediction is None else str(prediction)
+        s2 = "" if target is None else str(target)
         if s1 == s2:
             return 1.0
         if not s1 or not s2:
@@ -338,7 +404,7 @@ class RegexMatch(Metric):
         target: Any = None,
         input_data: Optional[Dict[str, Any]] = None,
     ) -> float:
-        s = str(prediction or "")
+        s = "" if prediction is None else str(prediction)
         return 1.0 if self.pattern.search(s) else 0.0
 
 
@@ -375,45 +441,146 @@ class CustomMetric(Metric):
     def _compile_caller(
         fn: Callable[..., Any],
     ) -> Callable[[Any, Any, Optional[Dict[str, Any]]], float]:
-        # Each shape is declared exactly once, as the (args, kwargs) it would be called
-        # with. The bind probe and the real invocation therefore use the same expression -
-        # writing them as two parallel lambdas let them drift into a wrong-argument bug.
-        candidate_shapes = [
-            lambda p, t, d: ((p, t, d), {}),
-            lambda p, t, d: ((p, t), {"input_data": d}),
-            lambda p, t, d: ((p,), {"target": t, "input_data": d}),
-            lambda p, t, d: ((p, t), {"context": d}),
-            lambda p, t, d: ((p,), {"target": t, "context": d}),
-            lambda p, t, d: ((p,), {"input_data": d}),
-            lambda p, t, d: ((p,), {"context": d}),
-            lambda p, t, d: ((p, t), {}),
-            lambda p, t, d: ((p,), {"target": t}),
-            lambda p, t, d: ((p,), {}),
-            lambda p, t, d: ((), {"prediction": p, "target": t, "input_data": d}),
-        ]
-
         try:
             sig = inspect.signature(fn)
-            for shape in candidate_shapes:
-                probe_args, probe_kwargs = shape("pred", "target", {})
-                try:
-                    sig.bind(*probe_args, **probe_kwargs)
-                except TypeError:
-                    continue
-
-                def caller(pred, target, input_data, _shape=shape):
-                    call_args, call_kwargs = _shape(pred, target, input_data)
-                    return float(fn(*call_args, **call_kwargs))
-
-                return caller
         except (TypeError, ValueError):
             # inspect.signature fails on some builtins and C callables; fall through to
             # the canonical three-argument call and let any real mismatch surface there.
-            pass
+            return lambda pred, target, input_data: float(
+                fn(pred, target, input_data=input_data)
+            )
 
-        return lambda pred, target, input_data: float(
-            fn(pred, target, input_data=input_data)
-        )
+        params = list(sig.parameters.values())
+        pos_params = [
+            p
+            for p in params
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+        kwonly_params = {
+            p.name: p for p in params if p.kind == inspect.Parameter.KEYWORD_ONLY
+        }
+        has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+
+        pos_slots: List[str] = []
+        kw_slots: Dict[str, str] = {}
+        used_pred = False
+        used_target = False
+        used_ctx = False
+
+        # Bind positional parameters without ever overwriting unrelated optional
+        # parameters that have default values (e.g. normalize=True, threshold=0.5).
+        for idx, param in enumerate(pos_params):
+            is_required = param.default is inspect.Parameter.empty
+            if is_required:
+                if idx == 0 and not used_pred:
+                    pos_slots.append("p")
+                    used_pred = True
+                elif idx == 1:
+                    if param.name in _CONTEXT_PARAM_NAMES and not used_ctx:
+                        pos_slots.append("d")
+                        used_ctx = True
+                    elif not used_target:
+                        pos_slots.append("t")
+                        used_target = True
+                elif idx == 2:
+                    if param.name in _TARGET_PARAM_NAMES and not used_target:
+                        pos_slots.append("t")
+                        used_target = True
+                    elif not used_ctx:
+                        pos_slots.append("d")
+                        used_ctx = True
+                else:
+                    break
+            else:
+                # Optional positional parameter: only bind slot 0 (prediction) or
+                # explicitly recognized target/context parameter names.
+                if idx == 0 and not used_pred:
+                    pos_slots.append("p")
+                    used_pred = True
+                elif param.name in _TARGET_PARAM_NAMES and not used_target:
+                    if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                        if len(pos_slots) == idx:
+                            pos_slots.append("t")
+                            used_target = True
+                    else:
+                        kw_slots[param.name] = "t"
+                        used_target = True
+                elif param.name in _CONTEXT_PARAM_NAMES and not used_ctx:
+                    if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                        if len(pos_slots) == idx:
+                            pos_slots.append("d")
+                            used_ctx = True
+                    else:
+                        kw_slots[param.name] = "d"
+                        used_ctx = True
+
+        if has_var_pos and len(pos_slots) == len(pos_params):
+            if not used_pred:
+                pos_slots.append("p")
+                used_pred = True
+            if not used_target:
+                pos_slots.append("t")
+                used_target = True
+            if not used_ctx:
+                pos_slots.append("d")
+                used_ctx = True
+
+        if not used_pred and "prediction" in kwonly_params:
+            kw_slots["prediction"] = "p"
+            used_pred = True
+        if not used_target:
+            for t_name in ("target", "expected_output"):
+                if t_name in kwonly_params:
+                    kw_slots[t_name] = "t"
+                    used_target = True
+                    break
+        if not used_ctx:
+            for c_name in ("input_data", "context"):
+                if c_name in kwonly_params:
+                    kw_slots[c_name] = "d"
+                    used_ctx = True
+                    break
+
+        if has_var_kw:
+            if not used_pred:
+                kw_slots["prediction"] = "p"
+                used_pred = True
+            if not used_target:
+                kw_slots["target"] = "t"
+                used_target = True
+            if not used_ctx:
+                kw_slots["input_data"] = "d"
+                used_ctx = True
+
+        probe_map = {"p": "pred", "t": "target", "d": {}}
+        probe_args = tuple(probe_map[s] for s in pos_slots)
+        probe_kwargs = {k: probe_map[v] for k, v in kw_slots.items()}
+        try:
+            sig.bind(*probe_args, **probe_kwargs)
+        except TypeError:
+            return lambda pred, target, input_data: float(
+                fn(pred, target, input_data=input_data)
+            )
+
+        pos_tuple = tuple(pos_slots)
+        kw_items = tuple(kw_slots.items())
+
+        def caller(
+            pred: Any,
+            target: Any,
+            input_data: Optional[Dict[str, Any]],
+        ) -> float:
+            vals = {"p": pred, "t": target, "d": input_data}
+            call_args = tuple(vals[s] for s in pos_tuple)
+            call_kwargs = {k: vals[s] for k, s in kw_items}
+            return float(fn(*call_args, **call_kwargs))
+
+        return caller
 
     def compute(
         self,
