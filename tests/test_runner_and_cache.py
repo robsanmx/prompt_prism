@@ -134,7 +134,9 @@ def test_runner_prompt_format_selection():
 
     tmpl_chat = PromptTemplate()
     tmpl_chat.add_section(id="sys", content="System prompt", role="system")
-    tmpl_chat.add_section(id="usr", content="User prompt: {{ text }}", role="user")
+    tmpl_chat.add_section(
+        id="usr", content="User prompt: {{ text }}", role="user", interpolate=True
+    )
     composer_chat = PromptComposer(tmpl_chat)
 
     runner_chat = ExperimentRunner(
@@ -148,6 +150,8 @@ def test_runner_prompt_format_selection():
     assert len(received_chat_payloads) == 1
     assert isinstance(received_chat_payloads[0], list)
     assert received_chat_payloads[0][0]["role"] == "system"
+    assert isinstance(res_chat.trials[0].prompt, list)
+    assert res_chat.trials[0].prompt[1]["content"] == "User prompt: chat"
 
 
 def test_runner_retry_limit_behavior():
@@ -385,3 +389,439 @@ def test_version_module_and_lazy_evaluation_imports():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_response_cache_metadata_format_isolation_wal_and_lifecycle(tmp_path):
+    db_path = tmp_path / "resp_meta.db"
+    chat_prompt = [{"role": "user", "content": "hello"}]
+    text_prompt = str(chat_prompt)
+
+    with ResponseCache(db_path=db_path, enabled=True) as cache:
+        assert not hasattr(cache, "_memory_cache")
+        assert cache._store is not None and cache._store._conn is not None
+        mode = cache._store._conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        assert str(mode).lower() == "wal"
+
+        resp_chat = LLMResponse(
+            content="chat-answer",
+            raw={"id": "r1"},
+            latency_ms=12.5,
+            token_usage={"prompt_tokens": 3, "completion_tokens": 4},
+            metadata={"provider": "test-chat", "finish_reason": "stop"},
+        )
+        resp_text = LLMResponse(
+            content="text-answer",
+            metadata={"provider": "test-text"},
+        )
+        cache.set(chat_prompt, resp_chat, params={"model_id": "m1"})
+        cache.set(text_prompt, resp_text, params={"model_id": "m1"})
+
+    assert cache._store._conn is None
+
+    with ResponseCache(db_path=db_path, enabled=True) as cache2:
+        got_chat = cache2.get(chat_prompt, params={"model_id": "m1"})
+        got_text = cache2.get(text_prompt, params={"model_id": "m1"})
+        assert got_chat is not None and got_text is not None
+        assert got_chat.content == "chat-answer"
+        assert got_chat.metadata == {"provider": "test-chat", "finish_reason": "stop"}
+        assert got_text.content == "text-answer"
+        assert got_text.metadata == {"provider": "test-text"}
+
+
+def test_response_cache_8_worker_sqlite_concurrency_stress(tmp_path):
+    import concurrent.futures
+
+    db_path = tmp_path / "stress.db"
+    with ResponseCache(db_path=db_path, enabled=True) as cache:
+
+        def worker(tid: int) -> None:
+            for i in range(30):
+                prompt = [{"role": "user", "content": f"thread-{tid}-item-{i}"}]
+                params = {"model_id": f"m-{tid % 2}", "run_params": {"temp": 0.0}}
+                resp = LLMResponse(
+                    content=f"out-{tid}-{i}",
+                    latency_ms=float(i),
+                    token_usage={"total_tokens": i + 1},
+                    metadata={"tid": tid, "idx": i},
+                )
+                cache.set(prompt, resp, params=params, prompt_format="chat")
+                got = cache.get(prompt, params=params, prompt_format="chat")
+                assert got is not None
+                assert got.content == f"out-{tid}-{i}"
+                assert got.metadata == {"tid": tid, "idx": i}
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(worker, t) for t in range(8)]
+            for f in futs:
+                f.result()
+
+
+def test_call_with_retry_backoff_retry_after_and_fast_fail():
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+
+    import pytest
+
+    from prompt_prism.core.retry import call_with_retry
+
+    # 1. Transient error retries with exponential backoff and jitter
+    sleeps = []
+    attempts = 0
+
+    def transient_fn():
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise ConnectionError("reset")
+        return "ok"
+
+    res = call_with_retry(
+        transient_fn,
+        max_retries=3,
+        base_delay=1.0,
+        max_delay=10.0,
+        jitter=True,
+        sleep_fn=sleeps.append,
+    )
+    assert res == "ok"
+    assert attempts == 3
+    assert len(sleeps) == 2
+    assert 0.5 <= sleeps[0] <= 1.0
+    assert 1.0 <= sleeps[1] <= 2.0
+
+    # 2. Retry-After numeric header and HTTP-date header (capped by max_delay)
+    class RateLimitError(RuntimeError):
+        def __init__(self, status_code, headers):
+            super().__init__("rate limited")
+            self.status_code = status_code
+            self.response = type(
+                "Resp", (), {"status_code": status_code, "headers": headers}
+            )()
+
+    ra_sleeps = []
+    ra_calls = 0
+    future_date = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=120))
+
+    def ra_fn():
+        nonlocal ra_calls
+        ra_calls += 1
+        if ra_calls == 1:
+            raise RateLimitError(429, {"Retry-After": "2.5"})
+        if ra_calls == 2:
+            raise RateLimitError(429, {"retry-after": future_date})
+        return "done"
+
+    assert (
+        call_with_retry(
+            ra_fn,
+            max_retries=3,
+            base_delay=0.1,
+            max_delay=5.0,
+            jitter=False,
+            sleep_fn=ra_sleeps.append,
+        )
+        == "done"
+    )
+    assert ra_sleeps == [2.5, 5.0]
+
+    # 3. Fast-fail on permanent 4xx status codes (400, 401, 403, 404)
+    for code in (400, 401, 403, 404):
+        seen = 0
+
+        def perm_http():
+            nonlocal seen
+            seen += 1
+            raise RateLimitError(code, {})
+
+        with pytest.raises(RateLimitError):
+            call_with_retry(perm_http, max_retries=3, sleep_fn=lambda _: None)
+        assert seen == 1
+
+    # 4. Fast-fail on permanent Python exceptions
+    for exc_cls in (PermissionError, ImportError, ValueError, TypeError):
+        seen = 0
+
+        def perm_exc():
+            nonlocal seen
+            seen += 1
+            raise exc_cls("fatal")
+
+        with pytest.raises(exc_cls):
+            call_with_retry(perm_exc, max_retries=3, sleep_fn=lambda _: None)
+        assert seen == 1
+
+
+def test_runner_cross_model_and_run_params_cache_isolation(tmp_path):
+    from prompt_prism.core.llm import LLMClient
+
+    class RecordingClient(LLMClient):
+        def __init__(self, model_id: str):
+            self.model_id = model_id
+            self.calls = []
+
+        def generate(self, prompt, **kwargs):
+            self.calls.append((prompt, dict(kwargs)))
+            temp = kwargs.get("temperature", "default")
+            return LLMResponse(content=f"{self.model_id}:t={temp}")
+
+    fset = FactorSet([Factor.binary("a", level_1_content="Rule A")])
+    tmpl = PromptTemplate.from_factors(fset, data_template="Q: {{ q }}")
+    composer = PromptComposer(tmpl, fset)
+    design = DesignMatrix(
+        plan_id="p",
+        factor_ids=["A"],
+        runs=[
+            RunConfig(run_id=1, factor_levels={"A": 1}, params={"temperature": 0.0}),
+            RunConfig(run_id=2, factor_levels={"A": 1}, params={"temperature": 0.7}),
+        ],
+    )
+    dataset = [{"id": 1, "q": "hello", "target": "ok"}]
+
+    with ResponseCache(db_path=tmp_path / "shared.db") as cache:
+        c_a = RecordingClient("model-a")
+        c_b = RecordingClient("model-b")
+
+        res_a = ExperimentRunner(
+            composer=composer, client=c_a, evaluator=[ExactMatch()], cache=cache
+        ).run(design=design, dataset=dataset)
+        res_b = ExperimentRunner(
+            composer=composer, client=c_b, evaluator=[ExactMatch()], cache=cache
+        ).run(design=design, dataset=dataset)
+        # Re-run model-a -> should hit cache (0 new calls)
+        res_a_cached = ExperimentRunner(
+            composer=composer, client=c_a, evaluator=[ExactMatch()], cache=cache
+        ).run(design=design, dataset=dataset)
+
+    assert [t.raw_response for t in res_a.trials] == [
+        "model-a:t=0.0",
+        "model-a:t=0.7",
+    ]
+    assert [t.raw_response for t in res_b.trials] == [
+        "model-b:t=0.0",
+        "model-b:t=0.7",
+    ]
+    assert [t.raw_response for t in res_a_cached.trials] == [
+        "model-a:t=0.0",
+        "model-a:t=0.7",
+    ]
+    assert len(c_a.calls) == 2
+    assert len(c_b.calls) == 2
+    assert c_a.calls[0][1] == {"temperature": 0.0}
+    assert c_a.calls[1][1] == {"temperature": 0.7}
+
+
+def test_runner_cache_errors_do_not_discard_or_retry_llm_responses():
+    import sqlite3
+    import warnings
+
+    class BrokenCache:
+        def get(self, prompt, params=None):
+            raise sqlite3.OperationalError("database is locked (read)")
+
+        def set(self, prompt, response, params=None):
+            raise sqlite3.OperationalError("database is locked (write)")
+
+    llm_calls = 0
+
+    def paid_llm(prompt):
+        nonlocal llm_calls
+        llm_calls += 1
+        return "expensive-valid-answer"
+
+    fset = FactorSet([Factor.binary("a", level_1_content="Rule")])
+    tmpl = PromptTemplate.from_factors(fset, data_template="{{ q }}")
+    design = DesignMatrix(
+        plan_id="p",
+        factor_ids=["A"],
+        runs=[RunConfig(run_id=1, factor_levels={"A": 1})],
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = ExperimentRunner(
+            composer=PromptComposer(tmpl, fset),
+            client=paid_llm,
+            evaluator=[ExactMatch()],
+            cache=BrokenCache(),  # type: ignore[arg-type]
+            retry_limit=2,
+            retry_base_delay=0.0,
+        ).run(
+            design=design,
+            dataset=[{"id": 1, "q": "hi", "target": "expensive-valid-answer"}],
+        )
+
+    assert llm_calls == 1
+    assert res.trials[0].error is None
+    assert res.trials[0].raw_response == "expensive-valid-answer"
+    assert res.trials[0].metrics["exact_match"] == 1.0
+    assert len([w for w in caught if issubclass(w.category, UserWarning)]) >= 2
+
+
+def test_runner_mode_override_sample_id_guard_numeric_sort_and_passthrough():
+    received = []
+
+    def text_only_llm(prompt):
+        received.append(prompt)
+        return "42"
+
+    fset = FactorSet([Factor.binary("a", level_1_content="Rule")])
+    # Explicit mode="text" overrides system_prompt role="system"
+    tmpl = PromptTemplate.from_factors(
+        fset, system_prompt="System header", data_template="Q: {{ q }}", mode="text"
+    )
+    design = DesignMatrix(
+        plan_id="p",
+        factor_ids=["A"],
+        runs=[RunConfig(run_id=1, factor_levels={"A": 1})],
+    )
+    dataset = [
+        {"id": 10, "q": "ten", "target": "42", "env_id": "ref", "custom_tag": "x10"},
+        {"id": 2, "q": "two", "target": "42", "env_id": "fmt_ws", "group_id": "g2"},
+        {"id": None, "q": "none_id", "target": "42", "env_id": "ref"},
+        {"id": float("nan"), "q": "nan_id", "target": "42", "env_id": "ref"},
+        {"id": 1, "q": "one", "target": "42", "env_id": "ref"},
+    ]
+
+    res = ExperimentRunner(
+        composer=PromptComposer(tmpl, fset),
+        client=text_only_llm,
+        evaluator=[ExactMatch()],
+        max_workers=2,
+        passthrough_cols=["custom_tag"],
+    ).run(design=design, dataset=dataset)
+
+    assert all(isinstance(p, str) for p in received)
+    assert all(isinstance(t.prompt, str) for t in res.trials)
+    # None -> fallback idx 2, NaN -> fallback idx 3, sorted numerically: [1, 2, 2, 3, 10]
+    assert [t.sample_id for t in res.trials] == [1, 2, 2, 3, 10]
+    by_q = {t.prompt.split("Q: ")[-1]: t for t in res.trials}
+    assert by_q["ten"].metadata["env_id"] == "ref"
+    assert by_q["ten"].metadata["custom_tag"] == "x10"
+    assert by_q["two"].metadata["env_id"] == "fmt_ws"
+    assert by_q["two"].metadata["group_id"] == "g2"
+
+
+def test_experiment_run_to_diagnose_with_env_col_end_to_end():
+    from prompt_prism.experiment import Experiment
+
+    factors = [
+        Factor.binary("stabilizer", level_0_content="", level_1_content="STAB_RULE"),
+        Factor.binary("dead_clause", level_0_content="", level_1_content="DEAD_RULE"),
+    ]
+    exp = Experiment.from_factors(
+        factors=factors,
+        system_prompt="Answer concisely.",
+        data_template="Item: {{ text }}",
+        metrics=[ExactMatch()],
+        target_metric="exact_match",
+    )
+
+    dataset = []
+    for i in range(12):
+        dataset.append(
+            {
+                "id": f"s{i}",
+                "text": f"clean_{i}",
+                "target": "ok",
+                "env_id": "ref",
+            }
+        )
+        dataset.append(
+            {
+                "id": f"s{i}",
+                "text": f"pert_{i}",
+                "target": "ok",
+                "env_id": "fmt_delimiter",
+            }
+        )
+
+    def mock_client(prompt):
+        p = str(prompt)
+        if "pert_" in p and "STAB_RULE" not in p:
+            return "wrong"
+        return "ok"
+
+    results = exp.run(dataset=dataset, client=mock_client, max_workers=2)
+    df = results.to_dataframe()
+    assert "env_id" in df.columns
+    assert set(df["env_id"].unique()) == {"ref", "fmt_delimiter"}
+
+    audit = exp.diagnose(env_col="env_id", ref_env="ref")
+    assert len(audit.factors) == 2
+    by_id = {f.factor_id: f for f in audit.factors}
+    assert by_id["A"].stability_verdict == "STABILIZING"
+
+
+def test_runner_fatal_errors_propagate_and_cancel_pending_futures():
+    import pytest
+
+    from prompt_prism.core.llm import LLMClient
+    from prompt_prism.evaluation.evaluator import Evaluator
+    from prompt_prism.evaluation.metrics import CustomMetric
+
+    fset = FactorSet([Factor.binary("a", level_1_content="Rule")])
+    tmpl = PromptTemplate.from_factors(fset, data_template="{{ q }}")
+    composer = PromptComposer(tmpl, fset)
+    design = DesignMatrix(
+        plan_id="p",
+        factor_ids=["A"],
+        runs=[RunConfig(run_id=1, factor_levels={"A": 1})],
+    )
+    dataset = [{"id": i, "q": f"item_{i}", "target": "ok"} for i in range(10)]
+
+    # 1. PermissionError from client propagates immediately and cancels remaining trials
+    for fatal_cls in (PermissionError, ImportError):
+        calls = 0
+
+        class FatalClient(LLMClient):
+            def generate(self, prompt, **kwargs):
+                nonlocal calls
+                calls += 1
+                raise fatal_cls("hard stop")
+
+        runner = ExperimentRunner(
+            composer=composer,
+            client=FatalClient(),
+            evaluator=[ExactMatch()],
+            max_workers=1,
+            retry_limit=2,
+            retry_base_delay=0.0,
+        )
+        with pytest.raises(fatal_cls, match="hard stop"):
+            runner.run(design=design, dataset=dataset)
+        assert calls == 1
+
+    # 2. Evaluator(on_error="raise") propagates metric exception and cancels remaining trials
+    eval_calls = 0
+
+    def exploding_metric(pred, target=None, **kw):
+        nonlocal eval_calls
+        eval_calls += 1
+        raise RuntimeError("judge crashed")
+
+    runner_eval = ExperimentRunner(
+        composer=composer,
+        client=lambda p: "ok",
+        evaluator=Evaluator(
+            [CustomMetric(exploding_metric, name="boom")], on_error="raise"
+        ),
+        max_workers=1,
+    )
+    with pytest.raises(RuntimeError, match="judge crashed"):
+        runner_eval.run(design=design, dataset=dataset)
+    assert eval_calls == 1
+
+    # 3. SSTI SecurityError during prompt composition propagates immediately
+    from jinja2.sandbox import SecurityError
+
+    ssti_tmpl = PromptTemplate.from_factors(
+        fset, data_template="{{ ''.__class__.__mro__[1].__subclasses__() }}"
+    )
+    runner_ssti = ExperimentRunner(
+        composer=PromptComposer(ssti_tmpl, fset),
+        client=lambda p: "ok",
+        evaluator=[ExactMatch()],
+        max_workers=1,
+    )
+    with pytest.raises(SecurityError):
+        runner_ssti.run(design=design, dataset=dataset)

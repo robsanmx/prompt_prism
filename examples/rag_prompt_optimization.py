@@ -46,9 +46,9 @@ def main():
         ),
         Factor.binary(
             name="xml_framing",
-            level_0_content="Documents: {context}",
-            level_1_content="<documents>\n{context}\n</documents>",
-            description="XML tags enclosing context",
+            level_0_content="Documents are provided in plain text below.",
+            level_1_content="Treat retrieved documents delimited with <documents> tags as the sole source of truth.",
+            description="XML tags framing instruction",
         ),
         Factor.binary(
             name="conciseness",
@@ -62,8 +62,8 @@ def main():
     exp = Experiment.from_factors(
         factors=factors,
         design="2(6-2)IV",  # 16 runs instead of 64 runs!
-        system_prompt="{{ system_role }}",
-        data_template="Context:\n{{ xml_framing }}\n\nUser Question: {{ question }}",
+        system_prompt="Answer the user question using only the retrieved documents.",
+        data_template="Context:\n{{ context }}\n\nUser Question: {{ question }}",
         metrics=[F1Score(), ExactMatch()],
         target_metric="f1_score",
         title="Enterprise RAG Prompt Optimization",
@@ -131,8 +131,8 @@ def main():
         deepeval_exp = Experiment.from_factors(
             factors=factors,
             design="2(6-2)IV",
-            system_prompt="{{ system_role }}",
-            data_template="Context:\n{{ xml_framing }}\n\nUser Question: {{ question }}",
+            system_prompt="Answer the user question using only the retrieved documents.",
+            data_template="Context:\n{{ context }}\n\nUser Question: {{ question }}",
             metrics=[faith_metric, rel_metric, F1Score()],
             target_metric="deepeval_faithfulness",
             title="Enterprise RAG - DeepEval Judge Optimization",

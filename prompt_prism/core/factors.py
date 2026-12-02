@@ -5,10 +5,34 @@ Core data structures for representing Prompt Factors and Levels in Design of Exp
 from __future__ import annotations
 
 import enum
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from pydantic import BaseModel, Field, field_validator
+
+VALID_FIELD_STYLES: Tuple[str, ...] = ("xml", "brackets", "plain")
+
+
+def format_framed_fields(
+    fields: Sequence[Tuple[str, str]],
+    field_style: str = "xml",
+) -> str:
+    """Format ``(field_name, value)`` pairs with consistent delimiter framing.
+
+    Supported ``field_style`` values:
+      - ``"xml"``: ``<field>value</field>`` joined by ``"\\n"``
+      - ``"brackets"``: ``[[ ## field ## ]]\\nvalue`` joined by ``"\\n\\n"``
+      - ``"plain"``: ``field: value`` joined by ``"\\n"``
+    """
+    if field_style not in VALID_FIELD_STYLES:
+        raise ValueError(
+            f"field_style must be 'xml', 'brackets', or 'plain', got {field_style!r}"
+        )
+    if field_style == "xml":
+        return "\n".join(f"<{fld}>{val}</{fld}>" for fld, val in fields)
+    if field_style == "brackets":
+        return "\n\n".join(f"[[ ## {fld} ## ]]\n{val}" for fld, val in fields)
+    return "\n".join(f"{fld}: {val}" for fld, val in fields)
 
 
 class FactorType(str, enum.Enum):
@@ -349,7 +373,7 @@ class FactorSet:
           - `"brackets"`: `[[ ## field ## ]]\\nvalue`
           - `"plain"`: `field: value`
         """
-        if field_style not in {"xml", "brackets", "plain"}:
+        if field_style not in VALID_FIELD_STYLES:
             raise ValueError(
                 f"field_style must be 'xml', 'brackets', or 'plain', got {field_style!r}"
             )
@@ -373,20 +397,15 @@ class FactorSet:
                         for k in raw_demo.keys()
                         if k != output_key and k not in reserved_meta
                     ]
-                parts: List[str] = []
+                field_pairs: List[Tuple[str, str]] = []
                 for fld in fields:
                     val = raw_demo.get(fld, "")
                     if isinstance(val, list):
                         val_str = ", ".join(str(x) for x in val)
                     else:
                         val_str = str(val)
-                    if field_style == "xml":
-                        parts.append(f"<{fld}>{val_str}</{fld}>")
-                    elif field_style == "brackets":
-                        parts.append(f"[[ ## {fld} ## ]]\n{val_str}")
-                    else:
-                        parts.append(f"{fld}: {val_str}")
-                user_text = "\n".join(parts)
+                    field_pairs.append((str(fld), val_str))
+                user_text = format_framed_fields(field_pairs, field_style=field_style)
                 raw_out = raw_demo[output_key]
                 out_str = (
                     str(raw_out[0])
