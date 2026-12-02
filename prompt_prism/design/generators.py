@@ -5,12 +5,14 @@ Design Generators: Fractional Factorial (2^(k-p)), Plackett-Burman, and Full Fac
 from __future__ import annotations
 
 import itertools
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
 
+from ..core.factors import FactorSet
 from ..core.models import DesignMatrix, RunConfig
+from .aliasing import parse_generator
 from .catalog import get_catalog_entry
 
 # Standard Plackett-Burman generating vectors (first row, coded as +1 / -1)
@@ -25,18 +27,17 @@ PB_GENERATING_VECTORS: Dict[int, List[int]] = {
 # fmt: on
 
 
-def parse_generator(gen_str: str) -> Tuple[str, List[str]]:
-    """
-    Parse generator string like 'E=ABCD' or 'E = A B C D' into (target_factor, [source_factors]).
-    """
-    parts = gen_str.replace(" ", "").split("=")
-    if len(parts) != 2:
-        raise ValueError(
-            f"Invalid generator string: '{gen_str}'. Expected format like 'E=ABCD'"
+def _resolve_factor_names(
+    factor_ids: Sequence[str],
+    factor_names: Optional[Sequence[str]],
+) -> List[str]:
+    """Align and pad ``factor_names`` to match the length of ``factor_ids``."""
+    names = list(factor_names) if factor_names is not None else []
+    if len(names) < len(factor_ids):
+        names.extend(
+            f"Factor_{factor_ids[i]}" for i in range(len(names), len(factor_ids))
         )
-    target = parts[0].strip()
-    sources = list(parts[1].strip())
-    return target, sources
+    return names[: len(factor_ids)]
 
 
 class FractionalFactorialGenerator:
@@ -49,9 +50,15 @@ class FractionalFactorialGenerator:
         cls,
         plan_id: str,
         factor_names: Optional[Sequence[str]] = None,
+        factor_ids: Optional[Sequence[str]] = None,
     ) -> DesignMatrix:
         """
         Generate design matrix from a standard catalog plan ID (e.g. '2(5-1)V', '2(7-4)III').
+
+        Args:
+            plan_id: Standard catalog plan ID.
+            factor_names: Optional human-readable names aligned to the design's factors.
+            factor_ids: Optional custom factor IDs to remap catalog letters (e.g. ['F1', 'F2', ...]).
         """
         entry = get_catalog_entry(plan_id)
         if not entry:
@@ -60,24 +67,46 @@ class FractionalFactorialGenerator:
             )
 
         num_factors = entry["num_factors"]
-        base_factors = entry["base_factors"]
-        generators = entry["generators"]
-        factor_letters = list(entry["factors"])
+        catalog_letters = list(entry["factors"])
+        base_factors = list(entry["base_factors"])
+        generators = list(entry["generators"])
 
-        names = (
-            list(factor_names)
-            if factor_names
-            else [f"Factor_{f}" for f in factor_letters]
-        )
-        if len(names) < num_factors:
-            names.extend(
-                [f"Factor_{factor_letters[i]}" for i in range(len(names), num_factors)]
-            )
+        if factor_ids is not None:
+            custom_ids = [str(fid) for fid in factor_ids]
+            if len(custom_ids) != num_factors:
+                raise ValueError(
+                    f"Plan '{entry['plan_id']}' requires {num_factors} factors, "
+                    f"got {len(custom_ids)} factor_ids."
+                )
+            if any(not fid.strip() for fid in custom_ids):
+                raise ValueError("factor_ids must not contain empty strings.")
+            if len(set(custom_ids)) != len(custom_ids):
+                raise ValueError("Duplicate factor_ids are not allowed.")
+
+            id_map = dict(zip(catalog_letters, custom_ids))
+            base_factors = [id_map[f] for f in base_factors]
+            use_spaces = any(len(fid) > 1 for fid in custom_ids)
+            remapped_generators: List[str] = []
+            for gen in generators:
+                sign, target, sources = parse_generator(
+                    gen, known_factors=catalog_letters
+                )
+                new_target = id_map[target]
+                new_sources = [id_map[s] for s in sources]
+                sign_prefix = "-" if sign == -1 else ""
+                rhs = " ".join(new_sources) if use_spaces else "".join(new_sources)
+                remapped_generators.append(f"{new_target}={sign_prefix}{rhs}")
+            generators = remapped_generators
+            all_factors = custom_ids
+        else:
+            all_factors = catalog_letters
+
+        names = _resolve_factor_names(all_factors, factor_names)
 
         return cls.create(
             base_factors=base_factors,
             generators=generators,
-            all_factors=factor_letters,
+            all_factors=all_factors,
             factor_names=names,
             plan_id=entry["plan_id"],
             resolution=entry["resolution"],
@@ -104,20 +133,40 @@ class FractionalFactorialGenerator:
         """
         Construct fractional factorial design matrix from base factors and generator equations.
         """
-        q = len(base_factors)
+        base_list = list(base_factors)
+        if not base_list:
+            raise ValueError("base_factors must not be empty.")
+        if len(set(base_list)) != len(base_list):
+            raise ValueError("Duplicate base_factors are not allowed.")
+
+        q = len(base_list)
 
         # Step 1: Generate Full Factorial grid for base factors in {0, 1}
         grid = list(itertools.product([0, 1], repeat=q))
-        df_base = pd.DataFrame(grid, columns=list(base_factors))
+        df_base = pd.DataFrame(grid, columns=base_list)
 
-        # Step 2: Compute generated factors in {0,1} while preserving the catalog's
-        # positive defining relations under the public z=2x-1 coding. Plain XOR would
-        # produce z_target=-prod(z_sources); complementing XOR produces the standard
-        # z_target=prod(z_sources) relation shown in the catalog.
+        # Step 2: Compute generated factors in {0, 1} preserving z_target = sign * prod(z_sources)
+        # under z = 2x - 1. Because z_i = (-1)^(1 - x_i), matching exponents mod 2 gives:
+        #   x_target = ((len(sources) - 1) + sum(x_sources) + (1 if sign == -1 else 0)) % 2
+        known_factors: List[str] = list(base_list)
+        if all_factors:
+            for fid in all_factors:
+                if fid not in known_factors:
+                    known_factors.append(fid)
+
         df_full = df_base.copy()
         for gen in generators:
-            target, sources = parse_generator(gen)
-            df_full[target] = (1 + df_full[sources].sum(axis=1)) % 2
+            sign, target, sources = parse_generator(gen, known_factors=known_factors)
+            missing = [s for s in sources if s not in df_full.columns]
+            if missing:
+                raise ValueError(
+                    f"Unknown source factor(s) {missing} in generator '{gen}'. "
+                    f"Available factors: {list(df_full.columns)}."
+                )
+            offset = (len(sources) - 1) + (1 if sign == -1 else 0)
+            df_full[target] = (offset + df_full[sources].sum(axis=1)) % 2
+            if target not in known_factors:
+                known_factors.append(target)
 
         # Step 3: Align column order
         if all_factors:
@@ -128,17 +177,19 @@ class FractionalFactorialGenerator:
         df_final = df_full[col_order]
 
         # Step 4: Build RunConfig objects
-        factor_names_list = (
-            list(factor_names) if factor_names else [f"Factor_{c}" for c in col_order]
-        )
+        factor_names_list = _resolve_factor_names(col_order, factor_names)
         runs: List[RunConfig] = []
         for idx, row in df_final.iterrows():
             levels = {col: int(row[col]) for col in col_order}
+            run_factor_names = {
+                factor_names_list[j]: levels[col] for j, col in enumerate(col_order)
+            }
             combination_str = "".join(str(levels[col]) for col in col_order)
             runs.append(
                 RunConfig(
-                    run_id=idx + 1,
+                    run_id=int(idx) + 1,
                     factor_levels=levels,
+                    factor_names=run_factor_names,
                     combination_string=combination_str,
                 )
             )
@@ -146,7 +197,7 @@ class FractionalFactorialGenerator:
         return DesignMatrix(
             plan_id=plan_id,
             factor_ids=col_order,
-            factor_names=factor_names_list[: len(col_order)],
+            factor_names=factor_names_list,
             resolution=resolution,
             runs=runs,
             generators=list(generators),
@@ -170,6 +221,29 @@ class PlackettBurmanGenerator:
         """
         Build Plackett-Burman design matrix for up to N-1 factors.
         """
+        if (
+            factor_ids is not None
+            and num_factors is not None
+            and len(factor_ids) != num_factors
+        ):
+            raise ValueError(
+                f"num_factors ({num_factors}) does not match len(factor_ids) ({len(factor_ids)})."
+            )
+
+        requested_k: Optional[int]
+        if factor_ids is not None:
+            if len(factor_ids) == 0:
+                raise ValueError("factor_ids must not be empty.")
+            if len(set(factor_ids)) != len(factor_ids):
+                raise ValueError("Duplicate factor_ids are not allowed.")
+            requested_k = len(factor_ids)
+        elif num_factors is not None:
+            if num_factors <= 0:
+                raise ValueError(f"num_factors must be positive, got {num_factors}.")
+            requested_k = num_factors
+        else:
+            requested_k = None
+
         # Determine number of runs N in {8, 12, 16, 20, 24}
         if runs is not None:
             if runs not in PB_GENERATING_VECTORS:
@@ -178,17 +252,26 @@ class PlackettBurmanGenerator:
                     f"Unsupported runs={runs} for Plackett-Burman. Choose from {valid_runs}."
                 )
             n_runs = runs
-        else:
-            k = num_factors or (len(factor_ids) if factor_ids else 7)
-            candidates = [n for n in sorted(PB_GENERATING_VECTORS.keys()) if n - 1 >= k]
-            if not candidates:
+            max_factors = n_runs - 1
+            if requested_k is not None and requested_k > max_factors:
                 raise ValueError(
-                    f"Plackett-Burman supports up to 23 factors. Requested: {k}"
+                    f"Plackett-Burman with runs={n_runs} supports at most {max_factors} factors, "
+                    f"but {requested_k} were requested."
+                )
+        else:
+            k_needed = requested_k if requested_k is not None else 7
+            candidates = [
+                n for n in sorted(PB_GENERATING_VECTORS.keys()) if n - 1 >= k_needed
+            ]
+            if not candidates:
+                max_supported = max(PB_GENERATING_VECTORS.keys()) - 1
+                raise ValueError(
+                    f"Plackett-Burman supports up to {max_supported} factors. Requested: {k_needed}"
                 )
             n_runs = candidates[0]
+            max_factors = n_runs - 1
 
         base_vec = PB_GENERATING_VECTORS[n_runs]
-        max_factors = n_runs - 1
 
         # Cyclic permutations of first row
         rows: List[List[int]] = []
@@ -205,37 +288,25 @@ class PlackettBurmanGenerator:
         # Convert {-1, +1} to {0, 1} (where -1 -> 0, +1 -> 1)
         matrix_binary = np.where(np.array(rows) == 1, 1, 0)
 
-        # Determine factors to keep
-        if factor_ids:
-            k_keep = min(len(factor_ids), max_factors)
-            fids = list(factor_ids)[:k_keep]
-        elif num_factors:
-            k_keep = min(num_factors, max_factors)
-            alphabet = "ABCDEFGHJKLMNOPQRSTUVWXYZ"
-            fids = [
-                alphabet[i] if i < len(alphabet) else f"X{i+1}" for i in range(k_keep)
-            ]
+        # Determine factors to keep (validated above: k_keep <= max_factors)
+        k_keep = requested_k if requested_k is not None else max_factors
+        if factor_ids is not None:
+            fids = list(factor_ids)
         else:
-            k_keep = max_factors
-            alphabet = "ABCDEFGHJKLMNOPQRSTUVWXYZ"
-            fids = [
-                alphabet[i] if i < len(alphabet) else f"X{i+1}" for i in range(k_keep)
-            ]
+            fids = [FactorSet.generate_doe_id(i) for i in range(k_keep)]
 
-        fnames = (
-            list(factor_names)[:k_keep]
-            if factor_names
-            else [f"Factor_{fid}" for fid in fids]
-        )
+        fnames = _resolve_factor_names(fids, factor_names)
 
         runs_list: List[RunConfig] = []
         for idx in range(n_runs):
             levels = {fids[j]: int(matrix_binary[idx, j]) for j in range(k_keep)}
+            run_factor_names = {fnames[j]: levels[fids[j]] for j in range(k_keep)}
             combination_str = "".join(str(levels[fid]) for fid in fids)
             runs_list.append(
                 RunConfig(
                     run_id=idx + 1,
                     factor_levels=levels,
+                    factor_names=run_factor_names,
                     combination_string=combination_str,
                 )
             )
@@ -270,25 +341,41 @@ class FullFactorialGenerator:
         """
         Create full factorial grid across all factor levels.
         """
-        if factor_ids:
+        if (
+            factor_ids is not None
+            and num_factors is not None
+            and len(factor_ids) != num_factors
+        ):
+            raise ValueError(
+                f"num_factors ({num_factors}) does not match len(factor_ids) ({len(factor_ids)})."
+            )
+
+        if factor_ids is not None:
+            if len(factor_ids) == 0:
+                raise ValueError("factor_ids must not be empty.")
+            if len(set(factor_ids)) != len(factor_ids):
+                raise ValueError("Duplicate factor_ids are not allowed.")
             fids = list(factor_ids)
-        elif num_factors:
-            alphabet = "ABCDEFGHJKLMNOPQRSTUVWXYZ"
-            fids = [
-                alphabet[i] if i < len(alphabet) else f"X{i+1}"
-                for i in range(num_factors)
-            ]
+        elif num_factors is not None:
+            if num_factors <= 0:
+                raise ValueError(f"num_factors must be positive, got {num_factors}.")
+            fids = [FactorSet.generate_doe_id(i) for i in range(num_factors)]
         else:
             raise ValueError("Must provide either num_factors or factor_ids.")
 
         k = len(fids)
-        fnames = (
-            list(factor_names)[:k]
-            if factor_names
-            else [f"Factor_{fid}" for fid in fids]
-        )
+        fnames = _resolve_factor_names(fids, factor_names)
 
-        if levels_per_factor:
+        if levels_per_factor is not None:
+            if len(levels_per_factor) != k:
+                raise ValueError(
+                    f"len(levels_per_factor) ({len(levels_per_factor)}) must equal "
+                    f"number of factors ({k})."
+                )
+            if any(num_lvls < 1 for num_lvls in levels_per_factor):
+                raise ValueError(
+                    f"Each entry in levels_per_factor must be >= 1, got {list(levels_per_factor)}."
+                )
             level_ranges = [list(range(num_lvls)) for num_lvls in levels_per_factor]
         else:
             level_ranges = [[0, 1] for _ in range(k)]
@@ -298,11 +385,13 @@ class FullFactorialGenerator:
         runs_list: List[RunConfig] = []
         for idx, combination in enumerate(grid):
             levels = {fids[j]: int(combination[j]) for j in range(k)}
+            run_factor_names = {fnames[j]: levels[fids[j]] for j in range(k)}
             comb_str = "".join(str(v) for v in combination)
             runs_list.append(
                 RunConfig(
                     run_id=idx + 1,
                     factor_levels=levels,
+                    factor_names=run_factor_names,
                     combination_string=comb_str,
                 )
             )
@@ -310,7 +399,7 @@ class FullFactorialGenerator:
         return DesignMatrix(
             plan_id=(
                 f"FullFactorial-2^{k}"
-                if not levels_per_factor
+                if levels_per_factor is None
                 else f"FullFactorial-{len(grid)}runs"
             ),
             factor_ids=fids,

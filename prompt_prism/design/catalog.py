@@ -4,6 +4,7 @@ Standard Catalog of 2-Level Fractional Factorial Designs (Box-Hunter / Montgomer
 
 from __future__ import annotations
 
+import copy
 import warnings
 from typing import Any, Dict, List, Optional
 
@@ -321,7 +322,7 @@ CATALOG_DESIGNS: Dict[str, Dict[str, Any]] = {
 
 
 def get_catalog_entry(plan_id: str) -> Optional[Dict[str, Any]]:
-    """Retrieve catalog metadata for a specific plan ID."""
+    """Retrieve a defensive copy of catalog metadata for a specific plan ID."""
     norm_id = plan_id.replace("^", "").strip()
     if norm_id == "2(11-4)VI":
         warnings.warn(
@@ -329,13 +330,15 @@ def get_catalog_entry(plan_id: str) -> Optional[Dict[str, Any]]:
             DeprecationWarning,
             stacklevel=2,
         )
-        return CATALOG_DESIGNS.get("2(11-4)V")
-    return CATALOG_DESIGNS.get(norm_id)
+        entry = CATALOG_DESIGNS.get("2(11-4)V")
+        return copy.deepcopy(entry) if entry is not None else None
+    entry = CATALOG_DESIGNS.get(norm_id)
+    return copy.deepcopy(entry) if entry is not None else None
 
 
 def list_available_plans(num_factors: Optional[int] = None) -> List[Dict[str, Any]]:
-    """List all available catalog designs, optionally filtered by number of factors."""
+    """List defensive copies of available catalog designs, optionally filtered by number of factors."""
     plans = list(CATALOG_DESIGNS.values())
     if num_factors is not None:
         plans = [p for p in plans if p["num_factors"] == num_factors]
-    return plans
+    return [copy.deepcopy(p) for p in plans]
