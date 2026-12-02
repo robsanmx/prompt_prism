@@ -4,16 +4,109 @@ Design Recommender: Recommends the optimal DoE design plan given factors, budget
 
 from __future__ import annotations
 
-from typing import List, Optional, Sequence, Union
+from typing import List, Optional, Sequence, Set, Tuple, Union
 
 from ..core.factors import Factor, FactorSet
 from ..core.models import DesignMatrix
 from .catalog import list_available_plans
 from .generators import (
+    PB_GENERATING_VECTORS,
     FractionalFactorialGenerator,
     FullFactorialGenerator,
     PlackettBurmanGenerator,
 )
+
+# Safety ceiling for unconstrained (max_runs=None) Full Factorial fallback (2^10 = 1,024 runs).
+_MAX_UNCONSTRAINED_FF_FACTORS = 10
+
+
+def _extract_factors(
+    factors: Union[int, Sequence[Factor], Sequence[str], FactorSet],
+) -> Tuple[int, List[str], List[str]]:
+    """Extract (num_factors, factor_ids, factor_names) using canonical FactorSet.generate_doe_id."""
+    if isinstance(factors, bool):
+        raise TypeError(
+            "factors must be a positive int, FactorSet, or sequence of Factor/str, not bool."
+        )
+    if isinstance(factors, int):
+        if factors < 1:
+            raise ValueError(f"factors must be >= 1, got {factors}.")
+        factor_ids = [FactorSet.generate_doe_id(i) for i in range(factors)]
+        factor_names = [f"Factor_{fid}" for fid in factor_ids]
+        return factors, factor_ids, factor_names
+
+    if isinstance(factors, FactorSet):
+        if len(factors) == 0:
+            raise ValueError("factors must not be empty.")
+        return len(factors), list(factors.ids), list(factors.names)
+
+    items = list(factors)
+    if not items:
+        raise ValueError("factors must not be empty.")
+
+    explicit_ids: List[Optional[str]] = []
+    factor_names: List[str] = []
+    used_ids: Set[str] = set()
+
+    for item in items:
+        if isinstance(item, Factor):
+            fid = item.id if item.id else None
+            fname = item.name
+        else:
+            s = str(item)
+            fid = s if len(s) <= 2 else None
+            fname = s
+        if fid is not None:
+            if fid in used_ids:
+                raise ValueError(f"Duplicate factor ID {fid!r} in factors.")
+            used_ids.add(fid)
+        explicit_ids.append(fid)
+        factor_names.append(fname)
+
+    auto_idx = 0
+    factor_ids: List[str] = []
+    for fid in explicit_ids:
+        if fid is not None:
+            factor_ids.append(fid)
+        else:
+            while True:
+                candidate = FactorSet.generate_doe_id(auto_idx)
+                auto_idx += 1
+                if candidate not in used_ids:
+                    used_ids.add(candidate)
+                    factor_ids.append(candidate)
+                    break
+
+    return len(items), factor_ids, factor_names
+
+
+def _select_pb_runs(num_factors: int, max_runs: Optional[int]) -> Optional[int]:
+    """Return the smallest valid PB run size N in PB_GENERATING_VECTORS with N - 1 >= num_factors and N <= max_runs."""
+    for n in sorted(PB_GENERATING_VECTORS.keys()):
+        if n - 1 < num_factors:
+            continue
+        if max_runs is not None and n > max_runs:
+            continue
+        return n
+    return None
+
+
+def _min_runs_for_constraints(
+    num_factors: int, min_resolution: Optional[int]
+) -> Optional[int]:
+    """Compute the minimum run count achievable by any supported design meeting min_resolution."""
+    if min_resolution is not None and min_resolution > 8:
+        return None
+
+    possible_runs: List[int] = [1 << num_factors]
+    for plan in list_available_plans(num_factors=num_factors):
+        if min_resolution is None or plan["resolution"] >= min_resolution:
+            possible_runs.append(int(plan["runs"]))
+    if min_resolution is None or min_resolution <= 3:
+        pb_min = _select_pb_runs(num_factors, max_runs=None)
+        if pb_min is not None:
+            possible_runs.append(pb_min)
+    return min(possible_runs)
 
 
 def recommend_design(
@@ -33,98 +126,82 @@ def recommend_design(
 
     Returns:
         DesignMatrix ready for execution.
+
+    Raises:
+        ValueError: If no supported design satisfies ``max_runs`` and ``min_resolution``.
     """
-    # Parse factor count and names
-    factor_names: List[str] = []
-    factor_ids: List[str] = []
-    alphabet = "ABCDEFGHJKLMNOPQRSTUVWXYZ"
-
-    if isinstance(factors, int):
-        num_factors = factors
-        factor_ids = [
-            alphabet[i] if i < len(alphabet) else f"X{i+1}" for i in range(num_factors)
-        ]
-        factor_names = [f"Factor_{fid}" for fid in factor_ids]
-    elif isinstance(factors, FactorSet):
-        num_factors = len(factors)
-        factor_ids = factors.ids
-        factor_names = factors.names
-    else:
-        num_factors = len(factors)
-        for i, item in enumerate(factors):
-            if isinstance(item, Factor):
-                factor_ids.append(
-                    item.id or (alphabet[i] if i < len(alphabet) else f"X{i+1}")
-                )
-                factor_names.append(item.name)
-            else:
-                factor_ids.append(
-                    str(item)
-                    if len(str(item)) <= 2
-                    else (alphabet[i] if i < len(alphabet) else f"X{i+1}")
-                )
-                factor_names.append(str(item))
-
-    # If PB screening is specifically requested
-    if prefer_plackett_burman and (min_resolution is None or min_resolution <= 3):
-        return PlackettBurmanGenerator.create(
-            num_factors=num_factors,
-            factor_ids=factor_ids,
-            factor_names=factor_names,
-            runs=max_runs,
+    if max_runs is not None and max_runs < 1:
+        raise ValueError(f"max_runs must be >= 1, got {max_runs}.")
+    if min_resolution is not None and min_resolution < 1:
+        raise ValueError(f"min_resolution must be >= 1, got {min_resolution}.")
+    if min_resolution is not None and min_resolution > 8:
+        raise ValueError(
+            f"Requested min_resolution={min_resolution} exceeds the maximum achievable "
+            f"resolution (8, Full Factorial)."
         )
 
-    # If small number of factors (<= 3) and budget allows, full factorial is great!
-    if num_factors <= 3 and (max_runs is None or max_runs >= 2**num_factors):
+    num_factors, factor_ids, factor_names = _extract_factors(factors)
+    ff_runs = 1 << num_factors
+
+    # 1. If Plackett-Burman screening is explicitly requested and resolution permits it
+    if prefer_plackett_burman and (min_resolution is None or min_resolution <= 3):
+        pb_runs = _select_pb_runs(num_factors, max_runs)
+        if pb_runs is not None:
+            return PlackettBurmanGenerator.create(
+                num_factors=num_factors,
+                factor_ids=factor_ids,
+                factor_names=factor_names,
+                runs=pb_runs,
+            )
+
+    # 2. Full Factorial fits within explicit max_runs (or small <= 3 factors with no cap)
+    if (max_runs is not None and ff_runs <= max_runs) or (
+        max_runs is None and num_factors <= 3
+    ):
         return FullFactorialGenerator.create(
             factor_ids=factor_ids,
             factor_names=factor_names,
         )
 
-    # Check catalog plans for this number of factors
+    # 3. Check catalog Fractional Factorial plans meeting both constraints
     matching_plans = list_available_plans(num_factors=num_factors)
-
-    # Filter by constraints
-    candidates = []
-    for plan in matching_plans:
-        runs = plan["runs"]
-        res = plan["resolution"]
-        if max_runs is not None and runs > max_runs:
-            continue
-        if min_resolution is not None and res < min_resolution:
-            continue
-        candidates.append(plan)
-
-    # If we found catalog candidates, sort by highest resolution, then lowest runs
+    candidates = [
+        plan
+        for plan in matching_plans
+        if (max_runs is None or plan["runs"] <= max_runs)
+        and (min_resolution is None or plan["resolution"] >= min_resolution)
+    ]
     if candidates:
         candidates.sort(key=lambda p: (-p["resolution"], p["runs"]))
         best_plan = candidates[0]
         return FractionalFactorialGenerator.from_plan_id(
             plan_id=best_plan["plan_id"],
+            factor_ids=factor_ids,
             factor_names=factor_names,
         )
 
-    # If no catalog plan fits budget, fallback to PB if resolution III acceptable
+    # 4. Fallback to Plackett-Burman when Resolution III is acceptable
     if min_resolution is None or min_resolution <= 3:
-        try:
+        pb_runs = _select_pb_runs(num_factors, max_runs)
+        if pb_runs is not None:
             return PlackettBurmanGenerator.create(
                 num_factors=num_factors,
                 factor_ids=factor_ids,
                 factor_names=factor_names,
-                runs=max_runs,
+                runs=pb_runs,
             )
-        except Exception:
-            pass
 
-    # Fallback to smallest available fractional or Full Factorial
-    if matching_plans:
-        matching_plans.sort(key=lambda p: p["runs"])
-        return FractionalFactorialGenerator.from_plan_id(
-            plan_id=matching_plans[0]["plan_id"],
+    # 5. Unconstrained (max_runs=None) Full Factorial fallback only up to safe factor count
+    if max_runs is None and num_factors <= _MAX_UNCONSTRAINED_FF_FACTORS:
+        return FullFactorialGenerator.create(
+            factor_ids=factor_ids,
             factor_names=factor_names,
         )
 
-    return FullFactorialGenerator.create(
-        factor_ids=factor_ids,
-        factor_names=factor_names,
+    # 6. Constraints cannot be satisfied: fail explicitly with minimum runs needed
+    min_needed = _min_runs_for_constraints(num_factors, min_resolution)
+    raise ValueError(
+        f"Cannot find a design for {num_factors} factors satisfying "
+        f"max_runs={max_runs} and min_resolution={min_resolution}. "
+        f"Minimum runs needed: {min_needed}."
     )

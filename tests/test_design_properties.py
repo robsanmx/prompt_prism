@@ -1,5 +1,5 @@
 """
-Design Property Tests: Orthogonality, balance, and resolution verification for all DoE generators.
+Design Property Tests: Orthogonality, balance, defining relations, and resolution verification for all DoE generators.
 """
 
 import numpy as np
@@ -30,6 +30,55 @@ def test_all_catalog_designs_orthogonal():
             expected_diag,
             err_msg=f"Plan {plan_id} is NOT orthogonal: off-diagonal elements detected.",
         )
+
+
+def test_all_catalog_designs_positive_defining_relations_and_all_ones_corner():
+    """Verify positive defining relations under z=2x-1 and presence of all-1s corner on all 27 catalog plans."""
+    assert len(CATALOG_DESIGNS) == 27
+
+    for plan_id, entry in CATALOG_DESIGNS.items():
+        design = FractionalFactorialGenerator.from_plan_id(plan_id)
+        df = design.to_dataframe()
+        factor_cols = design.factor_ids
+        X_bin = df[factor_cols].values
+
+        # The principal (positive) fraction must contain the all-1s treatment combination
+        assert any(
+            np.all(row == 1) for row in X_bin
+        ), f"Plan {plan_id} is missing the all-1s corner (principal positive fraction)."
+
+        # Every word in the full defining relation must evaluate to +1 under z = 2*x - 1
+        alias = AliasStructure(entry["generators"])
+        for word in alias.defining_relation:
+            word_cols = list(word)
+            X_word = df[word_cols].values
+            assert np.all(
+                np.prod(2 * X_word - 1, axis=1) == 1
+            ), f"Plan {plan_id} failed positive defining relation on word '{word}'."
+
+
+def test_signed_fold_over_generators_produce_expected_fraction_signs():
+    """Verify negative/fold-over generators generate the complementary -1 defining relation."""
+    d_neg = FractionalFactorialGenerator.create(
+        base_factors=["A", "B", "C"],
+        generators=["D=-ABC"],
+        all_factors=["A", "B", "C", "D"],
+    )
+    df_neg = d_neg.to_dataframe()
+    X_neg = df_neg[["A", "B", "C", "D"]].values
+    assert np.all(np.prod(2 * X_neg - 1, axis=1) == -1)
+    assert not any(np.all(row == 1) for row in X_neg)
+
+    # Two negative generators multiply to a positive generalized interaction (ADEF = +1)
+    d_two = FractionalFactorialGenerator.create(
+        base_factors=["A", "B", "C", "D"],
+        generators=["E=-ABC", "F=-BCD"],
+        all_factors=["A", "B", "C", "D", "E", "F"],
+    )
+    df_two = d_two.to_dataframe()
+    assert np.all(np.prod(2 * df_two[["A", "B", "C", "E"]].values - 1, axis=1) == -1)
+    assert np.all(np.prod(2 * df_two[["B", "C", "D", "F"]].values - 1, axis=1) == -1)
+    assert np.all(np.prod(2 * df_two[["A", "D", "E", "F"]].values - 1, axis=1) == 1)
 
 
 def test_catalog_resolution_matches_label():
