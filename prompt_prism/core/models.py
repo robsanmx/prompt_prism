@@ -451,7 +451,9 @@ class PromptStabilityCertificate(BaseModel):
             and float(self.epsilon_stability) > 0.0
         ):
             return False
-        return float(self.d_stability_upper_95_sim) < float(self.epsilon_stability)
+        return float(self.d_stability_estimate) < float(
+            self.epsilon_stability
+        ) and float(self.d_stability_upper_95_sim) < float(self.epsilon_stability)
 
     def validate_request(
         self,
@@ -461,7 +463,12 @@ class PromptStabilityCertificate(BaseModel):
         max_epsilon: Optional[float] = None,
         strict: bool = False,
     ) -> EnvelopeValidationResult:
-        """Validate a caller's operating envelope against this certificate (fail-closed)."""
+        """Validate a caller's operating envelope against this certificate (fail-closed).
+
+        Genuine observed perturbation drops (``d_stability_estimate >= epsilon``) hard-fail
+        and never downgrade to ``confirmation-validated`` even when
+        ``has_confirmation_validation=True``.
+        """
         if max_epsilon is not None and not (
             math.isfinite(float(max_epsilon)) and float(max_epsilon) > 0.0
         ):
@@ -544,10 +551,11 @@ class PromptStabilityCertificate(BaseModel):
             integrity_reasons.extend(f"drift:{ev}" for ev in self.drift_events)
         if not (math.isfinite(float(self.alpha)) and 0.0 < float(self.alpha) < 0.5):
             integrity_reasons.append(f"invalid_alpha:{self.alpha}")
-        if not (
+        eps_valid = (
             math.isfinite(float(self.epsilon_stability))
             and float(self.epsilon_stability) > 0.0
-        ):
+        )
+        if not eps_valid:
             integrity_reasons.append(
                 f"invalid_epsilon_stability:{self.epsilon_stability}"
             )
@@ -561,27 +569,64 @@ class PromptStabilityCertificate(BaseModel):
             float(self.reference_mean)
         ):
             integrity_reasons.append("non_finite_reference_mean")
-        if self.d_stability_estimate is not None and not math.isfinite(
-            float(self.d_stability_estimate)
-        ):
-            integrity_reasons.append("non_finite_d_stability_estimate")
+        d_est_val: Optional[float] = None
+        if self.d_stability_estimate is not None:
+            d_est_candidate = float(self.d_stability_estimate)
+            if math.isfinite(d_est_candidate):
+                d_est_val = d_est_candidate
+            else:
+                integrity_reasons.append("non_finite_d_stability_estimate")
         if self.d_stability_upper_95_sim is not None and not math.isfinite(
             float(self.d_stability_upper_95_sim)
         ):
             integrity_reasons.append("non_finite_d_stability_upper_95_sim")
 
+        effective_epsilon: Optional[float]
+        if eps_valid:
+            effective_epsilon = (
+                min(float(self.epsilon_stability), float(max_epsilon))
+                if max_epsilon is not None
+                else float(self.epsilon_stability)
+            )
+        elif max_epsilon is not None:
+            effective_epsilon = float(max_epsilon)
+        else:
+            effective_epsilon = None
+
+        genuine_drop_reason: Optional[str] = None
+        genuine_drop_badge: Optional[str] = None
+        if (
+            d_est_val is not None
+            and effective_epsilon is not None
+            and d_est_val >= effective_epsilon
+        ):
+            genuine_drop_reason = (
+                f"genuine_perturbation_drop:{d_est_val}>={effective_epsilon}"
+            )
+            genuine_drop_badge = (
+                f"STABILITY REJECTED (GENUINE DROP: "
+                f"{d_est_val:.4f} >= {effective_epsilon:.4f})"
+            )
+        has_genuine_drop = genuine_drop_reason is not None
+
         reasons = envelope_reasons + integrity_reasons
         if reasons:
+            if genuine_drop_reason is not None:
+                reasons = [*reasons, genuine_drop_reason]
             if strict:
                 raise ValueError(
                     "Certificate validation refused (out of envelope): "
                     + "; ".join(reasons)
                 )
-            disqualifies_confirmation = bool(envelope_reasons) or any(
-                r.startswith(
-                    ("drift:", "schema_version_invalid:", "invalid_", "non_finite_")
+            disqualifies_confirmation = (
+                bool(envelope_reasons)
+                or has_genuine_drop
+                or any(
+                    r.startswith(
+                        ("drift:", "schema_version_invalid:", "invalid_", "non_finite_")
+                    )
+                    for r in integrity_reasons
                 )
-                for r in integrity_reasons
             )
             fallback_state = (
                 PromptEvidenceState.CONFIRMATION_VALIDATED
@@ -612,6 +657,8 @@ class PromptStabilityCertificate(BaseModel):
         if self.status != "PASS":
             fail_reasons.append("certificate_status_not_pass")
             fail_reasons.append(f"certificate_status:{self.status}")
+        if genuine_drop_reason is not None:
+            fail_reasons.append(genuine_drop_reason)
         if (
             self.d_stability_estimate is None
             or self.d_stability_upper_95_sim is None
@@ -638,11 +685,19 @@ class PromptStabilityCertificate(BaseModel):
             valid=False,
             evidence_state=(
                 PromptEvidenceState.CONFIRMATION_VALIDATED
-                if (has_confirmation_validation and self.status == "FAIL")
+                if (
+                    has_confirmation_validation
+                    and self.status == "FAIL"
+                    and not has_genuine_drop
+                )
                 else PromptEvidenceState.PREDICTED
             ),
             can_display_passing_stability_badge=False,
-            badge_label=f"STABILITY NOT CERTIFIED ({self.status})",
+            badge_label=(
+                genuine_drop_badge
+                if genuine_drop_badge is not None
+                else f"STABILITY NOT CERTIFIED ({self.status})"
+            ),
             mismatch_reasons=fail_reasons,
         )
 

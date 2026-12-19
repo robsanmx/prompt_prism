@@ -364,7 +364,8 @@ def test_validate_request_strict_fail_closed_max_epsilon_prompt_maximize_and_dri
     """validate_request fails closed on FAIL status (strict=True), max_epsilon, prompt/maximize mismatch, non-finite values, and drift."""
     env = _sample_envelope(prompt_sha256="a" * 64, maximize=True)
 
-    # 1. status="FAIL" with otherwise matching envelope MUST raise when strict=True
+    # 1a. status="FAIL" with genuine perturbation drop (d_est >= epsilon) MUST hard-fail
+    #     and MUST NOT downgrade to CONFIRMATION_VALIDATED even with has_confirmation_validation=True
     fail_cert = PromptStabilityCertificate(
         envelope=env,
         status="FAIL",
@@ -378,10 +379,41 @@ def test_validate_request_strict_fail_closed_max_epsilon_prompt_maximize_and_dri
         env, has_confirmation_validation=True, strict=False
     )
     assert res_fail.valid is False
+    assert res_fail.can_display_passing_stability_badge is False
     assert "certificate_status_not_pass" in res_fail.mismatch_reasons
-    assert res_fail.evidence_state == PromptEvidenceState.CONFIRMATION_VALIDATED
+    assert any(
+        r.startswith("genuine_perturbation_drop:") for r in res_fail.mismatch_reasons
+    )
+    assert res_fail.evidence_state == PromptEvidenceState.PREDICTED
+    assert "STABILITY-CERTIFIED" not in res_fail.badge_label
+    with pytest.raises(ValueError, match="genuine_perturbation_drop"):
+        fail_cert.validate_request(env, has_confirmation_validation=True, strict=True)
+
+    # 1b. Precision-limited status="FAIL" (d_est < epsilon <= u95_sim) still downgrades to
+    #     CONFIRMATION_VALIDATED non-strictly when confirmed, while strict=True still raises
+    prec_fail_cert = PromptStabilityCertificate(
+        envelope=env,
+        status="FAIL",
+        reference_mean=0.90,
+        d_stability_estimate=0.01,
+        d_stability_upper_95_sim=0.035,
+        epsilon_stability=0.02,
+    )
+    assert prec_fail_cert.is_passing_within_envelope is False
+    res_prec = prec_fail_cert.validate_request(
+        env, has_confirmation_validation=True, strict=False
+    )
+    assert res_prec.valid is False
+    assert res_prec.can_display_passing_stability_badge is False
+    assert "certificate_status_not_pass" in res_prec.mismatch_reasons
+    assert not any(
+        r.startswith("genuine_perturbation_drop:") for r in res_prec.mismatch_reasons
+    )
+    assert res_prec.evidence_state == PromptEvidenceState.CONFIRMATION_VALIDATED
     with pytest.raises(ValueError, match="certificate_status_not_pass"):
-        fail_cert.validate_request(env, strict=True)
+        prec_fail_cert.validate_request(
+            env, has_confirmation_validation=True, strict=True
+        )
 
     # 2. max_epsilon policy enforcement
     loose_pass_cert = PromptStabilityCertificate(
@@ -846,3 +878,306 @@ def test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix():
         warnings.simplefilter("always", DeprecationWarning)
         build_selection_report_from_recommendation(rec)
     assert any(issubclass(w.category, DeprecationWarning) for w in caught)
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_validate_request_blocks_genuine_drop_downgrade_and_preserves_valid_fallbacks():
+    """Genuine perturbation drops (d_est >= epsilon) never downgrade to CONFIRMATION_VALIDATED,
+    while precision-limited (d_est < epsilon) and absent perturbation data preserve v2.1.0 behavior.
+    """
+    env = _sample_envelope(prompt_sha256="c" * 64, maximize=True)
+
+    # 1. Exact boundary d_est == epsilon hard-fails in both strict and non-strict modes
+    boundary_cert = PromptStabilityCertificate(
+        envelope=env,
+        status="FAIL",
+        reference_mean=0.90,
+        d_stability_estimate=0.02,
+        d_stability_upper_95_sim=0.045,
+        epsilon_stability=0.02,
+    )
+    res_boundary = boundary_cert.validate_request(
+        env, has_confirmation_validation=True, strict=False
+    )
+    assert res_boundary.valid is False
+    assert res_boundary.can_display_passing_stability_badge is False
+    assert res_boundary.evidence_state == PromptEvidenceState.PREDICTED
+    assert any(
+        r.startswith("genuine_perturbation_drop:")
+        for r in res_boundary.mismatch_reasons
+    )
+    with pytest.raises(ValueError, match="genuine_perturbation_drop"):
+        boundary_cert.validate_request(
+            env, has_confirmation_validation=True, strict=True
+        )
+
+    # 2. Genuine drop computed via evaluate_simultaneous_perturbation_certificate()
+    cert_genuine = evaluate_simultaneous_perturbation_certificate(
+        envelope=env,
+        reference_scores=[1.0] * 60,
+        perturbation_scores_by_env={
+            "fmt_whitespace": [1.0] * 60,
+            "word_paraphrase_1": [1.0] * 57 + [0.0] * 3,  # 5 pp genuine drop >= 2 pp
+        },
+        epsilon_stability=0.02,
+        n_bootstrap=200,
+        seed=7,
+    )
+    assert cert_genuine.status == "FAIL"
+    assert cert_genuine.d_stability_estimate is not None
+    assert cert_genuine.d_stability_estimate >= 0.02
+
+    res_genuine = cert_genuine.validate_request(
+        env, has_confirmation_validation=True, strict=False
+    )
+    assert res_genuine.valid is False
+    assert res_genuine.can_display_passing_stability_badge is False
+    assert res_genuine.evidence_state == PromptEvidenceState.PREDICTED
+    assert any(
+        r.startswith("genuine_perturbation_drop:") for r in res_genuine.mismatch_reasons
+    )
+    with pytest.raises(ValueError, match="genuine_perturbation_drop"):
+        cert_genuine.validate_request(
+            env, has_confirmation_validation=True, strict=True
+        )
+
+    # build_selection_report_from_recommendation also refuses CONFIRMATION_VALIDATED on genuine drop
+    exp = _build_small_experiment()
+    exp.run(
+        dataset=[{"id": f"s{i}", "question": "Q", "target": "42"} for i in range(6)],
+        client=lambda p: "42" if "Return exact answer:" in p else "0",
+        max_workers=1,
+    )
+    rec = exp.analyze(strategy="screen_best").optimal_recommendation
+    assert rec is not None
+    rep_genuine = build_selection_report_from_recommendation(
+        rec,
+        confirmation_scores=[1.0] * 40,
+        confirmation_envelope=env,
+        stability_certificate=cert_genuine,
+        request_envelope=env,
+    )
+    assert rep_genuine.evidence_state == PromptEvidenceState.PREDICTED
+    assert rep_genuine.can_display_passing_stability_badge is False
+
+    # 3. Forged PASS with d_est >= epsilon (even with low U95) and partial bounds (u95=None)
+    forged_pass = PromptStabilityCertificate(
+        envelope=env,
+        status="PASS",
+        reference_mean=0.90,
+        d_stability_estimate=0.04,
+        d_stability_upper_95_sim=0.01,
+        epsilon_stability=0.02,
+    )
+    assert forged_pass.is_passing_within_envelope is False
+    res_forged = forged_pass.validate_request(
+        env, has_confirmation_validation=True, strict=False
+    )
+    assert res_forged.valid is False
+    assert res_forged.evidence_state == PromptEvidenceState.PREDICTED
+    assert any(
+        r.startswith("genuine_perturbation_drop:") for r in res_forged.mismatch_reasons
+    )
+    with pytest.raises(ValueError, match="genuine_perturbation_drop"):
+        forged_pass.validate_request(env, has_confirmation_validation=True, strict=True)
+
+    partial_drop = PromptStabilityCertificate(
+        envelope=env,
+        status="FAIL",
+        reference_mean=0.90,
+        d_stability_estimate=0.05,
+        d_stability_upper_95_sim=None,
+        epsilon_stability=0.02,
+    )
+    res_partial = partial_drop.validate_request(
+        env, has_confirmation_validation=True, strict=False
+    )
+    assert res_partial.valid is False
+    assert res_partial.evidence_state == PromptEvidenceState.PREDICTED
+    assert any(
+        r.startswith("genuine_perturbation_drop:") for r in res_partial.mismatch_reasons
+    )
+    with pytest.raises(ValueError, match="genuine_perturbation_drop"):
+        partial_drop.validate_request(
+            env, has_confirmation_validation=True, strict=True
+        )
+
+    # 4. Branch-1 integrity issues (missing_cells / max_epsilon) cannot bypass genuine-drop rejection
+    missing_with_drop = PromptStabilityCertificate(
+        envelope=env,
+        status="FAIL",
+        missing_cells_count=1,
+        d_stability_estimate=0.04,
+        d_stability_upper_95_sim=0.06,
+        epsilon_stability=0.02,
+    )
+    res_miss_drop = missing_with_drop.validate_request(
+        env, has_confirmation_validation=True, strict=False
+    )
+    assert res_miss_drop.valid is False
+    assert res_miss_drop.evidence_state == PromptEvidenceState.PREDICTED
+    assert any(
+        r.startswith("genuine_perturbation_drop:")
+        for r in res_miss_drop.mismatch_reasons
+    )
+    with pytest.raises(ValueError, match="genuine_perturbation_drop"):
+        missing_with_drop.validate_request(
+            env, has_confirmation_validation=True, strict=True
+        )
+
+    loose_drop_cert = PromptStabilityCertificate(
+        envelope=env,
+        status="PASS",
+        reference_mean=0.90,
+        d_stability_estimate=0.03,
+        d_stability_upper_95_sim=0.04,
+        epsilon_stability=0.05,
+    )
+    res_tight_drop = loose_drop_cert.validate_request(
+        env, has_confirmation_validation=True, max_epsilon=0.02, strict=False
+    )
+    assert res_tight_drop.valid is False
+    assert res_tight_drop.evidence_state == PromptEvidenceState.PREDICTED
+    assert any(
+        r.startswith("genuine_perturbation_drop:")
+        for r in res_tight_drop.mismatch_reasons
+    )
+    with pytest.raises(ValueError, match="genuine_perturbation_drop"):
+        loose_drop_cert.validate_request(
+            env, has_confirmation_validation=True, max_epsilon=0.02, strict=True
+        )
+
+    # Monotonicity: tightening max_epsilon on an already-failing genuine drop stays PREDICTED
+    loose_fail_drop = PromptStabilityCertificate(
+        envelope=env,
+        status="FAIL",
+        reference_mean=0.90,
+        d_stability_estimate=0.06,
+        d_stability_upper_95_sim=0.08,
+        epsilon_stability=0.05,
+    )
+    res_mono = loose_fail_drop.validate_request(
+        env, has_confirmation_validation=True, max_epsilon=0.02, strict=False
+    )
+    assert res_mono.valid is False
+    assert res_mono.evidence_state == PromptEvidenceState.PREDICTED
+
+    # Contrast: loose epsilon with d_est < max_epsilon preserves CONFIRMATION_VALIDATED fallback
+    loose_ok_drop = PromptStabilityCertificate(
+        envelope=env,
+        status="PASS",
+        reference_mean=0.90,
+        d_stability_estimate=0.01,
+        d_stability_upper_95_sim=0.03,
+        epsilon_stability=0.05,
+    )
+    res_loose_ok = loose_ok_drop.validate_request(
+        env, has_confirmation_validation=True, max_epsilon=0.02, strict=False
+    )
+    assert res_loose_ok.valid is False
+    assert res_loose_ok.evidence_state == PromptEvidenceState.CONFIRMATION_VALIDATED
+    assert not any(
+        r.startswith("genuine_perturbation_drop:")
+        for r in res_loose_ok.mismatch_reasons
+    )
+
+    # 5. Valid v2.1.0 fallback preserved when d_est < epsilon (precision-limited FAIL)
+    cert_prec = evaluate_simultaneous_perturbation_certificate(
+        envelope=env,
+        reference_scores=[1.0] * 40,
+        perturbation_scores_by_env={
+            "fmt_whitespace": [1.0] * 40,
+            "word_paraphrase_1": [1.0] * 40,
+        },
+        epsilon_stability=0.02,
+        n_bootstrap=200,
+        seed=7,
+    )
+    assert cert_prec.status == "FAIL"
+    assert cert_prec.d_stability_estimate == pytest.approx(0.0)
+    res_prec_confirmed = cert_prec.validate_request(
+        env, has_confirmation_validation=True, strict=False
+    )
+    assert res_prec_confirmed.valid is False
+    assert res_prec_confirmed.can_display_passing_stability_badge is False
+    assert (
+        res_prec_confirmed.evidence_state == PromptEvidenceState.CONFIRMATION_VALIDATED
+    )
+    res_prec_unconfirmed = cert_prec.validate_request(
+        env, has_confirmation_validation=False, strict=False
+    )
+    assert res_prec_unconfirmed.evidence_state == PromptEvidenceState.PREDICTED
+    with pytest.raises(ValueError, match="certificate_status_not_pass"):
+        cert_prec.validate_request(env, has_confirmation_validation=True, strict=True)
+
+    # Negative drop (improvement under perturbation) with noisy U95 >= epsilon
+    neg_drop_cert = PromptStabilityCertificate(
+        envelope=env,
+        status="FAIL",
+        reference_mean=0.85,
+        d_stability_estimate=-0.01,
+        d_stability_upper_95_sim=0.03,
+        epsilon_stability=0.02,
+    )
+    res_neg = neg_drop_cert.validate_request(
+        env, has_confirmation_validation=True, strict=False
+    )
+    assert res_neg.valid is False
+    assert res_neg.evidence_state == PromptEvidenceState.CONFIRMATION_VALIDATED
+
+    # 6. Absent / missing perturbation data preserves v2.1.0 behavior as designed
+    absent_bounds_cert = PromptStabilityCertificate(
+        envelope=env,
+        status="FAIL",
+        d_stability_estimate=None,
+        d_stability_upper_95_sim=None,
+        epsilon_stability=0.02,
+    )
+    res_absent = absent_bounds_cert.validate_request(
+        env, has_confirmation_validation=True, strict=False
+    )
+    assert res_absent.valid is False
+    assert res_absent.evidence_state == PromptEvidenceState.CONFIRMATION_VALIDATED
+    with pytest.raises(ValueError, match="certificate_status_not_pass"):
+        absent_bounds_cert.validate_request(
+            env, has_confirmation_validation=True, strict=True
+        )
+
+    missing_env_cert = evaluate_simultaneous_perturbation_certificate(
+        envelope=env,
+        reference_scores=[0.95] * 30,
+        perturbation_scores_by_env={"fmt_whitespace": [0.95] * 30},
+        epsilon_stability=0.02,
+        n_bootstrap=100,
+    )
+    assert missing_env_cert.missing_cells_count == 1
+    assert missing_env_cert.drift_events == []
+    res_missing_env = missing_env_cert.validate_request(
+        env, has_confirmation_validation=True, strict=False
+    )
+    assert res_missing_env.valid is False
+    assert res_missing_env.evidence_state == PromptEvidenceState.CONFIRMATION_VALIDATED
+    with pytest.raises(ValueError, match="missing_cells"):
+        missing_env_cert.validate_request(
+            env, has_confirmation_validation=True, strict=True
+        )
+
+    insufficient_n_cert = evaluate_simultaneous_perturbation_certificate(
+        envelope=env,
+        reference_scores=[0.95] * 10,
+        perturbation_scores_by_env={
+            "fmt_whitespace": [0.95] * 10,
+            "word_paraphrase_1": [0.95] * 10,
+        },
+        epsilon_stability=0.02,
+        n_bootstrap=100,
+    )
+    res_insuff = insufficient_n_cert.validate_request(
+        env, has_confirmation_validation=True, strict=False
+    )
+    assert res_insuff.valid is False
+    assert res_insuff.evidence_state == PromptEvidenceState.PREDICTED
+    with pytest.raises(ValueError, match="insufficient_paired_groups"):
+        insufficient_n_cert.validate_request(
+            env, has_confirmation_validation=True, strict=True
+        )
