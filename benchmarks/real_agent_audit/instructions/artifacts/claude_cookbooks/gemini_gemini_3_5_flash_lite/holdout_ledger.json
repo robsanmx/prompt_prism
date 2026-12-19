@@ -1,0 +1,16 @@
+{
+  "leases": [
+    {
+      "candidate_sha256": "a5fbb04332ac638dd89132a0aeb21a58a13d00711d089e0502bb6807de82bdcc",
+      "created_at": "2026-12-19T03:42:04.094701+00:00",
+      "decoding_sha256": "52f8b3ca272e8947a7b02a31fa105d964efceb37914a13f8370dec37ca84cdf0",
+      "holdout_partition_sha256": "f143c0905a732d545732110652ec036b6ca605f5e8d6303dc49d53546044df9f",
+      "lease_id": "lease_f09e2c497a00",
+      "max_slots": 4,
+      "model_id": "gemini/gemini-3.5-flash-lite",
+      "reused": false,
+      "slot_index": 1
+    }
+  ],
+  "schema_version": "1.0.0"
+}

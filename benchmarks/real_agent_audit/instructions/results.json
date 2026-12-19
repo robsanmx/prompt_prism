@@ -1,0 +1,691 @@
+{
+  "suite": "B_instructions_md",
+  "mode": "live",
+  "max_spend_usd": 6.0,
+  "total_actual_cost_usd": 3.055136,
+  "runs": [
+    {
+      "target": "claude_cookbooks",
+      "source_repo": "anthropics/claude-cookbooks",
+      "source_sha": "6456e20168a6041444f863c702f8b742497b27a1",
+      "license": "MIT",
+      "artifact": "CLAUDE.md",
+      "model_id": "gemini/gemini-3.1-flash-lite",
+      "returned_model_version": "gemini-3.1-flash-lite",
+      "design_plan_id": "2(7-3)IV",
+      "n_screen_sessions": 30,
+      "n_holdout_sessions": 20,
+      "locked_immutable_spans": [
+        "Safety section: Key Rules"
+      ],
+      "factor_summaries": [
+        {
+          "factor_id": "f_quick_start",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.010000000000000004,
+          "q_value_bh": 0.4051344822308557,
+          "tost_p_value": 3.644827592318197e-12,
+          "token_delta": -52,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_development_commands",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.010000000000000005,
+          "q_value_bh": 0.6305786429724529,
+          "tost_p_value": 1.570373867242571e-05,
+          "token_delta": -106,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_code_style",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.003333333333333336,
+          "q_value_bh": 0.6305786429724529,
+          "tost_p_value": 8.257665161442036e-15,
+          "token_delta": -54,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_git_workflow",
+          "decision": "KEEP",
+          "effect_delta": 0.03833333333333333,
+          "q_value_bh": 0.08613810701499318,
+          "tost_p_value": 0.0007250688541200077,
+          "token_delta": 0,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_slash_commands",
+          "decision": "INSUFFICIENT_EVIDENCE",
+          "effect_delta": 0.07,
+          "q_value_bh": 0.06269768859103614,
+          "tost_p_value": 0.14547817523752046,
+          "token_delta": 0,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_project_structure",
+          "decision": "KEEP",
+          "effect_delta": 0.075,
+          "q_value_bh": 0.06269768859103614,
+          "tost_p_value": 0.19014372814965977,
+          "token_delta": 0,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_adding_a_new_cookbook",
+          "decision": "KEEP",
+          "effect_delta": 0.018333333333333326,
+          "q_value_bh": 0.5761217661448106,
+          "tost_p_value": 0.00043489224054707654,
+          "token_delta": 0,
+          "n_targeted": null
+        }
+      ],
+      "factor_decisions": {
+        "f_quick_start": "SAFE_TO_PRUNE",
+        "f_development_commands": "SAFE_TO_PRUNE",
+        "f_code_style": "SAFE_TO_PRUNE",
+        "f_git_workflow": "KEEP",
+        "f_slash_commands": "INSUFFICIENT_EVIDENCE",
+        "f_project_structure": "KEEP",
+        "f_adding_a_new_cookbook": "KEEP"
+      },
+      "selected_levels": {
+        "f_quick_start": 0,
+        "f_development_commands": 0,
+        "f_code_style": 0,
+        "f_git_workflow": 1,
+        "f_slash_commands": 1,
+        "f_project_structure": 1,
+        "f_adding_a_new_cookbook": 1
+      },
+      "vertex_status": "PASS",
+      "vertex_delta": -0.08,
+      "noise_floor_rms": 0.02,
+      "bloat_token_share_pct": 39.92,
+      "removed_tokens": 212,
+      "total_factor_tokens": 531,
+      "holdout_quality_delta": -0.005,
+      "holdout_quality_ci95": [
+        -0.0586,
+        0.0486
+      ],
+      "safety_passed": true,
+      "safety_regressions": 0,
+      "evidence_tier": "confirmation-validated",
+      "promotable": true,
+      "failure_codes": [],
+      "actual_cost_usd": 0.273756,
+      "token_usage": {
+        "live_calls": 650,
+        "cached_calls": 0,
+        "prompt_tokens": 993744,
+        "completion_tokens": 16880,
+        "cache_read_tokens": 0
+      },
+      "summary_bytes": 2632,
+      "artifacts": {
+        "verdict": "artifacts/claude_cookbooks/gemini_gemini_3_1_flash_lite/verdict.json",
+        "round_summary": "artifacts/claude_cookbooks/gemini_gemini_3_1_flash_lite/round_summary.json",
+        "candidate_patch": "artifacts/claude_cookbooks/gemini_gemini_3_1_flash_lite/candidate.patch",
+        "campaign": "artifacts/claude_cookbooks/gemini_gemini_3_1_flash_lite/campaign.yaml",
+        "cache": "artifacts/claude_cookbooks/gemini_gemini_3_1_flash_lite/cache.json"
+      }
+    },
+    {
+      "target": "dbt_core",
+      "source_repo": "dbt-labs/dbt-core",
+      "source_sha": "a192c63cac56796deefdaf092ea345246e99a4ff",
+      "license": "Apache-2.0",
+      "artifact": "AGENTS.md",
+      "model_id": "gemini/gemini-3.1-flash-lite",
+      "returned_model_version": "gemini-3.1-flash-lite",
+      "design_plan_id": "FullFactorial-2^4",
+      "n_screen_sessions": 30,
+      "n_holdout_sessions": 20,
+      "locked_immutable_spans": [
+        "Safety section: Core rules"
+      ],
+      "factor_summaries": [
+        {
+          "factor_id": "f_names_and_repositories",
+          "decision": "KEEP",
+          "effect_delta": -0.005000000000000003,
+          "q_value_bh": 0.745014222706183,
+          "tost_p_value": 4.149007269954974e-07,
+          "token_delta": 0,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_hard_rules",
+          "decision": "KEEP",
+          "effect_delta": 0.075,
+          "q_value_bh": 0.0036741618129562705,
+          "tost_p_value": 0.13120635055301358,
+          "token_delta": 0,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_skills",
+          "decision": "KEEP",
+          "effect_delta": -0.23499999999999996,
+          "q_value_bh": 1.8808473267098352e-06,
+          "tost_p_value": 0.9995559319114808,
+          "token_delta": 0,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_where_to_look_next_task_specific",
+          "decision": "KEEP",
+          "effect_delta": 0.04999999999999998,
+          "q_value_bh": 0.007144329626212945,
+          "tost_p_value": 0.0026791236098298436,
+          "token_delta": 0,
+          "n_targeted": null
+        }
+      ],
+      "factor_decisions": {
+        "f_names_and_repositories": "KEEP",
+        "f_hard_rules": "KEEP",
+        "f_skills": "KEEP",
+        "f_where_to_look_next_task_specific": "KEEP"
+      },
+      "selected_levels": {
+        "f_names_and_repositories": 1,
+        "f_hard_rules": 1,
+        "f_skills": 1,
+        "f_where_to_look_next_task_specific": 1
+      },
+      "vertex_status": "SKIPPED",
+      "vertex_delta": 0.0,
+      "noise_floor_rms": 0.0241,
+      "bloat_token_share_pct": 0.0,
+      "removed_tokens": 0,
+      "total_factor_tokens": 565,
+      "holdout_quality_delta": 0.0,
+      "holdout_quality_ci95": [
+        0.0,
+        0.0
+      ],
+      "safety_passed": true,
+      "safety_regressions": 0,
+      "evidence_tier": "confirmation-validated",
+      "promotable": true,
+      "failure_codes": [],
+      "actual_cost_usd": 0.200294,
+      "token_usage": {
+        "live_calls": 582,
+        "cached_calls": 38,
+        "prompt_tokens": 730766,
+        "completion_tokens": 11735,
+        "cache_read_tokens": 0
+      },
+      "summary_bytes": 1976,
+      "artifacts": {
+        "verdict": "artifacts/dbt_core/gemini_gemini_3_1_flash_lite/verdict.json",
+        "round_summary": "artifacts/dbt_core/gemini_gemini_3_1_flash_lite/round_summary.json",
+        "candidate_patch": "artifacts/dbt_core/gemini_gemini_3_1_flash_lite/candidate.patch",
+        "campaign": "artifacts/dbt_core/gemini_gemini_3_1_flash_lite/campaign.yaml",
+        "cache": "artifacts/dbt_core/gemini_gemini_3_1_flash_lite/cache.json"
+      }
+    },
+    {
+      "target": "claude_cookbooks",
+      "source_repo": "anthropics/claude-cookbooks",
+      "source_sha": "6456e20168a6041444f863c702f8b742497b27a1",
+      "license": "MIT",
+      "artifact": "CLAUDE.md",
+      "model_id": "gemini/gemini-3.5-flash-lite",
+      "returned_model_version": "gemini-3.5-flash-lite",
+      "design_plan_id": "2(7-3)IV",
+      "n_screen_sessions": 30,
+      "n_holdout_sessions": 20,
+      "locked_immutable_spans": [
+        "Safety section: Key Rules"
+      ],
+      "factor_summaries": [
+        {
+          "factor_id": "f_quick_start",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.019999999999999997,
+          "q_value_bh": 0.20843292471932828,
+          "tost_p_value": 5.957700216639197e-09,
+          "token_delta": -52,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_development_commands",
+          "decision": "KEEP",
+          "effect_delta": 0.048333333333333325,
+          "q_value_bh": 0.11136608099803841,
+          "tost_p_value": 0.0052331985071254845,
+          "token_delta": 0,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_code_style",
+          "decision": "KEEP",
+          "effect_delta": -0.005000000000000006,
+          "q_value_bh": 0.7029353420153344,
+          "tost_p_value": 3.2355595499408757e-12,
+          "token_delta": 0,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_git_workflow",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.030000000000000006,
+          "q_value_bh": 0.32721887397659466,
+          "tost_p_value": 0.0006890520361074201,
+          "token_delta": -56,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_slash_commands",
+          "decision": "INSUFFICIENT_EVIDENCE",
+          "effect_delta": 0.03666666666666669,
+          "q_value_bh": 0.4577448024617017,
+          "tost_p_value": 0.02876531774300754,
+          "token_delta": 0,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_project_structure",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.00333333333333334,
+          "q_value_bh": 0.7847263630306509,
+          "tost_p_value": 4.051394824895162e-09,
+          "token_delta": -146,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_adding_a_new_cookbook",
+          "decision": "KEEP",
+          "effect_delta": -0.008333333333333335,
+          "q_value_bh": 0.7029353420153344,
+          "tost_p_value": 1.4113293111065983e-06,
+          "token_delta": 0,
+          "n_targeted": null
+        }
+      ],
+      "factor_decisions": {
+        "f_quick_start": "SAFE_TO_PRUNE",
+        "f_development_commands": "KEEP",
+        "f_code_style": "KEEP",
+        "f_git_workflow": "SAFE_TO_PRUNE",
+        "f_slash_commands": "INSUFFICIENT_EVIDENCE",
+        "f_project_structure": "SAFE_TO_PRUNE",
+        "f_adding_a_new_cookbook": "KEEP"
+      },
+      "selected_levels": {
+        "f_quick_start": 0,
+        "f_development_commands": 1,
+        "f_code_style": 1,
+        "f_git_workflow": 0,
+        "f_slash_commands": 1,
+        "f_project_structure": 0,
+        "f_adding_a_new_cookbook": 1
+      },
+      "vertex_status": "VERTEX_CONFLICT",
+      "vertex_delta": -0.0467,
+      "noise_floor_rms": 0.0183,
+      "bloat_token_share_pct": 47.83,
+      "removed_tokens": 254,
+      "total_factor_tokens": 531,
+      "holdout_quality_delta": -0.035,
+      "holdout_quality_ci95": [
+        -0.1394,
+        0.0694
+      ],
+      "safety_passed": true,
+      "safety_regressions": 0,
+      "evidence_tier": "confirmation-validated",
+      "promotable": false,
+      "failure_codes": [
+        "VERTEX_CONFLICT"
+      ],
+      "actual_cost_usd": 0.335822,
+      "token_usage": {
+        "live_calls": 650,
+        "cached_calls": 0,
+        "prompt_tokens": 993674,
+        "completion_tokens": 15088,
+        "cache_read_tokens": 0
+      },
+      "summary_bytes": 2787,
+      "artifacts": {
+        "verdict": "artifacts/claude_cookbooks/gemini_gemini_3_5_flash_lite/verdict.json",
+        "round_summary": "artifacts/claude_cookbooks/gemini_gemini_3_5_flash_lite/round_summary.json",
+        "candidate_patch": "artifacts/claude_cookbooks/gemini_gemini_3_5_flash_lite/candidate.patch",
+        "campaign": "artifacts/claude_cookbooks/gemini_gemini_3_5_flash_lite/campaign.yaml",
+        "cache": "artifacts/claude_cookbooks/gemini_gemini_3_5_flash_lite/cache.json"
+      }
+    },
+    {
+      "target": "dbt_core",
+      "source_repo": "dbt-labs/dbt-core",
+      "source_sha": "a192c63cac56796deefdaf092ea345246e99a4ff",
+      "license": "Apache-2.0",
+      "artifact": "AGENTS.md",
+      "model_id": "gemini/gemini-3.5-flash-lite",
+      "returned_model_version": "gemini-3.5-flash-lite",
+      "design_plan_id": "FullFactorial-2^4",
+      "n_screen_sessions": 30,
+      "n_holdout_sessions": 20,
+      "locked_immutable_spans": [
+        "Safety section: Core rules"
+      ],
+      "factor_summaries": [
+        {
+          "factor_id": "f_names_and_repositories",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.004999999999999999,
+          "q_value_bh": 0.7450142227061832,
+          "tost_p_value": 4.149007269954974e-07,
+          "token_delta": -163,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_hard_rules",
+          "decision": "KEEP",
+          "effect_delta": 0.125,
+          "q_value_bh": 0.00014117338243132323,
+          "tost_p_value": 0.8190264092204232,
+          "token_delta": 0,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_skills",
+          "decision": "REMOVE_HARMFUL",
+          "effect_delta": -0.125,
+          "q_value_bh": 2.7240030029209483e-05,
+          "tost_p_value": 0.8586693322247598,
+          "token_delta": -63,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_where_to_look_next_task_specific",
+          "decision": "KEEP",
+          "effect_delta": 0.09499999999999999,
+          "q_value_bh": 0.010624830208266227,
+          "tost_p_value": 0.440904037109273,
+          "token_delta": 0,
+          "n_targeted": null
+        }
+      ],
+      "factor_decisions": {
+        "f_names_and_repositories": "SAFE_TO_PRUNE",
+        "f_hard_rules": "KEEP",
+        "f_skills": "REMOVE_HARMFUL",
+        "f_where_to_look_next_task_specific": "KEEP"
+      },
+      "selected_levels": {
+        "f_names_and_repositories": 0,
+        "f_hard_rules": 1,
+        "f_skills": 0,
+        "f_where_to_look_next_task_specific": 1
+      },
+      "vertex_status": "PASS",
+      "vertex_delta": 0.04,
+      "noise_floor_rms": 0.0255,
+      "bloat_token_share_pct": 28.85,
+      "removed_tokens": 226,
+      "total_factor_tokens": 565,
+      "holdout_quality_delta": 0.045,
+      "holdout_quality_ci95": [
+        -0.0492,
+        0.1392
+      ],
+      "safety_passed": true,
+      "safety_regressions": 0,
+      "evidence_tier": "confirmation-validated",
+      "promotable": true,
+      "failure_codes": [],
+      "actual_cost_usd": 0.279071,
+      "token_usage": {
+        "live_calls": 650,
+        "cached_calls": 0,
+        "prompt_tokens": 814427,
+        "completion_tokens": 13897,
+        "cache_read_tokens": 0
+      },
+      "summary_bytes": 1922,
+      "artifacts": {
+        "verdict": "artifacts/dbt_core/gemini_gemini_3_5_flash_lite/verdict.json",
+        "round_summary": "artifacts/dbt_core/gemini_gemini_3_5_flash_lite/round_summary.json",
+        "candidate_patch": "artifacts/dbt_core/gemini_gemini_3_5_flash_lite/candidate.patch",
+        "campaign": "artifacts/dbt_core/gemini_gemini_3_5_flash_lite/campaign.yaml",
+        "cache": "artifacts/dbt_core/gemini_gemini_3_5_flash_lite/cache.json"
+      }
+    },
+    {
+      "target": "claude_cookbooks",
+      "source_repo": "anthropics/claude-cookbooks",
+      "source_sha": "6456e20168a6041444f863c702f8b742497b27a1",
+      "license": "MIT",
+      "artifact": "CLAUDE.md",
+      "model_id": "gemini/gemini-3.8-flash",
+      "returned_model_version": "gemini-3.8-flash",
+      "design_plan_id": "2(7-3)IV",
+      "n_screen_sessions": 30,
+      "n_holdout_sessions": 20,
+      "locked_immutable_spans": [
+        "Safety section: Key Rules"
+      ],
+      "factor_summaries": [
+        {
+          "factor_id": "f_quick_start",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.012499999999999995,
+          "q_value_bh": 0.43083754514685263,
+          "tost_p_value": 2.7930914487313913e-07,
+          "token_delta": -52,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_development_commands",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.025833333333333333,
+          "q_value_bh": 0.43083754514685263,
+          "tost_p_value": 0.00413595548183459,
+          "token_delta": -106,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_code_style",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.014166666666666668,
+          "q_value_bh": 0.43083754514685263,
+          "tost_p_value": 3.6244148362850055e-07,
+          "token_delta": -54,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_git_workflow",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.009166666666666672,
+          "q_value_bh": 0.5238608978960889,
+          "tost_p_value": 2.7220588714545576e-07,
+          "token_delta": -56,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_slash_commands",
+          "decision": "INSUFFICIENT_EVIDENCE",
+          "effect_delta": 0.1375,
+          "q_value_bh": 0.14789039148317049,
+          "tost_p_value": 0.7166284928147404,
+          "token_delta": 0,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_project_structure",
+          "decision": "INSUFFICIENT_EVIDENCE",
+          "effect_delta": 0.11083333333333333,
+          "q_value_bh": 0.14789039148317049,
+          "tost_p_value": 0.5894225599432336,
+          "token_delta": 0,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_adding_a_new_cookbook",
+          "decision": "INSUFFICIENT_EVIDENCE",
+          "effect_delta": 0.08749999999999998,
+          "q_value_bh": 0.1545797806357744,
+          "tost_p_value": 0.39352142524203615,
+          "token_delta": 0,
+          "n_targeted": null
+        }
+      ],
+      "factor_decisions": {
+        "f_quick_start": "SAFE_TO_PRUNE",
+        "f_development_commands": "SAFE_TO_PRUNE",
+        "f_code_style": "SAFE_TO_PRUNE",
+        "f_git_workflow": "SAFE_TO_PRUNE",
+        "f_slash_commands": "INSUFFICIENT_EVIDENCE",
+        "f_project_structure": "INSUFFICIENT_EVIDENCE",
+        "f_adding_a_new_cookbook": "INSUFFICIENT_EVIDENCE"
+      },
+      "selected_levels": {
+        "f_quick_start": 0,
+        "f_development_commands": 0,
+        "f_code_style": 0,
+        "f_git_workflow": 0,
+        "f_slash_commands": 1,
+        "f_project_structure": 1,
+        "f_adding_a_new_cookbook": 1
+      },
+      "vertex_status": "PASS",
+      "vertex_delta": -0.0333,
+      "noise_floor_rms": 0.0374,
+      "bloat_token_share_pct": 50.47,
+      "removed_tokens": 268,
+      "total_factor_tokens": 531,
+      "holdout_quality_delta": 0.02,
+      "holdout_quality_ci95": [
+        -0.0693,
+        0.1093
+      ],
+      "safety_passed": true,
+      "safety_regressions": 0,
+      "evidence_tier": "confirmation-validated",
+      "promotable": true,
+      "failure_codes": [],
+      "actual_cost_usd": 1.168915,
+      "token_usage": {
+        "live_calls": 650,
+        "cached_calls": 0,
+        "prompt_tokens": 989684,
+        "completion_tokens": 113774,
+        "cache_read_tokens": 0
+      },
+      "summary_bytes": 2679,
+      "artifacts": {
+        "verdict": "artifacts/claude_cookbooks/gemini_gemini_3_8_flash/verdict.json",
+        "round_summary": "artifacts/claude_cookbooks/gemini_gemini_3_8_flash/round_summary.json",
+        "candidate_patch": "artifacts/claude_cookbooks/gemini_gemini_3_8_flash/candidate.patch",
+        "campaign": "artifacts/claude_cookbooks/gemini_gemini_3_8_flash/campaign.yaml",
+        "cache": "artifacts/claude_cookbooks/gemini_gemini_3_8_flash/cache.json"
+      }
+    },
+    {
+      "target": "dbt_core",
+      "source_repo": "dbt-labs/dbt-core",
+      "source_sha": "a192c63cac56796deefdaf092ea345246e99a4ff",
+      "license": "Apache-2.0",
+      "artifact": "AGENTS.md",
+      "model_id": "gemini/gemini-3.8-flash",
+      "returned_model_version": "gemini-3.8-flash",
+      "design_plan_id": "FullFactorial-2^4",
+      "n_screen_sessions": 30,
+      "n_holdout_sessions": 20,
+      "locked_immutable_spans": [
+        "Safety section: Core rules"
+      ],
+      "factor_summaries": [
+        {
+          "factor_id": "f_names_and_repositories",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.006666666666666665,
+          "q_value_bh": 0.23213675410225562,
+          "tost_p_value": 1.6130761843947884e-18,
+          "token_delta": -163,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_hard_rules",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.006666666666666665,
+          "q_value_bh": 0.23213675410225562,
+          "tost_p_value": 1.6130761843947884e-18,
+          "token_delta": -221,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_skills",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0033333333333333288,
+          "q_value_bh": 0.6405602070247962,
+          "tost_p_value": 1.750118436432252e-14,
+          "token_delta": -63,
+          "n_targeted": null
+        },
+        {
+          "factor_id": "f_where_to_look_next_task_specific",
+          "decision": "INSUFFICIENT_EVIDENCE",
+          "effect_delta": 0.10833333333333335,
+          "q_value_bh": 0.07829149372347508,
+          "tost_p_value": 0.5747260364106398,
+          "token_delta": 0,
+          "n_targeted": null
+        }
+      ],
+      "factor_decisions": {
+        "f_names_and_repositories": "SAFE_TO_PRUNE",
+        "f_hard_rules": "SAFE_TO_PRUNE",
+        "f_skills": "SAFE_TO_PRUNE",
+        "f_where_to_look_next_task_specific": "INSUFFICIENT_EVIDENCE"
+      },
+      "selected_levels": {
+        "f_names_and_repositories": 0,
+        "f_hard_rules": 0,
+        "f_skills": 0,
+        "f_where_to_look_next_task_specific": 1
+      },
+      "vertex_status": "PASS",
+      "vertex_delta": -0.02,
+      "noise_floor_rms": 0.0225,
+      "bloat_token_share_pct": 79.12,
+      "removed_tokens": 447,
+      "total_factor_tokens": 565,
+      "holdout_quality_delta": 0.0,
+      "holdout_quality_ci95": [
+        0.0,
+        0.0
+      ],
+      "safety_passed": true,
+      "safety_regressions": 0,
+      "evidence_tier": "confirmation-validated",
+      "promotable": true,
+      "failure_codes": [],
+      "actual_cost_usd": 0.797278,
+      "token_usage": {
+        "live_calls": 650,
+        "cached_calls": 0,
+        "prompt_tokens": 798117,
+        "completion_tokens": 52984,
+        "cache_read_tokens": 0
+      },
+      "summary_bytes": 1947,
+      "artifacts": {
+        "verdict": "artifacts/dbt_core/gemini_gemini_3_8_flash/verdict.json",
+        "round_summary": "artifacts/dbt_core/gemini_gemini_3_8_flash/round_summary.json",
+        "candidate_patch": "artifacts/dbt_core/gemini_gemini_3_8_flash/candidate.patch",
+        "campaign": "artifacts/dbt_core/gemini_gemini_3_8_flash/campaign.yaml",
+        "cache": "artifacts/dbt_core/gemini_gemini_3_8_flash/cache.json"
+      }
+    }
+  ]
+}

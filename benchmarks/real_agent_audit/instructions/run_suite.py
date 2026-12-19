@@ -188,6 +188,17 @@ def _actual_cost_from_cells(model_id: str, cells: Sequence[ReplayCellResult]) ->
     }
 
 
+def _sanitize_tool_calls(tool_calls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    cleaned: List[Dict[str, Any]] = []
+    for tc in tool_calls:
+        item = dict(tc)
+        tc_id = item.get("id")
+        if isinstance(tc_id, str) and "__thought__" in tc_id:
+            item["id"] = tc_id.split("__thought__", 1)[0]
+        cleaned.append(item)
+    return cleaned
+
+
 def _export_sanitized_cache(cells: Sequence[ReplayCellResult], out_path: Path) -> None:
     """Persist a compact, secret-free JSON cache snapshot of all replay cells for $0 offline inspection."""
     records = []
@@ -201,7 +212,7 @@ def _export_sanitized_cache(cells: Sequence[ReplayCellResult], out_path: Path) -
                 "repeat_idx": c.repeat_idx,
                 "levels": dict(c.levels),
                 "cached": c.cached,
-                "tool_calls": list(c.response.tool_calls),
+                "tool_calls": _sanitize_tool_calls(c.response.tool_calls),
                 "content": c.response.content,
                 "token_usage": dict(c.response.token_usage),
                 "returned_model_version": c.response.returned_model_version,
