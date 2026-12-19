@@ -352,7 +352,8 @@ def run_replay_matrix(
         eff_client = client
         if eff_client is None and estimate.uncached_cells > 0:
             dec = dict(campaign.decoding_config)
-            temp = float(dec.pop("temperature", 0.0))
+            raw_temp = dec.pop("temperature", 0.0)
+            temp = None if raw_temp is None else float(raw_temp)
             max_tok = dec.pop("max_tokens", dec.pop("max_output_tokens", None))
             eff_client = LiteLLMClient(model=campaign.model_id, temperature=temp, max_tokens=int(max_tok) if max_tok is not None else None, extra_kwargs=dec)
 

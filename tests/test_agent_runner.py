@@ -570,6 +570,23 @@ def test_default_litellm_client_lazy_wiring_when_client_omitted(monkeypatch, tmp
     assert res.returned_model_versions == ["claude-sonnet-4-6-20260219"]
     assert res.actual_cost_usd > 0.0
 
+    # Explicit temperature=None in decoding_config omits temperature cleanly on default LiteLLMClient
+    captured.clear()
+    camp_no_temp = _make_campaign(
+        model_id="gemini/gemini-3.5-flash-lite",
+        decoding_config={"temperature": None, "max_tokens": 256},
+    )
+    res_no_temp = run_replay_matrix(
+        camp_no_temp,
+        {"inc": {"F1": 1}},
+        [_make_checkpoint(0)],
+        cache_path=tmp_path / "litellm_no_temp.db",
+        arm_payload_builder=_simple_builder,
+    )
+    assert len(res_no_temp.cells) == 1
+    assert "temperature" not in captured
+    assert captured["max_tokens"] == 256
+
 
 def test_edge_cases_empty_grid_invalid_repeats_lazy_workspace_and_multithreaded_cancel(
     monkeypatch, tmp_path
