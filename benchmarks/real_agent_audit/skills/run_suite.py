@@ -1092,14 +1092,95 @@ def run_live_suite(
     n_sign_flip: int = 500,
     env_file: Optional[str] = None,
 ) -> Dict[str, Any]:
-    if not replay_from_cache:
-        from dotenv import load_dotenv
+    if replay_from_cache:
+        results_json_path = results_dir / "results.json"
+        committed_runs: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        if results_json_path.is_file():
+            prev = json.loads(results_json_path.read_text(encoding="utf-8"))
+            for item in prev.get("runs", []):
+                committed_runs[(item["skill"], item["model_id"])] = item
 
-        candidates = [Path(env_file)] if env_file else [REPO_ROOT / ".env"]
-        for env_path in candidates:
-            if env_path.is_file():
-                load_dotenv(env_path, override=False)
-                break
+        replayed_runs: List[Dict[str, Any]] = []
+        parity_ok = True
+        with tempfile.TemporaryDirectory(prefix="prism_suite_a_replay_") as tmp_dir:
+            scratch_root = Path(tmp_dir)
+            for model_id in models:
+                slug = _model_slug(model_id)
+                for skill_slug in skills:
+                    src_dir = results_dir / skill_slug / slug
+                    cache_json = src_dir / "response_cache.json"
+                    if not cache_json.is_file():
+                        raise AgentHarnessError.from_code(
+                            ErrorCode.SPAN_NOT_FOUND,
+                            f"Sanitized response_cache.json not found for offline replay: {cache_json}",
+                        )
+                    src_verdict = src_dir / "verdict.json"
+                    base_ref = (
+                        VerdictV1.model_validate_json(
+                            src_verdict.read_text(encoding="utf-8")
+                        ).base_commit_sha
+                        if src_verdict.is_file()
+                        else "HEAD"
+                    )
+                    res = _execute_single_audit(
+                        skill_slug=skill_slug,
+                        model_id=model_id,
+                        out_dir=scratch_root / skill_slug / slug,
+                        base_ref=base_ref,
+                        max_spend_usd=max_spend_usd,
+                        spent_so_far_usd=0.0,
+                        client=None,
+                        replay_cache_json=cache_json,
+                        cache_only=True,
+                        max_workers=max_workers,
+                        n_sign_flip=n_sign_flip,
+                        seed=42,
+                    )
+                    if res["live_cells"] != 0:
+                        raise AgentHarnessError.from_code(
+                            ErrorCode.CACHE_ERROR,
+                            f"Offline replay had {res['live_cells']} uncached cell(s) for {skill_slug} @ {model_id}.",
+                        )
+                    if (orig := committed_runs.get((skill_slug, model_id))) is not None:
+                        res["recorded_live_cost_usd"] = orig.get("actual_cost_usd", 0.0)
+                        match = (
+                            res["factor_decisions"] == orig.get("factor_decisions")
+                            and res["holdout_quality_delta"] == orig.get("holdout_quality_delta")
+                            and res["safety_regressions"] == orig.get("safety_regressions")
+                            and res["promotable"] == orig.get("promotable")
+                        )
+                        res["parity_with_committed"] = match
+                        if not match:
+                            parity_ok = False
+                    res["out_dir"] = str(src_dir.relative_to(REPO_ROOT)) if src_dir.is_relative_to(REPO_ROOT) else str(src_dir)
+                    replayed_runs.append(res)
+                    print(
+                        f"[suite-a:replay] {skill_slug} @ {model_id}: tier={res['evidence_tier']}, "
+                        f"promotable={res['promotable']}, delta={res['holdout_quality_delta']:+.4f}, "
+                        f"tok_delta={res['token_delta']} ({res['token_reduction_pct']}%), "
+                        f"cached={res['cached_cells']}/{res['total_cells']}, live=0",
+                        file=sys.stderr,
+                    )
+
+        report = {
+            "mode": "replay-from-cache",
+            "api_calls_made": 0,
+            "results_dir_untouched": True,
+            "parity_verified": parity_ok,
+            "runs": sorted(replayed_runs, key=lambda r: (r["skill"], r["model_id"])),
+        }
+        print(json.dumps(report, indent=2))
+        if not parity_ok:
+            sys.exit(1)
+        return report
+
+    from dotenv import load_dotenv
+
+    candidates = [Path(env_file)] if env_file else [REPO_ROOT / ".env"]
+    for env_path in candidates:
+        if env_path.is_file():
+            load_dotenv(env_path, override=False)
+            break
 
     results_dir.mkdir(parents=True, exist_ok=True)
     results_json_path = results_dir / "results.json"
@@ -1124,17 +1205,14 @@ def run_live_suite(
                 max_spend_usd=max_spend_usd,
                 spent_so_far_usd=cumulative_spend,
                 client=None,
-                replay_cache_json=cache_json if (replay_from_cache or cache_json.is_file()) else None,
-                cache_only=replay_from_cache,
+                replay_cache_json=cache_json if cache_json.is_file() else None,
+                cache_only=False,
                 max_workers=max_workers,
                 n_sign_flip=n_sign_flip,
                 seed=42,
             )
             cumulative_spend += float(res["actual_cost_usd"])
-            if replay_from_cache and prev_cost > 0.0 and float(res["actual_cost_usd"]) == 0.0:
-                res["recorded_live_cost_usd"] = prev_cost
-            else:
-                res["actual_cost_usd"] = round(prev_cost + float(res["actual_cost_usd"]), 6)
+            res["actual_cost_usd"] = round(prev_cost + float(res["actual_cost_usd"]), 6)
             existing_runs[(skill_slug, model_id)] = res
             print(
                 f"[suite-a] {skill_slug} @ {model_id}: tier={res['evidence_tier']}, "
