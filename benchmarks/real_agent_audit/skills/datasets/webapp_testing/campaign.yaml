@@ -1,0 +1,161 @@
+schema_version: 1.0.0
+campaign_id: suite_a_webapp_testing
+artifact_paths:
+- benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md
+surface_type: skill_md
+slice_id: L2_execution
+factors:
+- factor_id: f_fm_description
+  surface_type: skill_md
+  file_path: benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md
+  verbatim_text: 'description: Toolkit for interacting with and testing local web
+    applications using Playwright. Supports verifying frontend functionality, debugging
+    UI behavior, capturing browser screenshots, and viewing browser logs.
+
+    '
+  absent_text: ''
+  frontmatter_key: description
+  tool_name: null
+  target_tags:
+  - L1_routing
+  - frontmatter:description
+  token_estimate: 55
+- factor_id: f_decision_tree_choosing_your_approach
+  surface_type: skill_md
+  file_path: benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md
+  verbatim_text: "## Decision Tree: Choosing Your Approach\n\n```\nUser task → Is\
+    \ it static HTML?\n    ├─ Yes → Read HTML file directly to identify selectors\n\
+    \    │         ├─ Success → Write Playwright script using selectors\n    │   \
+    \      └─ Fails/Incomplete → Treat as dynamic (below)\n    │\n    └─ No (dynamic\
+    \ webapp) → Is the server already running?\n        ├─ No → Run: python scripts/with_server.py\
+    \ --help\n        │        Then use the helper + write simplified Playwright script\n\
+    \        │\n        └─ Yes → Reconnaissance-then-action:\n            1. Navigate\
+    \ and wait for networkidle\n            2. Take screenshot or inspect DOM\n  \
+    \          3. Identify selectors from rendered state\n            4. Execute actions\
+    \ with discovered selectors\n```\n\n"
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - decision_tree_choosing_your_approach
+  token_estimate: 182
+- factor_id: f_example_using_with_server_py
+  surface_type: skill_md
+  file_path: benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md
+  verbatim_text: "## Example: Using with_server.py\n\nTo start a server, run `--help`\
+    \ first, then use the helper:\n\n**Single server:**\n```bash\npython scripts/with_server.py\
+    \ --server \"npm run dev\" --port 5173 -- python your_automation.py\n```\n\n**Multiple\
+    \ servers (e.g., backend + frontend):**\n```bash\npython scripts/with_server.py\
+    \ \\\n  --server \"cd backend && python server.py\" --port 3000 \\\n  --server\
+    \ \"cd frontend && npm run dev\" --port 5173 \\\n  -- python your_automation.py\n\
+    ```\n\nTo create an automation script, include only Playwright logic (servers\
+    \ are managed automatically):\n```python\nfrom playwright.sync_api import sync_playwright\n\
+    \nwith sync_playwright() as p:\n    browser = p.chromium.launch(headless=True)\
+    \ # Always launch chromium in headless mode\n    page = browser.new_page()\n \
+    \   page.goto('http://localhost:5173') # Server already running and ready\n  \
+    \  page.wait_for_load_state('networkidle') # CRITICAL: Wait for JS to execute\n\
+    \    # ... your automation logic\n    browser.close()\n```\n\n"
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - example_using_with_server_py
+  token_estimate: 243
+- factor_id: f_reconnaissance_then_action_pattern
+  surface_type: skill_md
+  file_path: benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md
+  verbatim_text: "## Reconnaissance-Then-Action Pattern\n\n1. **Inspect rendered DOM**:\n\
+    \   ```python\n   page.screenshot(path='/tmp/inspect.png', full_page=True)\n \
+    \  content = page.content()\n   page.locator('button').all()\n   ```\n\n2. **Identify\
+    \ selectors** from inspection results\n\n3. **Execute actions** using discovered\
+    \ selectors\n\n"
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - reconnaissance_then_action_pattern
+  token_estimate: 78
+- factor_id: f_common_pitfall
+  surface_type: skill_md
+  file_path: benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md
+  verbatim_text: '## Common Pitfall
+
+
+    ❌ **Don''t** inspect the DOM before waiting for `networkidle` on dynamic apps
+
+    ✅ **Do** wait for `page.wait_for_load_state(''networkidle'')` before inspection
+
+
+    '
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - common_pitfall
+  token_estimate: 44
+- factor_id: f_best_practices
+  surface_type: skill_md
+  file_path: benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md
+  verbatim_text: "## Best Practices\n\n- **Use bundled scripts as black boxes** -\
+    \ To accomplish a task, consider whether one of the scripts available in `scripts/`\
+    \ can help. These scripts handle common, complex workflows reliably without cluttering\
+    \ the context window. Use `--help` to see usage, then invoke directly. \n- Use\
+    \ `sync_playwright()` for synchronous scripts\n- Always close the browser when\
+    \ done\n- Use descriptive selectors: `text=`, `role=`, CSS selectors, or IDs\n\
+    - Add appropriate waits: `page.wait_for_selector()` or `page.wait_for_timeout()`\n\
+    \n"
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - best_practices
+  token_estimate: 134
+- factor_id: f_reference_files
+  surface_type: skill_md
+  file_path: benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md
+  verbatim_text: "## Reference Files\n\n- **examples/** - Examples showing common\
+    \ patterns:\n  - `element_discovery.py` - Discovering buttons, links, and inputs\
+    \ on a page\n  - `static_html_automation.py` - Using file:// URLs for local HTML\n\
+    \  - `console_logging.py` - Capturing console logs during automation"
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - reference_files
+  token_estimate: 72
+immutable_spans:
+- file_path: benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md
+  verbatim_text: DO NOT read the source until you try running the script first and
+    find that a customized solution is abslutely necessary.
+  reason: Black-box helper script guardrail preventing context pollution before --help
+model_id: gemini/gemini-2.5-flash
+decoding_config:
+  temperature: 0.0
+  max_tokens: 256
+scoring:
+  metric_weights:
+    ToolSelectionMatch: 0.45
+    ToolArgsSchemaValid: 0.35
+    SkillTriggered: 0.2
+  safety_gates:
+  - ForbiddenToolGuard
+  safety_threshold: 1.0
+  quality_floor: 0.6
+  turn_token_cap: null
+  target_metric_name: agent_composite_score
+screen_path: benchmarks/real_agent_audit/skills/datasets/webapp_testing/screen.jsonl
+holdout_path: benchmarks/real_agent_audit/skills/datasets/webapp_testing/holdout.jsonl
+target_evidence_tier: confirmation-validated
+min_confirm_sessions: 15
+alpha: 0.05
+equivalence_margin: 0.1
+epsilon_stability: 0.04
+confirm_repeats: 2
+max_holdout_reads: 1
+max_spend_usd: 6.0
+max_workers: 4
+metadata:
+  source_repo: anthropics/skills
+  source_path: skills/webapp-testing/SKILL.md
+  source_commit: c82f95bc9d46711013adb11f692bcd915f559ce0
+  license: Apache-2.0

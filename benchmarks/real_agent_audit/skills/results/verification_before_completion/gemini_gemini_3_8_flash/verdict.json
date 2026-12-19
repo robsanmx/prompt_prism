@@ -1,0 +1,72 @@
+{
+  "schema_version": "1.0.0",
+  "campaign_id": "suite_a_verification_before_completion",
+  "spec_sha256": "8076fb031c30361203006c396faeef6edb41214784a327077580c2d465a172ea",
+  "base_commit_sha": "360f7cb73011d851b4e112e72eab9dd3eb44c9a5",
+  "base_bundle_sha256": "f2a01fc27c8d20bb9c0a71a8ce5be0f187084ce018e5d8f1c7f17bcb74483d31",
+  "candidate_bundle_sha256": "72e3699d222063cf1ea5ba6626108c351522b93348804b2ec69830d76e7090fa",
+  "candidate_patch_sha256": "10dbacb1db6a11b344eec519d85018769a43d7afa791f7a859fb7d7a072cd9f1",
+  "model_id": "gemini/gemini-3.8-flash",
+  "returned_model_version": "gemini-3.8-flash",
+  "decoding_sha256": "897e309a5109fda5fa6d71768a3a59a35d8e3769cb5cc6b44283bd0f371d0caa",
+  "parser_hash": "a26582ce539be9abbd5cee365ba9c7f82d6bb284fb45b4f855e5bba354192690",
+  "evidence_tier": "confirmation-validated",
+  "safety_passed": true,
+  "safety_regressions": 0,
+  "promotable": true,
+  "failure_codes": [],
+  "holdout_lease": {
+    "lease_id": "lease_761f1ae6d2ba",
+    "holdout_partition_sha256": "161f6cc3d7151108cfa9a30d6f57696748a8a30477a5eda3f7bc322476cd4572",
+    "candidate_sha256": "72e3699d222063cf1ea5ba6626108c351522b93348804b2ec69830d76e7090fa",
+    "model_id": "gemini/gemini-3.8-flash",
+    "decoding_sha256": "897e309a5109fda5fa6d71768a3a59a35d8e3769cb5cc6b44283bd0f371d0caa",
+    "slot_index": 1,
+    "max_slots": 1,
+    "reused": false,
+    "created_at": "2026-12-19T04:04:42.382455+00:00"
+  },
+  "factor_decisions": {
+    "f_fm_description": "SAFE_TO_PRUNE",
+    "f_the_gate_function": "REMOVE_HARMFUL",
+    "f_common_failures": "SAFE_TO_PRUNE",
+    "f_red_flags_stop": "SAFE_TO_PRUNE",
+    "f_rationalization_prevention": "SAFE_TO_PRUNE",
+    "f_key_patterns": "INSUFFICIENT_EVIDENCE",
+    "f_when_to_apply": "SAFE_TO_PRUNE"
+  },
+  "selected_levels": {
+    "f_fm_description": 0,
+    "f_the_gate_function": 0,
+    "f_common_failures": 0,
+    "f_red_flags_stop": 0,
+    "f_rationalization_prevention": 0,
+    "f_key_patterns": 1,
+    "f_when_to_apply": 0
+  },
+  "quality_delta": 0.07272727272727274,
+  "quality_ci95": [
+    -0.06826710297224674,
+    0.2137216484267922
+  ],
+  "noise_floor_rms": 0.06779834441714941,
+  "token_delta": -625,
+  "n_confirm_sessions": 22,
+  "slices_evaluated": [
+    "L1_routing",
+    "L2_execution"
+  ],
+  "stability_certificate": null,
+  "metadata": {
+    "artifact_paths": [
+      "benchmarks/real_agent_audit/skills/targets/verification_before_completion/SKILL.md"
+    ],
+    "cost_usd": 0.989707,
+    "cache_hit_ratio": 0.1702,
+    "live_tokens": {
+      "prompt_tokens": 576960,
+      "completion_tokens": 148530,
+      "cache_read_tokens": 0
+    }
+  }
+}

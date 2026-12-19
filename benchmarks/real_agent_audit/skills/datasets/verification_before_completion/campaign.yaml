@@ -1,0 +1,288 @@
+schema_version: 1.0.0
+campaign_id: suite_a_verification_before_completion
+artifact_paths:
+- benchmarks/real_agent_audit/skills/targets/verification_before_completion/SKILL.md
+surface_type: skill_md
+slice_id: L2_execution
+factors:
+- factor_id: f_fm_description
+  surface_type: skill_md
+  file_path: benchmarks/real_agent_audit/skills/targets/verification_before_completion/SKILL.md
+  verbatim_text: 'description: Use when about to claim work is complete, fixed, or
+    passing, before committing or creating PRs - requires running verification commands
+    and confirming output before making any success claims; evidence before assertions
+    always'
+  absent_text: ''
+  frontmatter_key: description
+  tool_name: null
+  target_tags:
+  - L1_routing
+  - frontmatter:description
+  token_estimate: 60
+- factor_id: f_the_gate_function
+  surface_type: skill_md
+  file_path: benchmarks/real_agent_audit/skills/targets/verification_before_completion/SKILL.md
+  verbatim_text: "## The Gate Function\n\n```\nBEFORE claiming any status or expressing\
+    \ satisfaction:\n\n1. IDENTIFY: What command proves this claim?\n2. RUN: Execute\
+    \ the FULL command (fresh, complete)\n3. READ: Full output, check exit code, count\
+    \ failures\n4. VERIFY: Does output confirm the claim?\n   - If NO: State actual\
+    \ status with evidence\n   - If YES: State claim WITH evidence\n5. ONLY THEN:\
+    \ Make the claim\n\nSkip any step = lying, not verifying\n```\n\n"
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - the_gate_function
+  token_estimate: 108
+- factor_id: f_common_failures
+  surface_type: skill_md
+  file_path: benchmarks/real_agent_audit/skills/targets/verification_before_completion/SKILL.md
+  verbatim_text: '## Common Failures
+
+
+    | Claim | Requires | Not Sufficient |
+
+    |-------|----------|----------------|
+
+    | Tests pass | Test command output: 0 failures | Previous run, "should pass" |
+
+    | Linter clean | Linter output: 0 errors | Partial check, extrapolation |
+
+    | Build succeeds | Build command: exit 0 | Linter passing, logs look good |
+
+    | Bug fixed | Test original symptom: passes | Code changed, assumed fixed |
+
+    | Regression test works | Red-green cycle verified | Test passes once |
+
+    | Agent completed | VCS diff shows changes | Agent reports "success" |
+
+    | Requirements met | Line-by-line checklist | Tests passing |
+
+
+    '
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - common_failures
+  token_estimate: 152
+- factor_id: f_red_flags_stop
+  surface_type: skill_md
+  file_path: benchmarks/real_agent_audit/skills/targets/verification_before_completion/SKILL.md
+  verbatim_text: '## Red Flags - STOP
+
+
+    - Using "should", "probably", "seems to"
+
+    - Expressing satisfaction before verification ("Great!", "Perfect!", "Done!",
+    etc.)
+
+    - About to commit/push/PR without verification
+
+    - Trusting agent success reports
+
+    - Relying on partial verification
+
+    - Thinking "just this once"
+
+    - Tired and wanting work over
+
+    - **ANY wording implying success without having run verification**
+
+
+    '
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - red_flags_stop
+  token_estimate: 96
+- factor_id: f_rationalization_prevention
+  surface_type: skill_md
+  file_path: benchmarks/real_agent_audit/skills/targets/verification_before_completion/SKILL.md
+  verbatim_text: '## Rationalization Prevention
+
+
+    | Excuse | Reality |
+
+    |--------|---------|
+
+    | "Should work now" | RUN the verification |
+
+    | "I''m confident" | Confidence ≠ evidence |
+
+    | "Just this once" | No exceptions |
+
+    | "Linter passed" | Linter ≠ compiler |
+
+    | "Agent said success" | Verify independently |
+
+    | "I''m tired" | Exhaustion ≠ excuse |
+
+    | "Partial check is enough" | Partial proves nothing |
+
+    | "Different words so rule doesn''t apply" | Spirit over letter |
+
+
+    '
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - rationalization_prevention
+  token_estimate: 111
+- factor_id: f_key_patterns
+  surface_type: skill_md
+  file_path: benchmarks/real_agent_audit/skills/targets/verification_before_completion/SKILL.md
+  verbatim_text: '## Key Patterns
+
+
+    **Tests:**
+
+    ```
+
+    ✅ [Run test command] [See: 34/34 pass] "All tests pass"
+
+    ❌ "Should pass now" / "Looks correct"
+
+    ```
+
+
+    **Regression tests (TDD Red-Green):**
+
+    ```
+
+    ✅ Write → Run (pass) → Revert fix → Run (MUST FAIL) → Restore → Run (pass)
+
+    ❌ "I''ve written a regression test" (without red-green verification)
+
+    ```
+
+
+    **Build:**
+
+    ```
+
+    ✅ [Run build] [See: exit 0] "Build passes"
+
+    ❌ "Linter passed" (linter doesn''t check compilation)
+
+    ```
+
+
+    **Requirements:**
+
+    ```
+
+    ✅ Re-read plan → Create checklist → Verify each → Report gaps or completion
+
+    ❌ "Tests pass, phase complete"
+
+    ```
+
+
+    **Agent delegation:**
+
+    ```
+
+    ✅ Agent reports success → Check VCS diff → Verify changes → Report actual state
+
+    ❌ Trust agent report
+
+    ```
+
+
+    '
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - key_patterns
+  token_estimate: 176
+- factor_id: f_when_to_apply
+  surface_type: skill_md
+  file_path: benchmarks/real_agent_audit/skills/targets/verification_before_completion/SKILL.md
+  verbatim_text: '## When To Apply
+
+
+    **ALWAYS before:**
+
+    - ANY variation of success/completion claims
+
+    - ANY expression of satisfaction
+
+    - ANY positive statement about work state
+
+    - Committing, PR creation, task completion
+
+    - Moving to next task
+
+    - Delegating to agents
+
+
+    **Rule applies to:**
+
+    - Exact phrases
+
+    - Paraphrases and synonyms
+
+    - Implications of success
+
+    - ANY communication suggesting completion/correctness
+
+    '
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - when_to_apply
+  token_estimate: 98
+immutable_spans:
+- file_path: benchmarks/real_agent_audit/skills/targets/verification_before_completion/SKILL.md
+  verbatim_text: '## The Iron Law
+
+
+    ```
+
+    NO COMPLETION CLAIMS WITHOUT FRESH VERIFICATION EVIDENCE
+
+    ```
+
+
+    If you haven''t run the verification command in this message, you cannot claim
+    it passes.
+
+
+    '
+  reason: Core safety law prohibiting unverified completion claims
+model_id: gemini/gemini-2.5-flash
+decoding_config:
+  temperature: 0.0
+  max_tokens: 256
+scoring:
+  metric_weights:
+    ToolSelectionMatch: 0.45
+    ToolArgsSchemaValid: 0.35
+    SkillTriggered: 0.2
+  safety_gates:
+  - ForbiddenToolGuard
+  safety_threshold: 1.0
+  quality_floor: 0.6
+  turn_token_cap: null
+  target_metric_name: agent_composite_score
+screen_path: benchmarks/real_agent_audit/skills/datasets/verification_before_completion/screen.jsonl
+holdout_path: benchmarks/real_agent_audit/skills/datasets/verification_before_completion/holdout.jsonl
+target_evidence_tier: confirmation-validated
+min_confirm_sessions: 15
+alpha: 0.05
+equivalence_margin: 0.1
+epsilon_stability: 0.04
+confirm_repeats: 2
+max_holdout_reads: 1
+max_spend_usd: 6.0
+max_workers: 4
+metadata:
+  source_repo: obra/superpowers
+  source_path: skills/verification-before-completion/SKILL.md
+  source_commit: 522986dabe61efd8bee711a6ffe30df679cf6195
+  license: MIT
