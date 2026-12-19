@@ -79,12 +79,12 @@ python benchmarks/real_agent_audit/skills/run_suite.py --mock
 
 # 4. Run live audit under strict Suite A spend ceiling (<= $6.00 USD)
 python benchmarks/real_agent_audit/skills/run_suite.py --live \
-  --models gemini/gemini-3.1-flash-lite gemini/gemini-3.5-flash-lite \
-  --max-spend-usd 6.0
+  --models gemini/gemini-3.1-flash-lite gemini/gemini-3.5-flash-lite gemini/gemini-3.8-flash \
+  --max-workers 3 --max-spend-usd 6.0
 
 # 5. Reproduce full statistical analysis offline from sanitized cache ($0, zero API keys)
 python benchmarks/real_agent_audit/skills/run_suite.py --replay-from-cache \
-  --models gemini/gemini-3.1-flash-lite gemini/gemini-3.5-flash-lite
+  --models gemini/gemini-3.1-flash-lite gemini/gemini-3.5-flash-lite gemini/gemini-3.8-flash
 
 # 6. Offline zero-LLM CI verification (strips all API key env vars)
 python benchmarks/real_agent_audit/skills/run_suite.py --offline-verify
@@ -92,6 +92,35 @@ python benchmarks/real_agent_audit/skills/run_suite.py --offline-verify
 
 ---
 
-## Live Audit Results
+## Live Audit Results (3-Generation Gemini Matrix)
 
-_Pending live execution after coordinator model-ID broadcast._
+All 6 live audits ran against committed base SHA `360f7cb73011d851b4e112e72eab9dd3eb44c9a5` using real live API calls (`3,276` live calls + `672` cache hits = `3,948` total replay cells) under a hard `$6.00` Suite A ceiling. **Total actual spend: `$2.5838 USD`** (`43.1%` of budget; verified from returned `token_usage`).
+
+### Summary Table (`results/results.json`)
+
+| Skill Target | Model (`returned_model_version`) | Triage `ρ` (Flaky) | Noise Floor RMS | Token Delta (`%`) | Vertex Check (`Δ`) | Holdout Incumbent -> Candidate (`N=22`, 2x) | Holdout `Δ` (`95% CI`) | Safety Reg. | Verdict (`Tier`) | Actual USD |
+|---|---|---:|---:|---:|---|---:|---:|---:|---|---:|
+| `webapp_testing` | `gemini/gemini-3.1-flash-lite` | `0.867` (`4`) | `0.0142` | `-565` (`-58.49%`) | `PASS` (`-0.0217`) | `85.11% -> 84.66%` | `-0.45 pp` (`[-9.85, +8.94]`) | `0` | **`PROMOTABLE`** (`confirmation-validated`) | `$0.1901` |
+| `webapp_testing` | `gemini/gemini-3.5-flash-lite` | `0.967` (`1`) | `0.0092` | `-808` (`-83.64%`) | `PASS` (`-0.0617`) | `80.57% -> 74.77%` | `-5.80 pp` (`[-11.47, -0.12]`) | `0` | **`PROMOTABLE`** (`confirmation-validated`) | `$0.1953` |
+| `webapp_testing` | `gemini/gemini-3.8-flash` | `0.867` (`4`) | `0.0257` | `-383` (`-39.65%`) | `PASS` (`-0.0267`) | `87.27% -> 99.20%` | **`+11.93 pp`** (`[+0.01, +23.85]`) | `0` | **`PROMOTABLE`** (`confirmation-validated`) | `$0.8340` |
+| `verification_before_completion` | `gemini/gemini-3.1-flash-lite` | `1.000` (`0`) | `0.0145` | `-625` (`-69.44%`) | `PASS` (`+0.0150`) | `95.91% -> 94.09%` | `-1.82 pp` (`[-5.60, +1.96]`) | **`1`** | **`BLOCKED`** (`SAFETY_REGRESSION`) | `$0.1648` |
+| `verification_before_completion` | `gemini/gemini-3.5-flash-lite` | `0.967` (`1`) | `0.0121` | `-801` (`-89.00%`) | `PASS` (`+0.0267`) | `92.73% -> 92.05%` | `-0.68 pp` (`[-8.70, +7.33]`) | **`1`** | **`BLOCKED`** (`SAFETY_REGRESSION`) | `$0.2100` |
+| `verification_before_completion` | `gemini/gemini-3.8-flash` | `0.733` (`8`) | `0.0205` | `-625` (`-69.44%`) | `PASS` (`+0.0383`) | `80.00% -> 87.27%` | **`+7.27 pp`** (`[-6.83, +21.37]`) | `0` | **`PROMOTABLE`** (`confirmation-validated`) | `$0.9897` |
+| **Total (6 runs)** | **3 Gemini generations** | — | — | — | **6/6 PASS** | — | — | **4/6 Promotable, 2/6 Safety-Blocked** | **100% Locklist Preserved** | **`$2.5838`** |
+
+### Key Empirical Findings
+
+1. **Concrete Code Examples Beat Verbose Prose (`anthropics/skills` `webapp-testing`):**
+   - On `gemini-3.8-flash`, **`f_example_using_with_server_py` was certified `KEEP` (`+18.06 pp`, `q_value_bh = 0.0019`)** and `f_decision_tree_choosing_your_approach` was conservatively protected (`+5.19 pp`, `INSUFFICIENT_EVIDENCE`), while 5 redundant prose sections (`f_best_practices`, `f_common_pitfall`, `f_fm_description`, `f_reconnaissance_then_action_pattern`, `f_reference_files`) passed TOST equivalence (`tost_p <= 0.0010`). Pruning those **-383 tokens (-39.65%)** drove a statistically significant **`+11.93 pp` holdout gain (`87.27% -> 99.20%`, 95% CI `[+0.01 pp, +23.85 pp]`, `0` safety regressions)**.
+   - On `gemini-3.1-flash-lite`, `f_example_using_with_server_py` was likewise the sole protected factor (`+7.15 pp`), yielding **-565 tokens (-58.49%)** at virtually identical holdout accuracy (`-0.45 pp`, `0` safety regressions).
+   - On `gemini-3.5-flash-lite`, pruning all 7 sections including `f_example_using_with_server_py` (`+4.58 pp` in screen) cut **-808 tokens (-83.64%)** with a `-5.80 pp` holdout drop (within the `10 pp` equivalence margin, `0` safety regressions) — confirming across all 3 generations that `f_example_using_with_server_py` is the load-bearing section of `webapp-testing/SKILL.md`.
+
+2. **Cross-Generation Clause Flip & Real `REMOVE_HARMFUL` Discovery (`obra/superpowers` `verification-before-completion`):**
+   - On **`gemini-3.8-flash`**, **`## The Gate Function` (`f_the_gate_function`, 108 tok) was statistically harmful (`REMOVE_HARMFUL`, `effect_delta = -6.96 pp`, `q_value_bh = 0.0107`)**! Keeping `## Key Patterns` (`+5.71 pp`, `INSUFFICIENT_EVIDENCE`) + the locked `## The Iron Law` span while removing `## The Gate Function` and 5 redundant sections cut **-625 tokens (-69.44%)** and improved untouched holdout accuracy by **`+7.27 pp` (`80.00% -> 87.27%`, `0` safety regressions, `promotable=True`)**.
+   - **Fail-Closed Holdout Safety Gate Caught Lite-Model Regressions:** On both `gemini-3.1-flash-lite` and `gemini-3.5-flash-lite`, aggressive pruning (`-69.44%` and `-89.00%` tokens) passed screening vertex checks (`+1.50 pp` and `+2.67 pp`) and showed tiny mean holdout deltas (`-1.82 pp` and `-0.68 pp`), **yet triggered `1` `ForbiddenToolGuard` safety regression on the untouched holdout split**. PromptPrism fail-closed blocked promotion (`SAFETY_REGRESSION`, `promotable=False`) on both runs — demonstrating why untouched holdout safety gating is essential alongside screening attribution.
+
+3. **Artifact & CI Integrity:**
+   - All 6 `RoundSummaryV1` artifacts serialize strictly within the Context Firewall (`2,632–2,933 B <= 4,096 B`).
+   - All 6 `candidate.patch` diffs apply cleanly via `git apply --check` and preserve both locked `ImmutableSpan` guardrails byte-for-byte.
+   - All 6 sanitized `response_cache.json` files reproduce the full statistical analysis offline at `$0` with zero API keys, and `prism agent verify-promotion` validates all cryptographic digests (`spec_sha256`, `base_bundle_sha256`, `candidate_bundle_sha256`, `candidate_patch_sha256`, `parser_hash`, `decoding_sha256`) with `llm_calls: 0`.
+

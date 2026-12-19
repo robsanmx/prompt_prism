@@ -1095,14 +1095,7 @@ def run_live_suite(
     if not replay_from_cache:
         from dotenv import load_dotenv
 
-        candidates = (
-            [Path(env_file)]
-            if env_file
-            else [
-                REPO_ROOT / ".env",
-                Path("/Users/roberto/proyectods/prompt_prism/.env"),
-            ]
-        )
+        candidates = [Path(env_file)] if env_file else [REPO_ROOT / ".env"]
         for env_path in candidates:
             if env_path.is_file():
                 load_dotenv(env_path, override=False)

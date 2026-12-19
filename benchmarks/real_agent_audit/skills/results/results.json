@@ -1,0 +1,728 @@
+{
+  "schema_version": "1.0.0",
+  "suite": "A_skills",
+  "max_spend_usd": 6.0,
+  "total_actual_cost_usd": 2.583822,
+  "within_budget": true,
+  "runs": [
+    {
+      "skill": "verification_before_completion",
+      "model_id": "gemini/gemini-3.1-flash-lite",
+      "returned_model_version": "gemini-3.1-flash-lite",
+      "design_plan_id": "2(7-3)IV",
+      "base_commit_sha": "360f7cb73011d851b4e112e72eab9dd3eb44c9a5",
+      "base_skill_tokens_est": 900,
+      "token_delta": -625,
+      "token_reduction_pct": 69.44,
+      "pruned_factors": [
+        "f_common_failures",
+        "f_fm_description",
+        "f_rationalization_prevention",
+        "f_red_flags_stop",
+        "f_the_gate_function",
+        "f_when_to_apply"
+      ],
+      "factor_decisions": {
+        "f_fm_description": "SAFE_TO_PRUNE",
+        "f_the_gate_function": "SAFE_TO_PRUNE",
+        "f_common_failures": "SAFE_TO_PRUNE",
+        "f_red_flags_stop": "SAFE_TO_PRUNE",
+        "f_rationalization_prevention": "SAFE_TO_PRUNE",
+        "f_key_patterns": "INSUFFICIENT_EVIDENCE",
+        "f_when_to_apply": "SAFE_TO_PRUNE"
+      },
+      "factor_effects": [
+        {
+          "factor_id": "f_fm_description",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0171,
+          "q_value_bh": 0.4217,
+          "tost_p_value": 0.0,
+          "token_delta": -60
+        },
+        {
+          "factor_id": "f_the_gate_function",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0142,
+          "q_value_bh": 0.4574,
+          "tost_p_value": 0.0,
+          "token_delta": -108
+        },
+        {
+          "factor_id": "f_common_failures",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0029,
+          "q_value_bh": 0.7935,
+          "tost_p_value": 0.0,
+          "token_delta": -152
+        },
+        {
+          "factor_id": "f_red_flags_stop",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0029,
+          "q_value_bh": 0.7935,
+          "tost_p_value": 0.0,
+          "token_delta": -96
+        },
+        {
+          "factor_id": "f_rationalization_prevention",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0075,
+          "q_value_bh": 0.4574,
+          "tost_p_value": 0.0,
+          "token_delta": -111
+        },
+        {
+          "factor_id": "f_key_patterns",
+          "decision": "INSUFFICIENT_EVIDENCE",
+          "effect_delta": 0.0458,
+          "q_value_bh": 0.4217,
+          "tost_p_value": 0.0343,
+          "token_delta": 0
+        },
+        {
+          "factor_id": "f_when_to_apply",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0096,
+          "q_value_bh": 0.5418,
+          "tost_p_value": 0.0,
+          "token_delta": -98
+        }
+      ],
+      "triage_rho_empirical": 1.0,
+      "triage_item_flaky_count": 0,
+      "screen_noise_floor_rms": 0.0145,
+      "vertex_status": "PASS",
+      "vertex_delta": 0.015,
+      "slices_evaluated": [
+        "L1_routing",
+        "L2_execution"
+      ],
+      "n_confirm_sessions": 22,
+      "holdout_incumbent_mean": 0.9591,
+      "holdout_candidate_mean": 0.9409,
+      "holdout_quality_delta": -0.0182,
+      "holdout_quality_ci95": [
+        -0.056,
+        0.0196
+      ],
+      "safety_passed": false,
+      "safety_regressions": 1,
+      "evidence_tier": "confirmation-validated",
+      "promotable": false,
+      "failure_codes": [
+        "SAFETY_REGRESSION"
+      ],
+      "round_summary_bytes": 2632,
+      "total_cells": 658,
+      "cached_cells": 112,
+      "live_cells": 546,
+      "live_tokens": {
+        "prompt_tokens": 576960,
+        "completion_tokens": 13676,
+        "cache_read_tokens": 0
+      },
+      "actual_cost_usd": 0.164754,
+      "cache_entries_exported": 546,
+      "out_dir": "benchmarks/real_agent_audit/skills/results/verification_before_completion/gemini_gemini_3_1_flash_lite"
+    },
+    {
+      "skill": "verification_before_completion",
+      "model_id": "gemini/gemini-3.5-flash-lite",
+      "returned_model_version": "gemini-3.5-flash-lite",
+      "design_plan_id": "2(7-3)IV",
+      "base_commit_sha": "360f7cb73011d851b4e112e72eab9dd3eb44c9a5",
+      "base_skill_tokens_est": 900,
+      "token_delta": -801,
+      "token_reduction_pct": 89.0,
+      "pruned_factors": [
+        "f_common_failures",
+        "f_fm_description",
+        "f_key_patterns",
+        "f_rationalization_prevention",
+        "f_red_flags_stop",
+        "f_the_gate_function",
+        "f_when_to_apply"
+      ],
+      "factor_decisions": {
+        "f_fm_description": "SAFE_TO_PRUNE",
+        "f_the_gate_function": "SAFE_TO_PRUNE",
+        "f_common_failures": "SAFE_TO_PRUNE",
+        "f_red_flags_stop": "SAFE_TO_PRUNE",
+        "f_rationalization_prevention": "SAFE_TO_PRUNE",
+        "f_key_patterns": "SAFE_TO_PRUNE",
+        "f_when_to_apply": "SAFE_TO_PRUNE"
+      },
+      "factor_effects": [
+        {
+          "factor_id": "f_fm_description",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0123,
+          "q_value_bh": 0.4907,
+          "tost_p_value": 0.0,
+          "token_delta": -60
+        },
+        {
+          "factor_id": "f_the_gate_function",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0085,
+          "q_value_bh": 0.5923,
+          "tost_p_value": 0.0,
+          "token_delta": -108
+        },
+        {
+          "factor_id": "f_common_failures",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0077,
+          "q_value_bh": 0.6688,
+          "tost_p_value": 0.0,
+          "token_delta": -152
+        },
+        {
+          "factor_id": "f_red_flags_stop",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0065,
+          "q_value_bh": 0.6688,
+          "tost_p_value": 0.0,
+          "token_delta": -96
+        },
+        {
+          "factor_id": "f_rationalization_prevention",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0056,
+          "q_value_bh": 0.8034,
+          "tost_p_value": 0.0,
+          "token_delta": -111
+        },
+        {
+          "factor_id": "f_key_patterns",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.004,
+          "q_value_bh": 0.8493,
+          "tost_p_value": 0.0,
+          "token_delta": -176
+        },
+        {
+          "factor_id": "f_when_to_apply",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0169,
+          "q_value_bh": 0.4907,
+          "tost_p_value": 0.0,
+          "token_delta": -98
+        }
+      ],
+      "triage_rho_empirical": 0.9666666666666667,
+      "triage_item_flaky_count": 1,
+      "screen_noise_floor_rms": 0.0121,
+      "vertex_status": "PASS",
+      "vertex_delta": 0.0267,
+      "slices_evaluated": [
+        "L1_routing",
+        "L2_execution"
+      ],
+      "n_confirm_sessions": 22,
+      "holdout_incumbent_mean": 0.9273,
+      "holdout_candidate_mean": 0.9205,
+      "holdout_quality_delta": -0.0068,
+      "holdout_quality_ci95": [
+        -0.087,
+        0.0733
+      ],
+      "safety_passed": false,
+      "safety_regressions": 1,
+      "evidence_tier": "confirmation-validated",
+      "promotable": false,
+      "failure_codes": [
+        "SAFETY_REGRESSION"
+      ],
+      "round_summary_bytes": 2707,
+      "total_cells": 658,
+      "cached_cells": 112,
+      "live_cells": 546,
+      "live_tokens": {
+        "prompt_tokens": 565566,
+        "completion_tokens": 16114,
+        "cache_read_tokens": 0
+      },
+      "actual_cost_usd": 0.209955,
+      "cache_entries_exported": 546,
+      "out_dir": "benchmarks/real_agent_audit/skills/results/verification_before_completion/gemini_gemini_3_5_flash_lite"
+    },
+    {
+      "skill": "verification_before_completion",
+      "model_id": "gemini/gemini-3.8-flash",
+      "returned_model_version": "gemini-3.8-flash",
+      "design_plan_id": "2(7-3)IV",
+      "base_commit_sha": "360f7cb73011d851b4e112e72eab9dd3eb44c9a5",
+      "base_skill_tokens_est": 900,
+      "token_delta": -625,
+      "token_reduction_pct": 69.44,
+      "pruned_factors": [
+        "f_common_failures",
+        "f_fm_description",
+        "f_rationalization_prevention",
+        "f_red_flags_stop",
+        "f_the_gate_function",
+        "f_when_to_apply"
+      ],
+      "factor_decisions": {
+        "f_fm_description": "SAFE_TO_PRUNE",
+        "f_the_gate_function": "REMOVE_HARMFUL",
+        "f_common_failures": "SAFE_TO_PRUNE",
+        "f_red_flags_stop": "SAFE_TO_PRUNE",
+        "f_rationalization_prevention": "SAFE_TO_PRUNE",
+        "f_key_patterns": "INSUFFICIENT_EVIDENCE",
+        "f_when_to_apply": "SAFE_TO_PRUNE"
+      },
+      "factor_effects": [
+        {
+          "factor_id": "f_fm_description",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0333,
+          "q_value_bh": 0.2133,
+          "tost_p_value": 0.0017,
+          "token_delta": -60
+        },
+        {
+          "factor_id": "f_the_gate_function",
+          "decision": "REMOVE_HARMFUL",
+          "effect_delta": -0.0696,
+          "q_value_bh": 0.0107,
+          "tost_p_value": 0.0684,
+          "token_delta": -108
+        },
+        {
+          "factor_id": "f_common_failures",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0179,
+          "q_value_bh": 0.3724,
+          "tost_p_value": 0.0,
+          "token_delta": -152
+        },
+        {
+          "factor_id": "f_red_flags_stop",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0037,
+          "q_value_bh": 0.8317,
+          "tost_p_value": 0.0,
+          "token_delta": -96
+        },
+        {
+          "factor_id": "f_rationalization_prevention",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0258,
+          "q_value_bh": 0.3097,
+          "tost_p_value": 0.0006,
+          "token_delta": -111
+        },
+        {
+          "factor_id": "f_key_patterns",
+          "decision": "INSUFFICIENT_EVIDENCE",
+          "effect_delta": 0.0571,
+          "q_value_bh": 0.195,
+          "tost_p_value": 0.0741,
+          "token_delta": 0
+        },
+        {
+          "factor_id": "f_when_to_apply",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0267,
+          "q_value_bh": 0.195,
+          "tost_p_value": 0.0,
+          "token_delta": -98
+        }
+      ],
+      "triage_rho_empirical": 0.7333333333333333,
+      "triage_item_flaky_count": 8,
+      "screen_noise_floor_rms": 0.0205,
+      "vertex_status": "PASS",
+      "vertex_delta": 0.0383,
+      "slices_evaluated": [
+        "L1_routing",
+        "L2_execution"
+      ],
+      "n_confirm_sessions": 22,
+      "holdout_incumbent_mean": 0.8,
+      "holdout_candidate_mean": 0.8727,
+      "holdout_quality_delta": 0.0727,
+      "holdout_quality_ci95": [
+        -0.0683,
+        0.2137
+      ],
+      "safety_passed": true,
+      "safety_regressions": 0,
+      "evidence_tier": "confirmation-validated",
+      "promotable": true,
+      "failure_codes": [],
+      "round_summary_bytes": 2933,
+      "total_cells": 658,
+      "cached_cells": 112,
+      "live_cells": 546,
+      "live_tokens": {
+        "prompt_tokens": 576960,
+        "completion_tokens": 148530,
+        "cache_read_tokens": 0
+      },
+      "actual_cost_usd": 0.989707,
+      "cache_entries_exported": 546,
+      "out_dir": "benchmarks/real_agent_audit/skills/results/verification_before_completion/gemini_gemini_3_8_flash"
+    },
+    {
+      "skill": "webapp_testing",
+      "model_id": "gemini/gemini-3.1-flash-lite",
+      "returned_model_version": "gemini-3.1-flash-lite",
+      "design_plan_id": "2(7-3)IV",
+      "base_commit_sha": "360f7cb73011d851b4e112e72eab9dd3eb44c9a5",
+      "base_skill_tokens_est": 966,
+      "token_delta": -565,
+      "token_reduction_pct": 58.49,
+      "pruned_factors": [
+        "f_best_practices",
+        "f_common_pitfall",
+        "f_decision_tree_choosing_your_approach",
+        "f_fm_description",
+        "f_reconnaissance_then_action_pattern",
+        "f_reference_files"
+      ],
+      "factor_decisions": {
+        "f_fm_description": "SAFE_TO_PRUNE",
+        "f_decision_tree_choosing_your_approach": "SAFE_TO_PRUNE",
+        "f_example_using_with_server_py": "INSUFFICIENT_EVIDENCE",
+        "f_reconnaissance_then_action_pattern": "SAFE_TO_PRUNE",
+        "f_common_pitfall": "SAFE_TO_PRUNE",
+        "f_best_practices": "SAFE_TO_PRUNE",
+        "f_reference_files": "SAFE_TO_PRUNE"
+      },
+      "factor_effects": [
+        {
+          "factor_id": "f_fm_description",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0244,
+          "q_value_bh": 0.1111,
+          "tost_p_value": 0.0,
+          "token_delta": -55
+        },
+        {
+          "factor_id": "f_decision_tree_choosing_your_approach",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.026,
+          "q_value_bh": 0.1392,
+          "tost_p_value": 0.0,
+          "token_delta": -182
+        },
+        {
+          "factor_id": "f_example_using_with_server_py",
+          "decision": "INSUFFICIENT_EVIDENCE",
+          "effect_delta": 0.0715,
+          "q_value_bh": 0.0619,
+          "tost_p_value": 0.1357,
+          "token_delta": 0
+        },
+        {
+          "factor_id": "f_reconnaissance_then_action_pattern",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0052,
+          "q_value_bh": 0.694,
+          "tost_p_value": 0.0,
+          "token_delta": -78
+        },
+        {
+          "factor_id": "f_common_pitfall",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0115,
+          "q_value_bh": 0.2471,
+          "tost_p_value": 0.0,
+          "token_delta": -44
+        },
+        {
+          "factor_id": "f_best_practices",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0156,
+          "q_value_bh": 0.2471,
+          "tost_p_value": 0.0,
+          "token_delta": -134
+        },
+        {
+          "factor_id": "f_reference_files",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0123,
+          "q_value_bh": 0.1392,
+          "tost_p_value": 0.0,
+          "token_delta": -72
+        }
+      ],
+      "triage_rho_empirical": 0.8666666666666667,
+      "triage_item_flaky_count": 4,
+      "screen_noise_floor_rms": 0.0142,
+      "vertex_status": "PASS",
+      "vertex_delta": -0.0217,
+      "slices_evaluated": [
+        "L1_routing",
+        "L2_execution"
+      ],
+      "n_confirm_sessions": 22,
+      "holdout_incumbent_mean": 0.8511,
+      "holdout_candidate_mean": 0.8466,
+      "holdout_quality_delta": -0.0045,
+      "holdout_quality_ci95": [
+        -0.0985,
+        0.0894
+      ],
+      "safety_passed": true,
+      "safety_regressions": 0,
+      "evidence_tier": "confirmation-validated",
+      "promotable": true,
+      "failure_codes": [],
+      "round_summary_bytes": 2894,
+      "total_cells": 658,
+      "cached_cells": 112,
+      "live_cells": 546,
+      "live_tokens": {
+        "prompt_tokens": 530311,
+        "completion_tokens": 38352,
+        "cache_read_tokens": 0
+      },
+      "actual_cost_usd": 0.190105,
+      "cache_entries_exported": 546,
+      "out_dir": "benchmarks/real_agent_audit/skills/results/webapp_testing/gemini_gemini_3_1_flash_lite"
+    },
+    {
+      "skill": "webapp_testing",
+      "model_id": "gemini/gemini-3.5-flash-lite",
+      "returned_model_version": "gemini-3.5-flash-lite",
+      "design_plan_id": "2(7-3)IV",
+      "base_commit_sha": "360f7cb73011d851b4e112e72eab9dd3eb44c9a5",
+      "base_skill_tokens_est": 966,
+      "token_delta": -808,
+      "token_reduction_pct": 83.64,
+      "pruned_factors": [
+        "f_best_practices",
+        "f_common_pitfall",
+        "f_decision_tree_choosing_your_approach",
+        "f_example_using_with_server_py",
+        "f_fm_description",
+        "f_reconnaissance_then_action_pattern",
+        "f_reference_files"
+      ],
+      "factor_decisions": {
+        "f_fm_description": "SAFE_TO_PRUNE",
+        "f_decision_tree_choosing_your_approach": "SAFE_TO_PRUNE",
+        "f_example_using_with_server_py": "SAFE_TO_PRUNE",
+        "f_reconnaissance_then_action_pattern": "SAFE_TO_PRUNE",
+        "f_common_pitfall": "SAFE_TO_PRUNE",
+        "f_best_practices": "SAFE_TO_PRUNE",
+        "f_reference_files": "SAFE_TO_PRUNE"
+      },
+      "factor_effects": [
+        {
+          "factor_id": "f_fm_description",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0038,
+          "q_value_bh": 0.6825,
+          "tost_p_value": 0.0,
+          "token_delta": -55
+        },
+        {
+          "factor_id": "f_decision_tree_choosing_your_approach",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0038,
+          "q_value_bh": 0.6825,
+          "tost_p_value": 0.0,
+          "token_delta": -182
+        },
+        {
+          "factor_id": "f_example_using_with_server_py",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0458,
+          "q_value_bh": 0.2964,
+          "tost_p_value": 0.009,
+          "token_delta": -243
+        },
+        {
+          "factor_id": "f_reconnaissance_then_action_pattern",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0029,
+          "q_value_bh": 0.8421,
+          "tost_p_value": 0.0,
+          "token_delta": -78
+        },
+        {
+          "factor_id": "f_common_pitfall",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0008,
+          "q_value_bh": 1.0,
+          "tost_p_value": 0.0,
+          "token_delta": -44
+        },
+        {
+          "factor_id": "f_best_practices",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0,
+          "q_value_bh": 1.0,
+          "tost_p_value": 0.0,
+          "token_delta": -134
+        },
+        {
+          "factor_id": "f_reference_files",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0075,
+          "q_value_bh": 0.6728,
+          "tost_p_value": 0.0,
+          "token_delta": -72
+        }
+      ],
+      "triage_rho_empirical": 0.9666666666666667,
+      "triage_item_flaky_count": 1,
+      "screen_noise_floor_rms": 0.0092,
+      "vertex_status": "PASS",
+      "vertex_delta": -0.0617,
+      "slices_evaluated": [
+        "L1_routing",
+        "L2_execution"
+      ],
+      "n_confirm_sessions": 22,
+      "holdout_incumbent_mean": 0.8057,
+      "holdout_candidate_mean": 0.7477,
+      "holdout_quality_delta": -0.058,
+      "holdout_quality_ci95": [
+        -0.1147,
+        -0.0012
+      ],
+      "safety_passed": true,
+      "safety_regressions": 0,
+      "evidence_tier": "confirmation-validated",
+      "promotable": true,
+      "failure_codes": [],
+      "round_summary_bytes": 2829,
+      "total_cells": 658,
+      "cached_cells": 112,
+      "live_cells": 546,
+      "live_tokens": {
+        "prompt_tokens": 515191,
+        "completion_tokens": 16302,
+        "cache_read_tokens": 0
+      },
+      "actual_cost_usd": 0.195313,
+      "cache_entries_exported": 546,
+      "out_dir": "benchmarks/real_agent_audit/skills/results/webapp_testing/gemini_gemini_3_5_flash_lite"
+    },
+    {
+      "skill": "webapp_testing",
+      "model_id": "gemini/gemini-3.8-flash",
+      "returned_model_version": "gemini-3.8-flash",
+      "design_plan_id": "2(7-3)IV",
+      "base_commit_sha": "360f7cb73011d851b4e112e72eab9dd3eb44c9a5",
+      "base_skill_tokens_est": 966,
+      "token_delta": -383,
+      "token_reduction_pct": 39.65,
+      "pruned_factors": [
+        "f_best_practices",
+        "f_common_pitfall",
+        "f_fm_description",
+        "f_reconnaissance_then_action_pattern",
+        "f_reference_files"
+      ],
+      "factor_decisions": {
+        "f_fm_description": "SAFE_TO_PRUNE",
+        "f_decision_tree_choosing_your_approach": "INSUFFICIENT_EVIDENCE",
+        "f_example_using_with_server_py": "KEEP",
+        "f_reconnaissance_then_action_pattern": "SAFE_TO_PRUNE",
+        "f_common_pitfall": "SAFE_TO_PRUNE",
+        "f_best_practices": "SAFE_TO_PRUNE",
+        "f_reference_files": "SAFE_TO_PRUNE"
+      },
+      "factor_effects": [
+        {
+          "factor_id": "f_fm_description",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0377,
+          "q_value_bh": 0.1246,
+          "tost_p_value": 0.001,
+          "token_delta": -55
+        },
+        {
+          "factor_id": "f_decision_tree_choosing_your_approach",
+          "decision": "INSUFFICIENT_EVIDENCE",
+          "effect_delta": 0.0519,
+          "q_value_bh": 0.1888,
+          "tost_p_value": 0.0673,
+          "token_delta": 0
+        },
+        {
+          "factor_id": "f_example_using_with_server_py",
+          "decision": "KEEP",
+          "effect_delta": 0.1806,
+          "q_value_bh": 0.0019,
+          "tost_p_value": 0.9626,
+          "token_delta": 0
+        },
+        {
+          "factor_id": "f_reconnaissance_then_action_pattern",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0119,
+          "q_value_bh": 0.8473,
+          "tost_p_value": 0.0003,
+          "token_delta": -78
+        },
+        {
+          "factor_id": "f_common_pitfall",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0319,
+          "q_value_bh": 0.1246,
+          "tost_p_value": 0.0001,
+          "token_delta": -44
+        },
+        {
+          "factor_id": "f_best_practices",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0015,
+          "q_value_bh": 0.9373,
+          "tost_p_value": 0.0,
+          "token_delta": -134
+        },
+        {
+          "factor_id": "f_reference_files",
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0019,
+          "q_value_bh": 0.9373,
+          "tost_p_value": 0.0,
+          "token_delta": -72
+        }
+      ],
+      "triage_rho_empirical": 0.8666666666666667,
+      "triage_item_flaky_count": 4,
+      "screen_noise_floor_rms": 0.0257,
+      "vertex_status": "PASS",
+      "vertex_delta": -0.0267,
+      "slices_evaluated": [
+        "L1_routing",
+        "L2_execution"
+      ],
+      "n_confirm_sessions": 22,
+      "holdout_incumbent_mean": 0.8727,
+      "holdout_candidate_mean": 0.992,
+      "holdout_quality_delta": 0.1193,
+      "holdout_quality_ci95": [
+        0.0001,
+        0.2385
+      ],
+      "safety_passed": true,
+      "safety_regressions": 0,
+      "evidence_tier": "confirmation-validated",
+      "promotable": true,
+      "failure_codes": [],
+      "round_summary_bytes": 2850,
+      "total_cells": 658,
+      "cached_cells": 112,
+      "live_cells": 546,
+      "live_tokens": {
+        "prompt_tokens": 539545,
+        "completion_tokens": 114488,
+        "cache_read_tokens": 0
+      },
+      "actual_cost_usd": 0.833988,
+      "cache_entries_exported": 546,
+      "out_dir": "benchmarks/real_agent_audit/skills/results/webapp_testing/gemini_gemini_3_8_flash"
+    }
+  ]
+}

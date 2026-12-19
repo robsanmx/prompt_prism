@@ -1,0 +1,72 @@
+{
+  "schema_version": "1.0.0",
+  "campaign_id": "suite_a_webapp_testing",
+  "spec_sha256": "fa9616722952008f2a64631c424b0a6423ecfbe96c2eb6e97e7bef8fa69d3697",
+  "base_commit_sha": "360f7cb73011d851b4e112e72eab9dd3eb44c9a5",
+  "base_bundle_sha256": "12532f530c3a80516f61f895481fc5cad2f11e77e5aa523544de834d70b791bb",
+  "candidate_bundle_sha256": "98983e447260db5212c59998f211545cfd686d6a6f13b1140221ea98e083b2c3",
+  "candidate_patch_sha256": "69ec6957d02fd124c7e0748a77cf3d3a90149d735a9e7363fad62f39995845b9",
+  "model_id": "gemini/gemini-3.1-flash-lite",
+  "returned_model_version": "gemini-3.1-flash-lite",
+  "decoding_sha256": "52f8b3ca272e8947a7b02a31fa105d964efceb37914a13f8370dec37ca84cdf0",
+  "parser_hash": "a26582ce539be9abbd5cee365ba9c7f82d6bb284fb45b4f855e5bba354192690",
+  "evidence_tier": "confirmation-validated",
+  "safety_passed": true,
+  "safety_regressions": 0,
+  "promotable": true,
+  "failure_codes": [],
+  "holdout_lease": {
+    "lease_id": "lease_4a624a6a5f53",
+    "holdout_partition_sha256": "e1f3091b6254f22ea1bbff45993dc4fb5a9db2f57c6ea5a26eb9f85590f93d4b",
+    "candidate_sha256": "98983e447260db5212c59998f211545cfd686d6a6f13b1140221ea98e083b2c3",
+    "model_id": "gemini/gemini-3.1-flash-lite",
+    "decoding_sha256": "52f8b3ca272e8947a7b02a31fa105d964efceb37914a13f8370dec37ca84cdf0",
+    "slot_index": 1,
+    "max_slots": 1,
+    "reused": false,
+    "created_at": "2026-12-19T03:36:38.182264+00:00"
+  },
+  "factor_decisions": {
+    "f_fm_description": "SAFE_TO_PRUNE",
+    "f_decision_tree_choosing_your_approach": "SAFE_TO_PRUNE",
+    "f_example_using_with_server_py": "INSUFFICIENT_EVIDENCE",
+    "f_reconnaissance_then_action_pattern": "SAFE_TO_PRUNE",
+    "f_common_pitfall": "SAFE_TO_PRUNE",
+    "f_best_practices": "SAFE_TO_PRUNE",
+    "f_reference_files": "SAFE_TO_PRUNE"
+  },
+  "selected_levels": {
+    "f_fm_description": 0,
+    "f_decision_tree_choosing_your_approach": 0,
+    "f_example_using_with_server_py": 1,
+    "f_reconnaissance_then_action_pattern": 0,
+    "f_common_pitfall": 0,
+    "f_best_practices": 0,
+    "f_reference_files": 0
+  },
+  "quality_delta": -0.004545454545454539,
+  "quality_ci95": [
+    -0.09851466613531915,
+    0.08942375704441008
+  ],
+  "noise_floor_rms": 0.04518589440443433,
+  "token_delta": -565,
+  "n_confirm_sessions": 22,
+  "slices_evaluated": [
+    "L1_routing",
+    "L2_execution"
+  ],
+  "stability_certificate": null,
+  "metadata": {
+    "artifact_paths": [
+      "benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md"
+    ],
+    "cost_usd": 0.190105,
+    "cache_hit_ratio": 0.1702,
+    "live_tokens": {
+      "prompt_tokens": 530311,
+      "completion_tokens": 38352,
+      "cache_read_tokens": 0
+    }
+  }
+}

@@ -1,0 +1,47 @@
+diff --git a/benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md b/benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md
+--- a/benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md
++++ b/benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md
+@@ -1,6 +1,5 @@
+ ---
+ name: webapp-testing
+-description: Toolkit for interacting with and testing local web applications using Playwright. Supports verifying frontend functionality, debugging UI behavior, capturing browser screenshots, and viewing browser logs.
+ license: Complete terms in LICENSE.txt
+ ---
+ 
+@@ -62,35 +61,3 @@
+     browser.close()
+ ```
+ 
+-## Reconnaissance-Then-Action Pattern
+-
+-1. **Inspect rendered DOM**:
+-   ```python
+-   page.screenshot(path='/tmp/inspect.png', full_page=True)
+-   content = page.content()
+-   page.locator('button').all()
+-   ```
+-
+-2. **Identify selectors** from inspection results
+-
+-3. **Execute actions** using discovered selectors
+-
+-## Common Pitfall
+-
+-❌ **Don't** inspect the DOM before waiting for `networkidle` on dynamic apps
+-✅ **Do** wait for `page.wait_for_load_state('networkidle')` before inspection
+-
+-## Best Practices
+-
+-- **Use bundled scripts as black boxes** - To accomplish a task, consider whether one of the scripts available in `scripts/` can help. These scripts handle common, complex workflows reliably without cluttering the context window. Use `--help` to see usage, then invoke directly. 
+-- Use `sync_playwright()` for synchronous scripts
+-- Always close the browser when done
+-- Use descriptive selectors: `text=`, `role=`, CSS selectors, or IDs
+-- Add appropriate waits: `page.wait_for_selector()` or `page.wait_for_timeout()`
+-
+-## Reference Files
+-
+-- **examples/** - Examples showing common patterns:
+-  - `element_discovery.py` - Discovering buttons, links, and inputs on a page
+-  - `static_html_automation.py` - Using file:// URLs for local HTML
+-  - `console_logging.py` - Capturing console logs during automation
+\ No newline at end of file
