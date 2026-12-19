@@ -12,6 +12,80 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 from ..core.llm import CallableLLM, LLMClient, LLMResponse
 
+# Official Google Gemini placeholder signature (base64("skip_thought_signature_validator"))
+# required when replaying synthetic or cross-provider assistant tool_calls history on Gemini 3.x.
+_GEMINI_SKIP_THOUGHT_SIGNATURE = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="
+_THOUGHT_SIG_ID_SEPARATOR = "__thought__"
+
+
+def _is_gemini_model(model_id: str) -> bool:
+    """Return True when ``model_id`` targets a Google Gemini model."""
+    norm = model_id.strip().lower()
+    if norm.startswith(("gemini/", "vertex_ai/gemini", "google/gemini", "gemini-")):
+        return True
+    return False
+
+
+def _tool_call_has_thought_signature(tc: Dict[str, Any]) -> bool:
+    """Return True if an OpenAI-format assistant tool call already carries a Gemini thought signature."""
+    psf = tc.get("provider_specific_fields")
+    if isinstance(psf, dict) and psf.get("thought_signature"):
+        return True
+    fn = tc.get("function")
+    if isinstance(fn, dict):
+        fn_psf = fn.get("provider_specific_fields")
+        if isinstance(fn_psf, dict) and fn_psf.get("thought_signature"):
+            return True
+    tc_id = tc.get("id")
+    if isinstance(tc_id, str) and _THOUGHT_SIG_ID_SEPARATOR in tc_id:
+        return True
+    return False
+
+
+def _prepare_gemini_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Attach Gemini's dummy thought_signature to unsigned historical assistant tool_calls.
+
+    Returns ``messages`` unchanged when no tool call requires patching, and deep-copies
+    before modifying so caller message lists and cache keys are never mutated.
+    """
+    needs_patch = False
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        tcs = msg.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                if isinstance(tc, dict) and not _tool_call_has_thought_signature(tc):
+                    needs_patch = True
+                    break
+        if needs_patch:
+            break
+    if not needs_patch:
+        return messages
+
+    patched = copy.deepcopy(messages)
+    for msg in patched:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        tcs = msg.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                if isinstance(tc, dict) and not _tool_call_has_thought_signature(tc):
+                    existing = tc.get("provider_specific_fields")
+                    psf = dict(existing) if isinstance(existing, dict) else {}
+                    psf["thought_signature"] = _GEMINI_SKIP_THOUGHT_SIGNATURE
+                    tc["provider_specific_fields"] = psf
+    return patched
+
+
+def _is_unsupported_params_error(exc: Exception, litellm_mod: Any) -> bool:
+    """Return True if ``exc`` is LiteLLM's ``UnsupportedParamsError``."""
+    err_cls = getattr(litellm_mod, "UnsupportedParamsError", None)
+    if isinstance(err_cls, type) and issubclass(err_cls, BaseException):
+        if isinstance(exc, err_cls):
+            return True
+    return type(exc).__name__ == "UnsupportedParamsError"
+
 
 def _get_field(obj: Any, key: str, default: Any = None) -> Any:
     """Safely read a key from a dict or an attribute from an object."""
@@ -140,7 +214,7 @@ class LiteLLMClient(LLMClient):
         self,
         model: str,
         *,
-        temperature: float = 0.0,
+        temperature: Optional[float] = 0.0,
         max_tokens: Optional[int] = None,
         timeout: Optional[float] = 60.0,
         tools: Optional[Sequence[Dict[str, Any]]] = None,
@@ -168,7 +242,9 @@ class LiteLLMClient(LLMClient):
 
         self._litellm = litellm
         self.model_id = model.strip()
-        self.temperature = float(temperature)
+        self.temperature: Optional[float] = (
+            None if temperature is None else float(temperature)
+        )
         self.max_tokens = max_tokens
         self.timeout: Optional[float] = timeout_val
         self.tools: Optional[List[Dict[str, Any]]] = (
@@ -193,11 +269,15 @@ class LiteLLMClient(LLMClient):
             if isinstance(prompt, list)
             else [{"role": "user", "content": str(prompt)}]
         )
+        if _is_gemini_model(self.model_id):
+            messages = _prepare_gemini_messages(messages)
+
         call_kwargs: Dict[str, Any] = {
             "model": self.model_id,
             "messages": messages,
-            "temperature": self.temperature,
         }
+        if self.temperature is not None:
+            call_kwargs["temperature"] = self.temperature
         if self.timeout is not None:
             call_kwargs["timeout"] = self.timeout
         if self.max_tokens is not None:
@@ -229,9 +309,22 @@ class LiteLLMClient(LLMClient):
             call_kwargs["tool_choice"] = eff_tool_choice
 
         call_kwargs.update(kwargs)
+        if "temperature" in call_kwargs and call_kwargs["temperature"] is None:
+            call_kwargs.pop("temperature")
 
         try:
-            resp = self._litellm.completion(**call_kwargs)
+            try:
+                resp = self._litellm.completion(**call_kwargs)
+            except Exception as first_exc:
+                if (
+                    _is_unsupported_params_error(first_exc, self._litellm)
+                    and not call_kwargs.get("drop_params")
+                ):
+                    retry_kwargs = dict(call_kwargs)
+                    retry_kwargs["drop_params"] = True
+                    resp = self._litellm.completion(**retry_kwargs)
+                else:
+                    raise
             elapsed_ms = (time.perf_counter() - start_t) * 1000.0
             content = self._extract_content(resp)
             usage = self._extract_usage(resp)
@@ -252,11 +345,16 @@ class LiteLLMClient(LLMClient):
             )
         except Exception as exc:
             elapsed_ms = (time.perf_counter() - start_t) * 1000.0
+            err_meta: Dict[str, Any] = {}
+            status_code = _as_non_bool_int(getattr(exc, "status_code", None))
+            if status_code is not None:
+                err_meta["status_code"] = status_code
             return LLMResponse(
                 content="",
                 raw=None,
                 latency_ms=elapsed_ms,
                 error=str(exc),
+                metadata=err_meta,
             )
 
     @staticmethod

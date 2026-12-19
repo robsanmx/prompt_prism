@@ -570,6 +570,23 @@ def test_default_litellm_client_lazy_wiring_when_client_omitted(monkeypatch, tmp
     assert res.returned_model_versions == ["claude-sonnet-4-6-20260219"]
     assert res.actual_cost_usd > 0.0
 
+    # Explicit temperature=None in decoding_config omits temperature cleanly on default LiteLLMClient
+    captured.clear()
+    camp_no_temp = _make_campaign(
+        model_id="gemini/gemini-3.5-flash-lite",
+        decoding_config={"temperature": None, "max_tokens": 256},
+    )
+    res_no_temp = run_replay_matrix(
+        camp_no_temp,
+        {"inc": {"F1": 1}},
+        [_make_checkpoint(0)],
+        cache_path=tmp_path / "litellm_no_temp.db",
+        arm_payload_builder=_simple_builder,
+    )
+    assert len(res_no_temp.cells) == 1
+    assert "temperature" not in captured
+    assert captured["max_tokens"] == 256
+
 
 def test_edge_cases_empty_grid_invalid_repeats_lazy_workspace_and_multithreaded_cancel(
     monkeypatch, tmp_path
@@ -662,4 +679,12 @@ def test_edge_cases_empty_grid_invalid_repeats_lazy_workspace_and_multithreaded_
             arm_payload_builder=_simple_builder,
             on_cell_complete=_boom_callback,
         )
+
+    # 7. Gemini 3.x models resolve exact per-1M pricing instead of expensive fallback
+    from prompt_prism.agent.runner import _resolve_pricing
+
+    assert _resolve_pricing("gemini/gemini-3.5-flash-lite", None) == (0.30, 2.50)
+    assert _resolve_pricing("gemini/gemini-3.1-flash-lite", None) == (0.25, 1.50)
+    assert _resolve_pricing("gemini/gemini-3.8-flash", None) == (0.75, 3.75)
+
 
