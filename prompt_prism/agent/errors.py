@@ -41,19 +41,50 @@ class ErrorCode(StrEnum):
 
 
 _EXIT_BY_CODE: tuple[tuple[ExitCode, tuple[ErrorCode, ...]], ...] = (
-    (ExitCode.GATE_FAIL, (ErrorCode.INVALID_SCHEMA, ErrorCode.SAFETY_REGRESSION,
-        ErrorCode.QUALITY_REGRESSION, ErrorCode.VERTEX_CONFLICT,
-        ErrorCode.GENUINE_DROP_BLOCKED, ErrorCode.TIER_BELOW_MINIMUM,
-        ErrorCode.SCHEMA_INVARIANCE_VIOLATION)),
-    (ExitCode.SPLIT_OR_HOLDOUT_ERROR, (ErrorCode.SPLIT_LEAKAGE, ErrorCode.HOLDOUT_BUDGET_EXHAUSTED,
-        ErrorCode.BLAST_RADIUS_UNCOVERED, ErrorCode.IMPORT_ERROR)),
-    (ExitCode.INTEGRITY_OR_DRIFT_ERROR, (ErrorCode.SPAN_NOT_FOUND, ErrorCode.SPAN_AMBIGUOUS,
-        ErrorCode.LOCKLIST_VIOLATION, ErrorCode.STALE_BASE_REF,
-        ErrorCode.ARTIFACT_HASH_MISMATCH, ErrorCode.MODEL_VERSION_DRIFT)),
-    (ExitCode.BUDGET_OR_POWER_BLOCKED, (ErrorCode.COST_LIMIT_EXCEEDED, ErrorCode.INSUFFICIENT_EVIDENCE)),
-    (ExitCode.PROVIDER_OR_CACHE_ERROR, (ErrorCode.PROVIDER_ERROR, ErrorCode.CACHE_ERROR, ErrorCode.UNBALANCED_GRID)),
+    (
+        ExitCode.GATE_FAIL,
+        (
+            ErrorCode.INVALID_SCHEMA,
+            ErrorCode.SAFETY_REGRESSION,
+            ErrorCode.QUALITY_REGRESSION,
+            ErrorCode.VERTEX_CONFLICT,
+            ErrorCode.GENUINE_DROP_BLOCKED,
+            ErrorCode.TIER_BELOW_MINIMUM,
+            ErrorCode.SCHEMA_INVARIANCE_VIOLATION,
+        ),
+    ),
+    (
+        ExitCode.SPLIT_OR_HOLDOUT_ERROR,
+        (
+            ErrorCode.SPLIT_LEAKAGE,
+            ErrorCode.HOLDOUT_BUDGET_EXHAUSTED,
+            ErrorCode.BLAST_RADIUS_UNCOVERED,
+            ErrorCode.IMPORT_ERROR,
+        ),
+    ),
+    (
+        ExitCode.INTEGRITY_OR_DRIFT_ERROR,
+        (
+            ErrorCode.SPAN_NOT_FOUND,
+            ErrorCode.SPAN_AMBIGUOUS,
+            ErrorCode.LOCKLIST_VIOLATION,
+            ErrorCode.STALE_BASE_REF,
+            ErrorCode.ARTIFACT_HASH_MISMATCH,
+            ErrorCode.MODEL_VERSION_DRIFT,
+        ),
+    ),
+    (
+        ExitCode.BUDGET_OR_POWER_BLOCKED,
+        (ErrorCode.COST_LIMIT_EXCEEDED, ErrorCode.INSUFFICIENT_EVIDENCE),
+    ),
+    (
+        ExitCode.PROVIDER_OR_CACHE_ERROR,
+        (ErrorCode.PROVIDER_ERROR, ErrorCode.CACHE_ERROR, ErrorCode.UNBALANCED_GRID),
+    ),
 )
-ERROR_EXIT_CODES: dict[ErrorCode, ExitCode] = {c: ec for ec, cs in _EXIT_BY_CODE for c in cs}
+ERROR_EXIT_CODES: dict[ErrorCode, ExitCode] = {
+    c: ec for ec, cs in _EXIT_BY_CODE for c in cs
+}
 
 
 def exit_code_for(code: ErrorCode | str) -> ExitCode:
@@ -84,12 +115,25 @@ class AgentHarnessError(Exception):
         super().__init__(f"[{resolved.value}] {message}" if message else resolved.value)
 
     @classmethod
-    def from_code(cls, code: ErrorCode | str, message: str, details: dict[str, Any] | None = None) -> AgentHarnessError:
+    def from_code(
+        cls, code: ErrorCode | str, message: str, details: dict[str, Any] | None = None
+    ) -> AgentHarnessError:
         resolved = ErrorCode(code)
         return cls(resolved, int(ERROR_EXIT_CODES[resolved]), message, details)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"code": self.code.value, "exit_code": self.exit_code, "message": self.message, "details": dict(self.details)}
+        return {
+            "code": self.code.value,
+            "exit_code": self.exit_code,
+            "message": self.message,
+            "details": dict(self.details),
+        }
 
 
-__all__ = ["ExitCode", "ErrorCode", "ERROR_EXIT_CODES", "exit_code_for", "AgentHarnessError"]
+__all__ = [
+    "ExitCode",
+    "ErrorCode",
+    "ERROR_EXIT_CODES",
+    "exit_code_for",
+    "AgentHarnessError",
+]

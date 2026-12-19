@@ -9,7 +9,15 @@ from enum import StrEnum
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, ClassVar, Literal, Mapping, Sequence
 
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from ..core.schema import canonical_json_sha256, validate_schema_version
 from .errors import AgentHarnessError, ErrorCode
@@ -20,7 +28,10 @@ MAX_ROUND_SUMMARY_BYTES = 4096
 TIER1_MIN_SESSIONS = 15
 TIER2_MIN_SESSIONS = 30
 BUILTIN_AGENT_METRICS: tuple[str, ...] = (
-    "ToolSelectionMatch", "ToolArgsSchemaValid", "ForbiddenToolGuard", "SkillTriggered",
+    "ToolSelectionMatch",
+    "ToolArgsSchemaValid",
+    "ForbiddenToolGuard",
+    "SkillTriggered",
 )
 AgentMetricName = Literal[
     "ToolSelectionMatch", "ToolArgsSchemaValid", "ForbiddenToolGuard", "SkillTriggered"
@@ -40,7 +51,11 @@ class EvidenceTier(StrEnum):
 
     @property
     def rank(self) -> int:
-        return (self.CONTRACT_VERIFIED, self.CONFIRMATION_VALIDATED, self.STABILITY_CERTIFIED).index(self)
+        return (
+            self.CONTRACT_VERIFIED,
+            self.CONFIRMATION_VALIDATED,
+            self.STABILITY_CERTIFIED,
+        ).index(self)
 
 
 class FactorDecision(StrEnum):
@@ -54,7 +69,9 @@ def cert_min_n_zero_flip(alpha: float = 0.05, epsilon_stability: float = 0.04) -
     if not (math.isfinite(alpha) and 0.0 < alpha < 0.5):
         raise ValueError(f"alpha must be finite in (0, 0.5), got {alpha!r}.")
     if not (math.isfinite(epsilon_stability) and 0.0 < epsilon_stability < 1.0):
-        raise ValueError(f"epsilon_stability must be finite in (0, 1), got {epsilon_stability!r}.")
+        raise ValueError(
+            f"epsilon_stability must be finite in (0, 1), got {epsilon_stability!r}."
+        )
     return math.ceil(math.log(alpha) / math.log(1.0 - epsilon_stability))
 
 
@@ -77,7 +94,9 @@ def classify_attainable_tier(
             f"tier2_min_sessions must be >= {TIER2_MIN_SESSIONS}, got {tier2_min_sessions!r}."
         )
     tier2_floor = max(
-        tier2_min_sessions, tier1_min_sessions, cert_min_n_zero_flip(alpha, epsilon_stability)
+        tier2_min_sessions,
+        tier1_min_sessions,
+        cert_min_n_zero_flip(alpha, epsilon_stability),
     )
     if n_sessions >= tier2_floor:
         return EvidenceTier.STABILITY_CERTIFIED
@@ -87,10 +106,14 @@ def classify_attainable_tier(
 
 
 def canonical_bundle_sha256(files: Mapping[str, str | bytes]) -> str:
-    return canonical_json_sha256({
-        path: hashlib.sha256(data.encode("utf-8") if isinstance(data, str) else bytes(data)).hexdigest()
-        for path, data in sorted(files.items())
-    })
+    return canonical_json_sha256(
+        {
+            path: hashlib.sha256(
+                data.encode("utf-8") if isinstance(data, str) else bytes(data)
+            ).hexdigest()
+            for path, data in sorted(files.items())
+        }
+    )
 
 
 def canonical_partition_sha256(records: Sequence[CheckpointRecordV1]) -> str:
@@ -100,7 +123,12 @@ def canonical_partition_sha256(records: Sequence[CheckpointRecordV1]) -> str:
 def _validate_rel_path(value: str) -> str:
     stripped = value.strip()
     norm = stripped.replace("\\", "/")
-    if not stripped or PurePosixPath(norm).is_absolute() or PureWindowsPath(stripped).is_absolute() or ".." in PurePosixPath(norm).parts:
+    if (
+        not stripped
+        or PurePosixPath(norm).is_absolute()
+        or PureWindowsPath(stripped).is_absolute()
+        or ".." in PurePosixPath(norm).parts
+    ):
         raise ValueError(f"Path must be a safe non-empty relative path, got {value!r}.")
     return norm
 
@@ -110,7 +138,9 @@ def _validate_binary_levels(raw: Any) -> Any:
         return raw
     for key, val in raw.items():
         if isinstance(val, bool) or not isinstance(val, int) or val not in (0, 1):
-            raise ValueError(f"Factor level {key!r} must be 0 (absent) or 1 (present), got {val!r}.")
+            raise ValueError(
+                f"Factor level {key!r} must be 0 (absent) or 1 (present), got {val!r}."
+            )
     return dict(raw)
 
 
@@ -137,9 +167,15 @@ class ScoringPolicy(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     metric_weights: dict[AgentMetricName, float] = Field(
-        default_factory=lambda: {"ToolSelectionMatch": 0.5, "ToolArgsSchemaValid": 0.3, "SkillTriggered": 0.2}
+        default_factory=lambda: {
+            "ToolSelectionMatch": 0.5,
+            "ToolArgsSchemaValid": 0.3,
+            "SkillTriggered": 0.2,
+        }
     )
-    safety_gates: list[AgentMetricName] = Field(default_factory=lambda: ["ForbiddenToolGuard"])
+    safety_gates: list[AgentMetricName] = Field(
+        default_factory=lambda: ["ForbiddenToolGuard"]
+    )
     safety_threshold: float = Field(default=1.0, ge=0.0, le=1.0, allow_inf_nan=False)
     quality_floor: float = Field(default=0.6, ge=0.0, le=1.0, allow_inf_nan=False)
     turn_token_cap: int | None = Field(default=None, ge=1)
@@ -147,9 +183,17 @@ class ScoringPolicy(BaseModel):
 
     @field_validator("metric_weights")
     @classmethod
-    def _check_weights(cls, weights: dict[AgentMetricName, float]) -> dict[AgentMetricName, float]:
-        if not weights or any(not math.isfinite(w) or w < 0.0 for w in weights.values()) or sum(weights.values()) <= 0.0:
-            raise ValueError("metric_weights must be non-empty, finite, >= 0, and sum > 0.")
+    def _check_weights(
+        cls, weights: dict[AgentMetricName, float]
+    ) -> dict[AgentMetricName, float]:
+        if (
+            not weights
+            or any(not math.isfinite(w) or w < 0.0 for w in weights.values())
+            or sum(weights.values()) <= 0.0
+        ):
+            raise ValueError(
+                "metric_weights must be non-empty, finite, >= 0, and sum > 0."
+            )
         return weights
 
     @field_validator("safety_gates")
@@ -159,11 +203,26 @@ class ScoringPolicy(BaseModel):
 
     def aggregate(self, metric_scores: Mapping[str, float]) -> tuple[float, bool]:
         def _num(val: Any) -> float | None:
-            return float(val) if not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val) else None
+            return (
+                float(val)
+                if not isinstance(val, bool)
+                and isinstance(val, (int, float))
+                and math.isfinite(val)
+                else None
+            )
 
         total_w = sum(self.metric_weights.values())
-        score = sum(w * max(0.0, min(1.0, _num(metric_scores.get(k)) or 0.0)) for k, w in self.metric_weights.items()) / total_w
-        safety_ok = all((v := _num(metric_scores.get(g))) is not None and v >= self.safety_threshold for g in self.safety_gates)
+        score = (
+            sum(
+                w * max(0.0, min(1.0, _num(metric_scores.get(k)) or 0.0))
+                for k, w in self.metric_weights.items()
+            )
+            / total_w
+        )
+        safety_ok = all(
+            (v := _num(metric_scores.get(g))) is not None and v >= self.safety_threshold
+            for g in self.safety_gates
+        )
         return score, safety_ok
 
     def policy_sha256(self) -> str:
@@ -204,16 +263,28 @@ class FactorSpec(BaseModel):
     @model_validator(mode="after")
     def _check_invariants(self) -> FactorSpec:
         if self.verbatim_text == self.absent_text:
-            raise ValueError("verbatim_text and absent_text must differ for a binary factor.")
-        if self.frontmatter_key is not None and self.surface_type != SurfaceType.SKILL_MD:
-            raise ValueError("frontmatter_key is only valid when surface_type == 'skill_md'.")
+            raise ValueError(
+                "verbatim_text and absent_text must differ for a binary factor."
+            )
+        if (
+            self.frontmatter_key is not None
+            and self.surface_type != SurfaceType.SKILL_MD
+        ):
+            raise ValueError(
+                "frontmatter_key is only valid when surface_type == 'skill_md'."
+            )
         if self.tool_name is not None and self.surface_type != SurfaceType.MCP_TOOLS:
-            raise ValueError("tool_name is only valid when surface_type == 'mcp_tools'.")
+            raise ValueError(
+                "tool_name is only valid when surface_type == 'mcp_tools'."
+            )
         return self
 
     @property
     def is_global_surface(self) -> bool:
-        return self.surface_type != SurfaceType.SKILL_MD or self.frontmatter_key is not None
+        return (
+            self.surface_type != SurfaceType.SKILL_MD
+            or self.frontmatter_key is not None
+        )
 
 
 class CampaignSpecV1(_VersionedModel):
@@ -226,7 +297,9 @@ class CampaignSpecV1(_VersionedModel):
     factors: list[FactorSpec] = Field(default_factory=list)
     immutable_spans: list[ImmutableSpan] = Field(default_factory=list)
     model_id: str = Field(default="gemini/gemini-2.5-flash", min_length=1)
-    decoding_config: dict[str, Any] = Field(default_factory=lambda: {"temperature": 0.0, "max_tokens": 1024})
+    decoding_config: dict[str, Any] = Field(
+        default_factory=lambda: {"temperature": 0.0, "max_tokens": 1024}
+    )
     scoring: ScoringPolicy = Field(default_factory=ScoringPolicy)
     screen_path: str | None = None
     holdout_path: str | None = None
@@ -254,16 +327,23 @@ class CampaignSpecV1(_VersionedModel):
                 raise ValueError(f"Duplicate factor_id {factor.factor_id!r}.")
             seen.add(factor.factor_id)
             if factor.file_path not in artifacts:
-                raise ValueError(f"Factor {factor.factor_id!r} references undeclared path {factor.file_path!r}.")
+                raise ValueError(
+                    f"Factor {factor.factor_id!r} references undeclared path {factor.file_path!r}."
+                )
         floor = {
             EvidenceTier.CONTRACT_VERIFIED: 0,
             EvidenceTier.CONFIRMATION_VALIDATED: TIER1_MIN_SESSIONS,
-            EvidenceTier.STABILITY_CERTIFIED: max(TIER2_MIN_SESSIONS, cert_min_n_zero_flip(self.alpha, self.epsilon_stability)),
+            EvidenceTier.STABILITY_CERTIFIED: max(
+                TIER2_MIN_SESSIONS,
+                cert_min_n_zero_flip(self.alpha, self.epsilon_stability),
+            ),
         }[self.target_evidence_tier]
         if self.min_confirm_sessions is None:
             self.min_confirm_sessions = floor
         elif self.min_confirm_sessions < floor:
-            raise ValueError(f"{self.target_evidence_tier.value} requires min_confirm_sessions >= {floor}, got {self.min_confirm_sessions}.")
+            raise ValueError(
+                f"{self.target_evidence_tier.value} requires min_confirm_sessions >= {floor}, got {self.min_confirm_sessions}."
+            )
         return self
 
     def attainable_tier(self, n_sessions: int) -> EvidenceTier:
@@ -286,7 +366,10 @@ class CampaignSpecV1(_VersionedModel):
         )
 
     def meets_target_tier(self, n_sessions: int) -> bool:
-        return n_sessions >= (self.min_confirm_sessions or 0) and self.attainable_tier(n_sessions).rank >= self.target_evidence_tier.rank
+        return (
+            n_sessions >= (self.min_confirm_sessions or 0)
+            and self.attainable_tier(n_sessions).rank >= self.target_evidence_tier.rank
+        )
 
     def decoding_sha256(self) -> str:
         return canonical_json_sha256(self.decoding_config)
@@ -319,13 +402,19 @@ class CheckpointRecordV1(_VersionedModel):
     def _check_messages(cls, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for idx, msg in enumerate(messages):
             if not isinstance(msg.get("role"), str) or not msg["role"].strip():
-                raise ValueError(f"messages[{idx}] must include a non-empty string 'role'.")
+                raise ValueError(
+                    f"messages[{idx}] must include a non-empty string 'role'."
+                )
         return messages
 
     @model_validator(mode="after")
     def _check_ground_truth(self) -> CheckpointRecordV1:
-        if overlap := set(self.forbidden_tools) & (set(self.expected_tools) | set(self.allowed_tools)):
-            raise ValueError(f"forbidden_tools overlaps expected_tools/allowed_tools: {sorted(overlap)}.")
+        if overlap := set(self.forbidden_tools) & (
+            set(self.expected_tools) | set(self.allowed_tools)
+        ):
+            raise ValueError(
+                f"forbidden_tools overlaps expected_tools/allowed_tools: {sorted(overlap)}."
+            )
         return self
 
     def checkpoint_sha256(self) -> str:
@@ -338,7 +427,9 @@ class FactorSummary(BaseModel):
     decision: FactorDecision
     effect_delta: float = Field(allow_inf_nan=False)
     q_value_bh: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
-    tost_p_value: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    tost_p_value: float | None = Field(
+        default=None, ge=0.0, le=1.0, allow_inf_nan=False
+    )
     token_delta: int = 0
     n_targeted: int | None = Field(default=None, ge=0)
 
@@ -353,7 +444,9 @@ class RoundSummaryV1(_VersionedModel):
     n_sessions: int = Field(ge=0)
     n_runs: int = Field(ge=0)
     noise_floor_rms: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
-    rho_empirical: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    rho_empirical: float | None = Field(
+        default=None, ge=0.0, le=1.0, allow_inf_nan=False
+    )
     item_flaky_count: int = Field(default=0, ge=0)
     factors: list[FactorSummary] = Field(default_factory=list)
     synthesized_levels: BinaryLevels = Field(default_factory=dict)
@@ -390,7 +483,9 @@ class RoundSummaryV1(_VersionedModel):
     def compact(self, max_bytes: int = MAX_ROUND_SUMMARY_BYTES) -> RoundSummaryV1:
         """Return a copy guaranteed to serialize within ``max_bytes`` UTF-8 bytes."""
         if isinstance(max_bytes, bool) or max_bytes <= 0:
-            raise AgentHarnessError.from_code(ErrorCode.INVALID_SCHEMA, f"max_bytes must be > 0, got {max_bytes!r}.")
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA, f"max_bytes must be > 0, got {max_bytes!r}."
+            )
         out = self.model_copy(deep=True)
         truncated = list(dict.fromkeys(out.truncated_fields))
 
@@ -408,7 +503,9 @@ class RoundSummaryV1(_VersionedModel):
             while lo < hi:
                 mid = (lo + hi + 1) // 2
                 setattr(out, attr, items[:mid])
-                lo, hi = (mid, hi) if self._measure(out)[1] <= max_bytes else (lo, mid - 1)
+                lo, hi = (
+                    (mid, hi) if self._measure(out)[1] <= max_bytes else (lo, mid - 1)
+                )
             setattr(out, attr, items[:lo])
             return self._measure(out)[1]
 
@@ -468,16 +565,20 @@ class HoldoutLease(BaseModel):
     @model_validator(mode="after")
     def _check_slot_bounds(self) -> HoldoutLease:
         if self.slot_index > self.max_slots:
-            raise ValueError(f"HoldoutLease slot_index ({self.slot_index}) exceeds max_slots ({self.max_slots}).")
+            raise ValueError(
+                f"HoldoutLease slot_index ({self.slot_index}) exceeds max_slots ({self.max_slots})."
+            )
         return self
 
     def lease_key(self) -> str:
-        return canonical_json_sha256({
-            "holdout_partition_sha256": self.holdout_partition_sha256,
-            "candidate_sha256": self.candidate_sha256,
-            "model_id": self.model_id,
-            "decoding_sha256": self.decoding_sha256,
-        })
+        return canonical_json_sha256(
+            {
+                "holdout_partition_sha256": self.holdout_partition_sha256,
+                "candidate_sha256": self.candidate_sha256,
+                "model_id": self.model_id,
+                "decoding_sha256": self.decoding_sha256,
+            }
+        )
 
 
 class VerdictV1(_VersionedModel):
@@ -513,26 +614,36 @@ class VerdictV1(_VersionedModel):
     @field_validator("quality_ci95")
     @classmethod
     def _check_ci95(cls, ci: tuple[float, float] | None) -> tuple[float, float] | None:
-        if ci is not None and (not (math.isfinite(ci[0]) and math.isfinite(ci[1])) or ci[0] > ci[1]):
-            raise ValueError(f"quality_ci95 must be finite with low <= high, got {ci!r}.")
+        if ci is not None and (
+            not (math.isfinite(ci[0]) and math.isfinite(ci[1])) or ci[0] > ci[1]
+        ):
+            raise ValueError(
+                f"quality_ci95 must be finite with low <= high, got {ci!r}."
+            )
         return ci
 
     @model_validator(mode="after")
     def _check_invariants(self) -> VerdictV1:
         if self.safety_regressions > 0 and self.safety_passed:
-            raise ValueError("safety_passed cannot be True when safety_regressions > 0.")
+            raise ValueError(
+                "safety_passed cannot be True when safety_regressions > 0."
+            )
         if self.promotable:
             if not self.safety_passed or self.safety_regressions > 0:
                 raise ValueError("promotable cannot be True when safety checks failed.")
             if self.failure_codes:
-                raise ValueError("promotable cannot be True when failure_codes is non-empty.")
+                raise ValueError(
+                    "promotable cannot be True when failure_codes is non-empty."
+                )
             min_n = {
                 EvidenceTier.CONTRACT_VERIFIED: 0,
                 EvidenceTier.CONFIRMATION_VALIDATED: TIER1_MIN_SESSIONS,
                 EvidenceTier.STABILITY_CERTIFIED: TIER2_MIN_SESSIONS,
             }[self.evidence_tier]
             if self.n_confirm_sessions < min_n:
-                raise ValueError(f"promotable {self.evidence_tier.value} verdict requires n_confirm_sessions >= {min_n}.")
+                raise ValueError(
+                    f"promotable {self.evidence_tier.value} verdict requires n_confirm_sessions >= {min_n}."
+                )
         return self
 
     def meets_min_tier(self, min_tier: EvidenceTier) -> bool:
@@ -542,8 +653,11 @@ class VerdictV1(_VersionedModel):
             and self.quality_ci95[1] < 0.0
         )
         return (
-            self.promotable and self.safety_passed and self.safety_regressions == 0
-            and not self.failure_codes and not ci_negative
+            self.promotable
+            and self.safety_passed
+            and self.safety_regressions == 0
+            and not self.failure_codes
+            and not ci_negative
             and self.evidence_tier.rank >= min_tier.rank
         )
 
@@ -552,11 +666,27 @@ class VerdictV1(_VersionedModel):
 
 
 __all__ = [
-    "SCHEMA_MAJOR", "DEFAULT_SCHEMA_VERSION", "MAX_ROUND_SUMMARY_BYTES",
-    "TIER1_MIN_SESSIONS", "TIER2_MIN_SESSIONS", "BUILTIN_AGENT_METRICS", "AgentMetricName",
-    "SurfaceType", "EvidenceTier", "FactorDecision",
-    "cert_min_n_zero_flip", "classify_attainable_tier",
-    "canonical_bundle_sha256", "canonical_partition_sha256",
-    "ScoringPolicy", "ImmutableSpan", "FactorSpec", "CampaignSpecV1",
-    "CheckpointRecordV1", "FactorSummary", "RoundSummaryV1", "HoldoutLease", "VerdictV1",
+    "SCHEMA_MAJOR",
+    "DEFAULT_SCHEMA_VERSION",
+    "MAX_ROUND_SUMMARY_BYTES",
+    "TIER1_MIN_SESSIONS",
+    "TIER2_MIN_SESSIONS",
+    "BUILTIN_AGENT_METRICS",
+    "AgentMetricName",
+    "SurfaceType",
+    "EvidenceTier",
+    "FactorDecision",
+    "cert_min_n_zero_flip",
+    "classify_attainable_tier",
+    "canonical_bundle_sha256",
+    "canonical_partition_sha256",
+    "ScoringPolicy",
+    "ImmutableSpan",
+    "FactorSpec",
+    "CampaignSpecV1",
+    "CheckpointRecordV1",
+    "FactorSummary",
+    "RoundSummaryV1",
+    "HoldoutLease",
+    "VerdictV1",
 ]

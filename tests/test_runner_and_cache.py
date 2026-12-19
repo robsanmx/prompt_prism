@@ -858,7 +858,9 @@ def test_sqlite_kv_cache_raise_on_error_init_get_set_close_and_compat(tmp_path):
         os.chmod(ro_dir, 0o555)
         try:
             with pytest.raises(sqlite3.Error):
-                SQLiteKVCache(db_path=ro_dir / "nested" / "cache.db", raise_on_error=True)
+                SQLiteKVCache(
+                    db_path=ro_dir / "nested" / "cache.db", raise_on_error=True
+                )
             with warnings.catch_warnings(record=True) as caught_ro_init:
                 warnings.simplefilter("always")
                 c_ro = SQLiteKVCache(
@@ -902,7 +904,9 @@ def test_sqlite_kv_cache_raise_on_error_init_get_set_close_and_compat(tmp_path):
     with pytest.raises(sqlite3.OperationalError):
         strict_drop.set_json("k", {"v": 1})
     with pytest.raises(sqlite3.OperationalError):
-        strict_drop.query_one("SELECT value_json FROM kv_cache WHERE cache_key = ?", ("k",))
+        strict_drop.query_one(
+            "SELECT value_json FROM kv_cache WHERE cache_key = ?", ("k",)
+        )
     strict_drop.close()
 
     # 5. Corrupt JSON row raises sqlite3.DataError (subclass of sqlite3.Error) when raise_on_error=True
@@ -925,9 +929,13 @@ def test_sqlite_kv_cache_raise_on_error_init_get_set_close_and_compat(tmp_path):
     # 6. close() failure raises sqlite3.Error when raise_on_error=True, swallowed when False
     class _FailingCloseConn:
         def close(self) -> None:
-            raise sqlite3.OperationalError("unable to close due to unfinalized statements")
+            raise sqlite3.OperationalError(
+                "unable to close due to unfinalized statements"
+            )
 
-    strict_close = SQLiteKVCache(db_path=tmp_path / "close_strict.db", raise_on_error=True)
+    strict_close = SQLiteKVCache(
+        db_path=tmp_path / "close_strict.db", raise_on_error=True
+    )
     real_conn = strict_close._conn
     assert real_conn is not None
     real_conn.close()
@@ -946,7 +954,9 @@ def test_sqlite_kv_cache_raise_on_error_init_get_set_close_and_compat(tmp_path):
     with pytest.raises(sqlite3.ProgrammingError):
         strict_close.query_one("SELECT 1")
 
-    lenient_close = SQLiteKVCache(db_path=tmp_path / "close_lenient.db", raise_on_error=False)
+    lenient_close = SQLiteKVCache(
+        db_path=tmp_path / "close_lenient.db", raise_on_error=False
+    )
     real_conn2 = lenient_close._conn
     assert real_conn2 is not None
     real_conn2.close()

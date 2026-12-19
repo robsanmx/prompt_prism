@@ -80,20 +80,43 @@ def test_import_agent_traces_v1_valid_dedup_and_malformed_skipped(tmp_path: Path
             "function": {
                 "name": "run_sql",
                 "description": "Execute SQL",
-                "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                },
             },
         }
     ]
     _write_agent_trace_session(
         traces,
         "sess_ok_1",
-        meta={"session_id": "sess_1", "agent": "claude-code", "agent_version": "1.2.3", "tools": tools_schema},
+        meta={
+            "session_id": "sess_1",
+            "agent": "claude-code",
+            "agent_version": "1.2.3",
+            "tools": tools_schema,
+        },
         events=[
             {"event": "user_prompt", "data": {"prompt": "Query daily active users."}},
             {"event": "skill", "data": {"skill_name": "warehouse_query"}},
-            {"event": "tool_call", "data": {"id": "c1", "tool_name": "run_sql", "tool_input": {"query": "SELECT 1"}, "tool_output": "1"}},
+            {
+                "event": "tool_call",
+                "data": {
+                    "id": "c1",
+                    "tool_name": "run_sql",
+                    "tool_input": {"query": "SELECT 1"},
+                    "tool_output": "1",
+                },
+            },
             # Second tool call in same (sess_1, L2_execution:warehouse_query) -> deduplicated
-            {"event": "tool_call", "data": {"id": "c2", "tool_name": "run_sql", "tool_input": {"query": "SELECT 2"}}},
+            {
+                "event": "tool_call",
+                "data": {
+                    "id": "c2",
+                    "tool_name": "run_sql",
+                    "tool_input": {"query": "SELECT 2"},
+                },
+            },
         ],
     )
     _write_agent_trace_session(
@@ -102,23 +125,48 @@ def test_import_agent_traces_v1_valid_dedup_and_malformed_skipped(tmp_path: Path
         meta={"session_id": "sess_2", "agent": "codex"},
         events=[
             {"event": "user_message", "data": {"content": "Open warehouse skill."}},
-            {"event": "tool_call", "data": {"tool_name": "read_file", "tool_input": {"path": "skills/warehouse_query/SKILL.md"}}},
-            {"event": "tool_result", "data": {"call_id": "call_1", "output": "# Warehouse Skill"}},
+            {
+                "event": "tool_call",
+                "data": {
+                    "tool_name": "read_file",
+                    "tool_input": {"path": "skills/warehouse_query/SKILL.md"},
+                },
+            },
+            {
+                "event": "tool_result",
+                "data": {"call_id": "call_1", "output": "# Warehouse Skill"},
+            },
             {"event": "assistant", "data": {"content": "Done."}},
         ],
     )
     # Malformed / partial sessions that must be surfaced in report.skipped
     _write_agent_trace_session(traces, "sess_bad_meta", meta="{broken json", events=[])
-    _write_agent_trace_session(traces, "sess_missing_events", meta={"session_id": "miss"}, events=None)
-    _write_agent_trace_session(traces, "sess_bad_ndjson", meta={"session_id": "bad_ev"}, events='{"event":"user"}\n{corrupt\n')
-    _write_agent_trace_session(traces, "sess_empty_events", meta={"session_id": "empty_ev"}, events="\n\n")
-    _write_agent_trace_session(traces, "sess_no_turns", meta={"session_id": "no_turns"}, events=[{"event": "noop"}])
+    _write_agent_trace_session(
+        traces, "sess_missing_events", meta={"session_id": "miss"}, events=None
+    )
+    _write_agent_trace_session(
+        traces,
+        "sess_bad_ndjson",
+        meta={"session_id": "bad_ev"},
+        events='{"event":"user"}\n{corrupt\n',
+    )
+    _write_agent_trace_session(
+        traces, "sess_empty_events", meta={"session_id": "empty_ev"}, events="\n\n"
+    )
+    _write_agent_trace_session(
+        traces,
+        "sess_no_turns",
+        meta={"session_id": "no_turns"},
+        events=[{"event": "noop"}],
+    )
 
     report = import_agent_traces(traces)
     assert report.source_format == "agent_trace_v1"
     assert report.sessions_imported == 2
     assert report.deduplicated_count == 1
-    assert len(report.checkpoints) == 3  # sess_1 (L1 + L2) + sess_2 (L1 via SKILL.md read)
+    assert (
+        len(report.checkpoints) == 3
+    )  # sess_1 (L1 + L2) + sess_2 (L1 via SKILL.md read)
 
     by_key = {(c.session_id, c.slice_id): c for c in report.checkpoints}
     assert ("sess_1", "L1_routing") in by_key
@@ -140,7 +188,13 @@ def test_import_agent_traces_v1_valid_dedup_and_malformed_skipped(tmp_path: Path
     assert s2.expected_tools == ["read_file"]
 
     skipped_names = {s["session"] for s in report.skipped}
-    assert skipped_names == {"sess_bad_meta", "sess_missing_events", "sess_bad_ndjson", "sess_empty_events", "no_turns"}
+    assert skipped_names == {
+        "sess_bad_meta",
+        "sess_missing_events",
+        "sess_bad_ndjson",
+        "sess_empty_events",
+        "no_turns",
+    }
 
     # Direct single-session directory works too (via import_sessions auto-detection)
     single = import_sessions(traces / "sess_ok_1")
@@ -167,7 +221,14 @@ def test_import_claude_code_and_codex_jsonl_transcripts(tmp_path: Path):
 
     # Claude Code transcript format
     cc_lines = [
-        {"type": "user", "sessionId": "cc_sess_1", "message": {"role": "user", "content": [{"type": "text", "text": "Analyze sales table."}]}},
+        {
+            "type": "user",
+            "sessionId": "cc_sess_1",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "Analyze sales table."}],
+            },
+        },
         {
             "type": "assistant",
             "sessionId": "cc_sess_1",
@@ -175,42 +236,91 @@ def test_import_claude_code_and_codex_jsonl_transcripts(tmp_path: Path):
                 "role": "assistant",
                 "content": [
                     {"type": "text", "text": "Activating skill."},
-                    {"type": "tool_use", "id": "tu_1", "name": "activate_skill", "input": {"name": "warehouse_query"}},
+                    {
+                        "type": "tool_use",
+                        "id": "tu_1",
+                        "name": "activate_skill",
+                        "input": {"name": "warehouse_query"},
+                    },
                 ],
             },
         },
         {
             "type": "user",
             "sessionId": "cc_sess_1",
-            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "Loaded SKILL.md"}]},
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_1",
+                        "content": "Loaded SKILL.md",
+                    }
+                ],
+            },
         },
         {
             "type": "assistant",
             "sessionId": "cc_sess_1",
             "message": {
                 "role": "assistant",
-                "content": [{"type": "tool_use", "id": "tu_2", "name": "run_sql", "input": {"query": "SELECT count(*) FROM sales"}}],
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu_2",
+                        "name": "run_sql",
+                        "input": {"query": "SELECT count(*) FROM sales"},
+                    }
+                ],
             },
         },
     ]
     cc_file = tdir / "claude_session.jsonl"
-    cc_file.write_text("".join(json.dumps(x) + "\n" for x in cc_lines), encoding="utf-8")
+    cc_file.write_text(
+        "".join(json.dumps(x) + "\n" for x in cc_lines), encoding="utf-8"
+    )
 
     # Codex rollout JSONL format
     codex_lines = [
         {"type": "session_meta", "payload": {"id": "codex_sess_2"}},
-        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run unit tests."}]}},
-        {"type": "response_item", "payload": {"type": "function_call", "call_id": "fc_1", "name": "shell", "arguments": "{\"cmd\": \"pytest\"}"}},
-        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "fc_1", "output": "5 passed"}},
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Run unit tests."}],
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "call_id": "fc_1",
+                "name": "shell",
+                "arguments": '{"cmd": "pytest"}',
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "fc_1",
+                "output": "5 passed",
+            },
+        },
     ]
     codex_file = tdir / "codex_session.jsonl"
-    codex_file.write_text("".join(json.dumps(x) + "\n" for x in codex_lines), encoding="utf-8")
+    codex_file.write_text(
+        "".join(json.dumps(x) + "\n" for x in codex_lines), encoding="utf-8"
+    )
 
     # Negative-control text-only session + one corrupt JSONL file
     neg_file = tdir / "neg_session.jsonl"
     neg_file.write_text(
-        json.dumps({"session_id": "neg_3", "role": "user", "content": "What is 2 + 2?"}) + "\n"
-        + json.dumps({"session_id": "neg_3", "role": "assistant", "content": "4"}) + "\n",
+        json.dumps({"session_id": "neg_3", "role": "user", "content": "What is 2 + 2?"})
+        + "\n"
+        + json.dumps({"session_id": "neg_3", "role": "assistant", "content": "4"})
+        + "\n",
         encoding="utf-8",
     )
     bad_file = tdir / "corrupt.jsonl"
@@ -223,8 +333,13 @@ def test_import_claude_code_and_codex_jsonl_transcripts(tmp_path: Path):
 
     by_key = {(c.session_id, c.slice_id): c for c in report.checkpoints}
     assert by_key[("cc_sess_1", "L1_routing")].expected_skill == "warehouse_query"
-    assert by_key[("cc_sess_1", "L2_execution:warehouse_query")].expected_tools == ["run_sql"]
-    assert by_key[("cc_sess_1", "L2_execution:warehouse_query")].messages[-1]["role"] == "tool"
+    assert by_key[("cc_sess_1", "L2_execution:warehouse_query")].expected_tools == [
+        "run_sql"
+    ]
+    assert (
+        by_key[("cc_sess_1", "L2_execution:warehouse_query")].messages[-1]["role"]
+        == "tool"
+    )
     assert by_key[("codex_sess_2", "default")].expected_tools == ["shell"]
     assert by_key[("neg_3", "default")].expected_tools == []
     assert by_key[("neg_3", "default")].should_trigger_skill is False
@@ -259,7 +374,9 @@ def test_split_screen_holdout_zero_session_overlap_and_jsonl_roundtrip(tmp_path:
                 )
             )
 
-    split_a = split_screen_holdout(records, holdout_fraction=0.4, seed=123, out_dir=tmp_path / "splits")
+    split_a = split_screen_holdout(
+        records, holdout_fraction=0.4, seed=123, out_dir=tmp_path / "splits"
+    )
     split_b = split_screen_holdout(records, holdout_fraction=0.4, seed=123)
 
     assert set(split_a.screen_sessions).isdisjoint(set(split_a.holdout_sessions))
@@ -310,10 +427,19 @@ def test_export_skills_eval_materializes_baseline_winner_and_cases_json(tmp_path
     repo.mkdir()
     (repo / "SKILL.md").write_text(SAMPLE_SKILL, encoding="utf-8")
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "t@example.com"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True
+    )
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True
+    )
 
     spec = auto_slice_campaign(repo, ["SKILL.md"])
     legacy_factor = next(f for f in spec.factors if "Legacy Dialect" in f.verbatim_text)
@@ -352,7 +478,9 @@ def test_export_skills_eval_materializes_baseline_winner_and_cases_json(tmp_path
         metadata={"model": "gemini/gemini-2.5-flash"},
     )
     assert res["case_count"] == 2
-    baseline_skill = (Path(res["baseline_dir"]) / "SKILL.md").read_text(encoding="utf-8")
+    baseline_skill = (Path(res["baseline_dir"]) / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
     winner_skill = (Path(res["winner_dir"]) / "SKILL.md").read_text(encoding="utf-8")
 
     # Source repo untouched; baseline matches original; winner has patch applied
@@ -367,7 +495,10 @@ def test_export_skills_eval_materializes_baseline_winner_and_cases_json(tmp_path
     cases_doc = json.loads(Path(res["cases_path"]).read_text(encoding="utf-8"))
     assert cases_doc["schema_version"] == "1.0.0"
     assert cases_doc["skill_name"] == "warehouse_query"
-    assert cases_doc["arms"] == {"baseline": {"fixture_dir": "baseline"}, "winner": {"fixture_dir": "winner"}}
+    assert cases_doc["arms"] == {
+        "baseline": {"fixture_dir": "baseline"},
+        "winner": {"fixture_dir": "winner"},
+    }
     assert len(cases_doc["cases"]) == 2
     assert cases_doc["cases"][0]["should_trigger"] is True
     assert cases_doc["cases"][0]["expected"]["expected_tools"] == ["run_sql"]

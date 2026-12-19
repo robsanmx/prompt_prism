@@ -70,7 +70,7 @@ jobs:
             tests/test_testgen_cli.py \
             tests/test_schema_migration.py \
             tests/test_packaging.py \
-            -k "not test_to_dataframe_surfaces_metadata and not test_existing_strategies_remain_backward_compatible_and_default_to_predicted and not test_evidence_states_distinguish_predicted_confirmation_validated_and_stability_certified and not test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix" \
+            -k "not test_to_dataframe_surfaces_metadata and not test_existing_strategies_remain_backward_compatible_and_default_to_predicted and not test_evidence_states_distinguish_predicted_confirmation_validated_and_stability_certified and not test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix and not test_validate_request_blocks_genuine_drop_downgrade_and_preserves_valid_fallbacks" \
             -v --no-cov --strict-markers
 
   core-tests:

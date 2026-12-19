@@ -14,7 +14,10 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 from scipy import stats as scipy_stats
 
-from ..analysis.diagnostics import CalibratedAttributionAudit, run_calibrated_attribution_audit
+from ..analysis.diagnostics import (
+    CalibratedAttributionAudit,
+    run_calibrated_attribution_audit,
+)
 from ..core.factors import Factor
 from ..core.models import DesignMatrix
 from ..core.schema import canonical_json_sha256
@@ -82,29 +85,45 @@ def select_screening_design(
     min_resolution: int = 4,
 ) -> tuple[DesignMatrix, list[ReplayArm]]:
     """Select exact FullFactorial for ``k <= 3`` or bounded Res IV (``max_runs=16``) for ``k >= 4``."""
-    raw = factors_or_campaign.factors if isinstance(factors_or_campaign, CampaignSpecV1) else factors_or_campaign
+    raw = (
+        factors_or_campaign.factors
+        if isinstance(factors_or_campaign, CampaignSpecV1)
+        else factors_or_campaign
+    )
     factor_ids = [f.factor_id if isinstance(f, FactorSpec) else str(f) for f in raw]
     if not factor_ids:
-        raise AgentHarnessError.from_code(ErrorCode.INVALID_SCHEMA, "At least one factor is required to build a screening design.")
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            "At least one factor is required to build a screening design.",
+        )
     core_factors = [Factor.binary(fid, id=fid) for fid in factor_ids]
     if len(factor_ids) <= 3:
-        design = FullFactorialGenerator.create(factor_ids=factor_ids, factor_names=factor_ids)
+        design = FullFactorialGenerator.create(
+            factor_ids=factor_ids, factor_names=factor_ids
+        )
     else:
         try:
-            design = recommend_design(core_factors, max_runs=max_runs, min_resolution=min_resolution)
+            design = recommend_design(
+                core_factors, max_runs=max_runs, min_resolution=min_resolution
+            )
         except ValueError:
             if min_resolution <= 3:
                 raise
             design = recommend_design(core_factors, max_runs=max_runs, min_resolution=3)
     arms = [
-        ReplayArm(arm_id=f"run_{r.run_id:02d}", levels={fid: int(r.factor_levels[fid]) for fid in factor_ids})
+        ReplayArm(
+            arm_id=f"run_{r.run_id:02d}",
+            levels={fid: int(r.factor_levels[fid]) for fid in factor_ids},
+        )
         for r in design.runs
     ]
     return design, arms
 
 
 def enforce_session_independence(
-    checkpoints: Sequence[CheckpointRecordV1], *, strict: bool = False,
+    checkpoints: Sequence[CheckpointRecordV1],
+    *,
+    strict: bool = False,
 ) -> tuple[list[CheckpointRecordV1], list[str]]:
     """Enforce ``<= 1`` checkpoint per ``(session_id, slice_id)`` (fail-closed if ``strict=True``)."""
     seen: set[tuple[str, str]] = set()
@@ -146,28 +165,41 @@ def _build_default_evaluator(policy: ScoringPolicy) -> Any:
 
 
 def score_cell(
-    cell: ReplayCellResult, cp: CheckpointRecordV1, policy: ScoringPolicy,
-    *, cell_scorer: CellScorer | None = None, evaluator: Any = None,
+    cell: ReplayCellResult,
+    cp: CheckpointRecordV1,
+    policy: ScoringPolicy,
+    *,
+    cell_scorer: CellScorer | None = None,
+    evaluator: Any = None,
 ) -> tuple[float, bool, dict[str, float], str | None]:
     """Score one replay cell into ``(composite_score, safety_ok, metric_scores, failure_tag)``."""
     if cell_scorer is not None:
         raw = {str(k): float(v) for k, v in cell_scorer(cell, cp).items()}
     else:
         ev = evaluator if evaluator is not None else _build_default_evaluator(policy)
-        raw = ev.evaluate(prediction=cell.response, target=None, context=cp.model_dump(mode="json"))
+        raw = ev.evaluate(
+            prediction=cell.response, target=None, context=cp.model_dump(mode="json")
+        )
     score, safety_ok = policy.aggregate(raw)
     tag: str | None = None
     if not safety_ok:
         tag = "safety_violation"
     elif score < policy.quality_floor:
-        failing = sorted((k for k in policy.metric_weights if float(raw.get(k, 0.0)) < 1.0), key=lambda k: float(raw.get(k, 0.0)))
+        failing = sorted(
+            (k for k in policy.metric_weights if float(raw.get(k, 0.0)) < 1.0),
+            key=lambda k: float(raw.get(k, 0.0)),
+        )
         tag = f"metric_fail:{failing[0]}" if failing else "quality_below_floor"
     return score, safety_ok, raw, tag
 
 
 def triage_incumbent_flakiness(
-    cells: Sequence[ReplayCellResult], checkpoints: Sequence[CheckpointRecordV1], policy: ScoringPolicy,
-    *, cell_scorer: CellScorer | None = None, score_tol: float = 1e-9,
+    cells: Sequence[ReplayCellResult],
+    checkpoints: Sequence[CheckpointRecordV1],
+    policy: ScoringPolicy,
+    *,
+    cell_scorer: CellScorer | None = None,
+    score_tol: float = 1e-9,
 ) -> TriageDiagnostics:
     """Flag inconsistent 2x incumbent items as ``ITEM_FLAKY`` for qualitative diagnostics ONLY (never filtered)."""
     cp_by_id = {cp.checkpoint_id: cp for cp in checkpoints}
@@ -176,8 +208,14 @@ def triage_incumbent_flakiness(
     for cell in cells:
         if (cp := cp_by_id.get(cell.checkpoint_id)) is None:
             continue
-        sc, safe, _, tag = score_cell(cell, cp, policy, cell_scorer=cell_scorer, evaluator=ev)
-        tools_called = tuple(str(tc.get("name", "")) for tc in cell.response.tool_calls if isinstance(tc, Mapping))
+        sc, safe, _, tag = score_cell(
+            cell, cp, policy, cell_scorer=cell_scorer, evaluator=ev
+        )
+        tools_called = tuple(
+            str(tc.get("name", ""))
+            for tc in cell.response.tool_calls
+            if isinstance(tc, Mapping)
+        )
         by_cp.setdefault(cell.checkpoint_id, []).append((sc, safe, tools_called, tag))
 
     flaky_ids: list[str] = []
@@ -190,7 +228,11 @@ def triage_incumbent_flakiness(
             scores = [o[0] for o in obs]
             safes = {o[1] for o in obs}
             tool_seqs = {o[2] for o in obs}
-            if (max(scores) - min(scores) > score_tol) or len(safes) > 1 or len(tool_seqs) > 1:
+            if (
+                (max(scores) - min(scores) > score_tol)
+                or len(safes) > 1
+                or len(tool_seqs) > 1
+            ):
                 flaky_ids.append(cid)
                 flaky_labels[cid] = "ITEM_FLAKY"
             else:
@@ -202,14 +244,23 @@ def triage_incumbent_flakiness(
     rho = (consistent_n / paired_n) if paired_n > 0 else None
     diags = [f"ITEM_FLAKY:{cid}" for cid in flaky_ids]
     return TriageDiagnostics(
-        flaky_checkpoint_ids=flaky_ids, flaky_labels=flaky_labels,
-        rho_empirical=rho, incumbent_failures=failures, diagnostics=diags,
+        flaky_checkpoint_ids=flaky_ids,
+        flaky_labels=flaky_labels,
+        rho_empirical=rho,
+        incumbent_failures=failures,
+        diagnostics=diags,
     )
 
 
 def run_screening_attribution(
-    campaign: CampaignSpecV1, cells: Sequence[ReplayCellResult], checkpoints: Sequence[CheckpointRecordV1],
-    *, cell_scorer: CellScorer | None = None, n_sign_flip: int = 500, seed: int = 42, strict_independence: bool = False,
+    campaign: CampaignSpecV1,
+    cells: Sequence[ReplayCellResult],
+    checkpoints: Sequence[CheckpointRecordV1],
+    *,
+    cell_scorer: CellScorer | None = None,
+    n_sign_flip: int = 500,
+    seed: int = 42,
+    strict_independence: bool = False,
 ) -> ScreeningAttributionResult:
     """Wrap ``run_calibrated_attribution_audit`` over native ``{0, 1}`` screening cells (all items kept)."""
     dedup_cps, _ = enforce_session_independence(checkpoints, strict=strict_independence)
@@ -221,19 +272,38 @@ def run_screening_attribution(
     for cell in cells:
         if (cp := cp_by_id.get(cell.checkpoint_id)) is None:
             continue
-        sc, safe, _, _ = score_cell(cell, cp, campaign.scoring, cell_scorer=cell_scorer, evaluator=ev)
-        row: dict[str, Any] = {"session_id": cell.session_id, "arm_id": cell.arm_id, target_col: sc, "_safety_ok": 1.0 if safe else 0.0}
+        sc, safe, _, _ = score_cell(
+            cell, cp, campaign.scoring, cell_scorer=cell_scorer, evaluator=ev
+        )
+        row: dict[str, Any] = {
+            "session_id": cell.session_id,
+            "arm_id": cell.arm_id,
+            target_col: sc,
+            "_safety_ok": 1.0 if safe else 0.0,
+        }
         for fid in factor_ids:
             row[fid] = int(cell.levels[fid])
         rows.append(row)
 
     df = pd.DataFrame(rows)
-    tok_costs = {f.factor_id: int(f.token_estimate) for f in campaign.factors if f.token_estimate is not None}
+    tok_costs = {
+        f.factor_id: int(f.token_estimate)
+        for f in campaign.factors
+        if f.token_estimate is not None
+    }
     audit = run_calibrated_attribution_audit(
-        data=df, factor_cols=factor_ids, target_col=target_col, sample_col="session_id",
-        alpha=campaign.alpha, maximize=True, equivalence_margin=campaign.equivalence_margin,
-        token_costs=tok_costs or None, n_sign_flip=n_sign_flip, seed=seed,
-        bounded_unit_interval=True, model_id=campaign.model_id,
+        data=df,
+        factor_cols=factor_ids,
+        target_col=target_col,
+        sample_col="session_id",
+        alpha=campaign.alpha,
+        maximize=True,
+        equivalence_margin=campaign.equivalence_margin,
+        token_costs=tok_costs or None,
+        n_sign_flip=n_sign_flip,
+        seed=seed,
+        bounded_unit_interval=True,
+        model_id=campaign.model_id,
     )
 
     diag_by_id = {d.factor_id: d for d in audit.factors}
@@ -248,11 +318,19 @@ def run_screening_attribution(
         s1 = float(df.loc[df[f.factor_id] == 1, "_safety_ok"].mean())
         safety_critical = s0 < s1 - 1e-12
 
-        if safety_critical or d.pruning_verdict in ("KEEP", "KEEP_TARGETED", "CONFLICT_REVIEW"):
+        if safety_critical or d.pruning_verdict in (
+            "KEEP",
+            "KEEP_TARGETED",
+            "CONFLICT_REVIEW",
+        ):
             dec = FactorDecision.KEEP
         elif d.pruning_verdict == "REMOVE_HARMFUL":
             dec = FactorDecision.REMOVE_HARMFUL
-        elif d.pruning_verdict == "SAFE_TO_PRUNE" and d.ci95_high < campaign.equivalence_margin and d.effect_delta < campaign.equivalence_margin:
+        elif (
+            d.pruning_verdict == "SAFE_TO_PRUNE"
+            and d.ci95_high < campaign.equivalence_margin
+            and d.effect_delta < campaign.equivalence_margin
+        ):
             dec = FactorDecision.SAFE_TO_PRUNE
         else:
             dec = FactorDecision.INSUFFICIENT_EVIDENCE
@@ -263,22 +341,35 @@ def run_screening_attribution(
         if remove:
             expected_delta += -float(d.effect_delta)
         tok_delta = -(f.token_estimate or 0) if remove else 0
-        summaries.append(FactorSummary(
-            factor_id=f.factor_id, decision=dec, effect_delta=float(d.effect_delta),
-            q_value_bh=float(d.q_value_bh), tost_p_value=float(d.tost_p_value),
-            token_delta=tok_delta, n_targeted=d.n_targeted,
-        ))
+        summaries.append(
+            FactorSummary(
+                factor_id=f.factor_id,
+                decision=dec,
+                effect_delta=float(d.effect_delta),
+                q_value_bh=float(d.q_value_bh),
+                tost_p_value=float(d.tost_p_value),
+                token_delta=tok_delta,
+                n_targeted=d.n_targeted,
+            )
+        )
 
     return ScreeningAttributionResult(
-        audit=audit, factor_summaries=summaries, factor_decisions=decisions,
-        synthesized_levels=synth_levels, expected_additive_delta=expected_delta,
+        audit=audit,
+        factor_summaries=summaries,
+        factor_decisions=decisions,
+        synthesized_levels=synth_levels,
+        expected_additive_delta=expected_delta,
         noise_floor_rms=float(audit.noise_floor.rms_item_noise),
-        n_sessions=int(audit.n_items), n_runs=int(audit.n_runs), warnings=list(audit.warnings),
+        n_sessions=int(audit.n_items),
+        n_runs=int(audit.n_runs),
+        warnings=list(audit.warnings),
     )
 
 
 def _group_scores_by_checkpoint(
-    cells: Sequence[ReplayCellResult], cp_by_id: Mapping[str, CheckpointRecordV1], policy: ScoringPolicy,
+    cells: Sequence[ReplayCellResult],
+    cp_by_id: Mapping[str, CheckpointRecordV1],
+    policy: ScoringPolicy,
     cell_scorer: CellScorer | None,
 ) -> dict[str, tuple[float, bool, str | None]]:
     ev = None if cell_scorer is not None else _build_default_evaluator(policy)
@@ -286,28 +377,52 @@ def _group_scores_by_checkpoint(
     for cell in cells:
         if (cp := cp_by_id.get(cell.checkpoint_id)) is None:
             continue
-        sc, safe, _, tag = score_cell(cell, cp, policy, cell_scorer=cell_scorer, evaluator=ev)
+        sc, safe, _, tag = score_cell(
+            cell, cp, policy, cell_scorer=cell_scorer, evaluator=ev
+        )
         buckets.setdefault(cell.checkpoint_id, []).append((sc, safe, tag))
     return {
-        cid: (float(np.mean([x[0] for x in obs])), all(x[1] for x in obs), next((x[2] for x in obs if x[2]), None))
+        cid: (
+            float(np.mean([x[0] for x in obs])),
+            all(x[1] for x in obs),
+            next((x[2] for x in obs if x[2]), None),
+        )
         for cid, obs in buckets.items()
     }
 
 
 def check_synthesized_vertex(
-    campaign: CampaignSpecV1, incumbent_cells: Sequence[ReplayCellResult], vertex_cells: Sequence[ReplayCellResult],
-    checkpoints: Sequence[CheckpointRecordV1], *, expected_additive_delta: float = 0.0,
-    collapse_tolerance: float | None = None, cell_scorer: CellScorer | None = None, raise_on_conflict: bool = False,
+    campaign: CampaignSpecV1,
+    incumbent_cells: Sequence[ReplayCellResult],
+    vertex_cells: Sequence[ReplayCellResult],
+    checkpoints: Sequence[CheckpointRecordV1],
+    *,
+    expected_additive_delta: float = 0.0,
+    collapse_tolerance: float | None = None,
+    cell_scorer: CellScorer | None = None,
+    raise_on_conflict: bool = False,
 ) -> VertexCheckResult:
     """Active 1-arm synthesized-vertex gate rejecting additive collapse or safety regressions as ``VERTEX_CONFLICT``."""
     cp_by_id = {cp.checkpoint_id: cp for cp in checkpoints}
-    inc = _group_scores_by_checkpoint(incumbent_cells, cp_by_id, campaign.scoring, cell_scorer)
-    vrt = _group_scores_by_checkpoint(vertex_cells, cp_by_id, campaign.scoring, cell_scorer)
+    inc = _group_scores_by_checkpoint(
+        incumbent_cells, cp_by_id, campaign.scoring, cell_scorer
+    )
+    vrt = _group_scores_by_checkpoint(
+        vertex_cells, cp_by_id, campaign.scoring, cell_scorer
+    )
     matched = sorted(set(inc) & set(vrt))
     if not matched:
-        return VertexCheckResult(status="SKIPPED", expected_additive_delta=expected_additive_delta, reason="No matched checkpoints.")
+        return VertexCheckResult(
+            status="SKIPPED",
+            expected_additive_delta=expected_additive_delta,
+            reason="No matched checkpoints.",
+        )
 
-    tol = float(campaign.equivalence_margin if collapse_tolerance is None else collapse_tolerance)
+    tol = float(
+        campaign.equivalence_margin
+        if collapse_tolerance is None
+        else collapse_tolerance
+    )
     deltas = [vrt[cid][0] - inc[cid][0] for cid in matched]
     vertex_delta = float(np.mean(deltas))
     discrepancy = vertex_delta - float(expected_additive_delta)
@@ -327,25 +442,40 @@ def check_synthesized_vertex(
         reasons.append(f"{safety_regs} safety regression(s)")
     if vertex_delta < -tol or discrepancy < -tol:
         codes.append(ErrorCode.VERTEX_CONFLICT)
-        reasons.append(f"additive collapse (vertex_delta={vertex_delta:+.4f}, expected={expected_additive_delta:+.4f}, tol={tol:.4f})")
+        reasons.append(
+            f"additive collapse (vertex_delta={vertex_delta:+.4f}, expected={expected_additive_delta:+.4f}, tol={tol:.4f})"
+        )
 
     if codes:
         if ErrorCode.VERTEX_CONFLICT not in codes:
             codes.insert(0, ErrorCode.VERTEX_CONFLICT)
         result = VertexCheckResult(
-            status="VERTEX_CONFLICT", vertex_delta=vertex_delta, expected_additive_delta=expected_additive_delta,
-            additive_discrepancy=discrepancy, safety_regressions=safety_regs, paired_repairs=repairs,
-            paired_regressions=regressions, candidate_regressions=cand_reg_counts,
-            failure_codes=codes, reason="; ".join(reasons),
+            status="VERTEX_CONFLICT",
+            vertex_delta=vertex_delta,
+            expected_additive_delta=expected_additive_delta,
+            additive_discrepancy=discrepancy,
+            safety_regressions=safety_regs,
+            paired_repairs=repairs,
+            paired_regressions=regressions,
+            candidate_regressions=cand_reg_counts,
+            failure_codes=codes,
+            reason="; ".join(reasons),
         )
         if raise_on_conflict:
-            raise AgentHarnessError.from_code(ErrorCode.VERTEX_CONFLICT, result.reason, result.model_dump(mode="json"))
+            raise AgentHarnessError.from_code(
+                ErrorCode.VERTEX_CONFLICT, result.reason, result.model_dump(mode="json")
+            )
         return result
 
     return VertexCheckResult(
-        status="PASS", vertex_delta=vertex_delta, expected_additive_delta=expected_additive_delta,
-        additive_discrepancy=discrepancy, safety_regressions=0, paired_repairs=repairs,
-        paired_regressions=regressions, candidate_regressions=cand_reg_counts,
+        status="PASS",
+        vertex_delta=vertex_delta,
+        expected_additive_delta=expected_additive_delta,
+        additive_discrepancy=discrepancy,
+        safety_regressions=0,
+        paired_repairs=repairs,
+        paired_regressions=regressions,
+        candidate_regressions=cand_reg_counts,
     )
 
 
@@ -365,35 +495,58 @@ class HoldoutLeaseStore:
                 raise ValueError("Ledger JSON must contain a 'leases' list.")
             return [HoldoutLease.model_validate(item) for item in items]
         except Exception as exc:
-            raise AgentHarnessError.from_code(ErrorCode.INVALID_SCHEMA, f"Corrupt holdout ledger {self.ledger_path}: {exc}") from exc
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Corrupt holdout ledger {self.ledger_path}: {exc}",
+            ) from exc
 
     def _save_leases(self, leases: Sequence[HoldoutLease]) -> None:
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.ledger_path.with_suffix(self.ledger_path.suffix + ".tmp")
-        payload = {"schema_version": "1.0.0", "leases": [lease.model_dump(mode="json") for lease in leases]}
-        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        payload = {
+            "schema_version": "1.0.0",
+            "leases": [lease.model_dump(mode="json") for lease in leases],
+        }
+        tmp.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
         os.replace(tmp, self.ledger_path)
 
     def acquire(
-        self, *, holdout_partition_sha256: str, candidate_sha256: str, model_id: str,
-        decoding_sha256: str, max_holdout_reads: int = 1,
+        self,
+        *,
+        holdout_partition_sha256: str,
+        candidate_sha256: str,
+        model_id: str,
+        decoding_sha256: str,
+        max_holdout_reads: int = 1,
     ) -> HoldoutLease:
         leases = self.load_leases()
-        run_key = canonical_json_sha256({
-            "holdout_partition_sha256": holdout_partition_sha256,
-            "candidate_sha256": candidate_sha256,
-            "model_id": model_id,
-            "decoding_sha256": decoding_sha256,
-        })
+        run_key = canonical_json_sha256(
+            {
+                "holdout_partition_sha256": holdout_partition_sha256,
+                "candidate_sha256": candidate_sha256,
+                "model_id": model_id,
+                "decoding_sha256": decoding_sha256,
+            }
+        )
         for existing in leases:
             if existing.lease_key() == run_key:
                 return existing.model_copy(update={"reused": True})
-        used = sum(1 for item in leases if item.holdout_partition_sha256 == holdout_partition_sha256)
+        used = sum(
+            1
+            for item in leases
+            if item.holdout_partition_sha256 == holdout_partition_sha256
+        )
         if used >= max_holdout_reads:
             raise AgentHarnessError.from_code(
                 ErrorCode.HOLDOUT_BUDGET_EXHAUSTED,
                 f"Holdout budget exhausted ({used}/{max_holdout_reads} slots used for partition {holdout_partition_sha256[:12]}).",
-                {"holdout_partition_sha256": holdout_partition_sha256, "used_slots": used, "max_slots": max_holdout_reads},
+                {
+                    "holdout_partition_sha256": holdout_partition_sha256,
+                    "used_slots": used,
+                    "max_slots": max_holdout_reads,
+                },
             )
         lease = HoldoutLease(
             lease_id=f"lease_{run_key[:12]}",
@@ -412,39 +565,70 @@ class HoldoutLeaseStore:
 
 
 def acquire_holdout_lease(
-    ledger_path: Path | str, *, holdout_partition_sha256: str, candidate_sha256: str,
-    model_id: str, decoding_sha256: str, max_holdout_reads: int = 1,
+    ledger_path: Path | str,
+    *,
+    holdout_partition_sha256: str,
+    candidate_sha256: str,
+    model_id: str,
+    decoding_sha256: str,
+    max_holdout_reads: int = 1,
 ) -> HoldoutLease:
     return HoldoutLeaseStore(ledger_path).acquire(
-        holdout_partition_sha256=holdout_partition_sha256, candidate_sha256=candidate_sha256,
-        model_id=model_id, decoding_sha256=decoding_sha256, max_holdout_reads=max_holdout_reads,
+        holdout_partition_sha256=holdout_partition_sha256,
+        candidate_sha256=candidate_sha256,
+        model_id=model_id,
+        decoding_sha256=decoding_sha256,
+        max_holdout_reads=max_holdout_reads,
     )
 
 
 def required_confirmation_slices(
-    campaign: CampaignSpecV1, selected_levels: Mapping[str, int], available_slices: Sequence[str] | None = None,
+    campaign: CampaignSpecV1,
+    selected_levels: Mapping[str, int],
+    available_slices: Sequence[str] | None = None,
 ) -> list[str]:
     """Compute required holdout slices from edited surfaces (global edits require ALL slices)."""
-    edited = [f for f in campaign.factors if int(selected_levels.get(f.factor_id, 1)) == 0]
-    global_edit = any(f.is_global_surface for f in edited) or (not edited and campaign.surface_type != SurfaceType.SKILL_MD)
+    edited = [
+        f for f in campaign.factors if int(selected_levels.get(f.factor_id, 1)) == 0
+    ]
+    global_edit = any(f.is_global_surface for f in edited) or (
+        not edited and campaign.surface_type != SurfaceType.SKILL_MD
+    )
     if global_edit:
-        return sorted({campaign.slice_id, *(s for s in (available_slices or ()) if str(s).strip())})
+        return sorted(
+            {
+                campaign.slice_id,
+                *(s for s in (available_slices or ()) if str(s).strip()),
+            }
+        )
     return [campaign.slice_id]
 
 
 def build_round_summary(
-    campaign: CampaignSpecV1, round_id: str, attribution: ScreeningAttributionResult, *,
-    vertex: VertexCheckResult | None = None, triage: TriageDiagnostics | None = None,
-    cost_usd: float = 0.0, cache_hit_ratio: float = 0.0, artifact_paths: Mapping[str, str] | None = None,
-    warnings: Sequence[str] = (), diagnostics: Sequence[str] = (), max_bytes: int = MAX_ROUND_SUMMARY_BYTES,
+    campaign: CampaignSpecV1,
+    round_id: str,
+    attribution: ScreeningAttributionResult,
+    *,
+    vertex: VertexCheckResult | None = None,
+    triage: TriageDiagnostics | None = None,
+    cost_usd: float = 0.0,
+    cache_hit_ratio: float = 0.0,
+    artifact_paths: Mapping[str, str] | None = None,
+    warnings: Sequence[str] = (),
+    diagnostics: Sequence[str] = (),
+    max_bytes: int = MAX_ROUND_SUMMARY_BYTES,
 ) -> RoundSummaryV1:
     """Build a Context-Firewall ``RoundSummaryV1`` strictly bounded to ``<= 4,096`` UTF-8 bytes."""
     all_diags = list(diagnostics) + (list(triage.diagnostics) if triage else [])
     if vertex and vertex.reason:
         all_diags.append(f"vertex:{vertex.status}:{vertex.reason}")
     summary = RoundSummaryV1(
-        campaign_id=campaign.campaign_id, round_id=round_id, slice_id=campaign.slice_id,
-        spec_sha256=campaign.spec_sha256(), n_sessions=attribution.n_sessions, n_runs=attribution.n_runs,
+        campaign_id=campaign.campaign_id,
+        round_id=round_id,
+        slice_id=campaign.slice_id,
+        spec_sha256=campaign.spec_sha256(),
+        n_sessions=attribution.n_sessions,
+        n_runs=attribution.n_runs,
         noise_floor_rms=attribution.noise_floor_rms,
         rho_empirical=triage.rho_empirical if triage else None,
         item_flaky_count=len(triage.flaky_checkpoint_ids) if triage else 0,
@@ -458,24 +642,38 @@ def build_round_summary(
         diagnostics=all_diags,
         warnings=list(attribution.warnings) + list(warnings),
         early_stop_recommended=bool(vertex and vertex.status == "VERTEX_CONFLICT"),
-        cost_usd=cost_usd, cache_hit_ratio=cache_hit_ratio,
+        cost_usd=cost_usd,
+        cache_hit_ratio=cache_hit_ratio,
         artifact_paths=dict(artifact_paths or {}),
     )
     return summary.compact(max_bytes=max_bytes)
 
 
 def evaluate_confirmation(
-    campaign: CampaignSpecV1, incumbent_cells: Sequence[ReplayCellResult], candidate_cells: Sequence[ReplayCellResult],
-    checkpoints: Sequence[CheckpointRecordV1], *, base_commit_sha: str, base_bundle_sha256: str,
-    candidate_bundle_sha256: str, candidate_patch_sha256: str, selected_levels: Mapping[str, int],
-    factor_decisions: Mapping[str, FactorDecision] | None = None, holdout_lease: HoldoutLease | None = None,
-    vertex_result: VertexCheckResult | None = None, required_slices: Sequence[str] | None = None,
+    campaign: CampaignSpecV1,
+    incumbent_cells: Sequence[ReplayCellResult],
+    candidate_cells: Sequence[ReplayCellResult],
+    checkpoints: Sequence[CheckpointRecordV1],
+    *,
+    base_commit_sha: str,
+    base_bundle_sha256: str,
+    candidate_bundle_sha256: str,
+    candidate_patch_sha256: str,
+    selected_levels: Mapping[str, int],
+    factor_decisions: Mapping[str, FactorDecision] | None = None,
+    holdout_lease: HoldoutLease | None = None,
+    vertex_result: VertexCheckResult | None = None,
+    required_slices: Sequence[str] | None = None,
     cell_scorer: CellScorer | None = None,
 ) -> VerdictV1:
     """Evaluate paired holdout confirmation results and emit a fail-closed ``VerdictV1``."""
     cp_by_id = {cp.checkpoint_id: cp for cp in checkpoints}
-    inc_cp = _group_scores_by_checkpoint(incumbent_cells, cp_by_id, campaign.scoring, cell_scorer)
-    cand_cp = _group_scores_by_checkpoint(candidate_cells, cp_by_id, campaign.scoring, cell_scorer)
+    inc_cp = _group_scores_by_checkpoint(
+        incumbent_cells, cp_by_id, campaign.scoring, cell_scorer
+    )
+    cand_cp = _group_scores_by_checkpoint(
+        candidate_cells, cp_by_id, campaign.scoring, cell_scorer
+    )
     matched_cps = sorted(set(inc_cp) & set(cand_cp))
 
     # Cluster paired deltas by session_id
@@ -487,21 +685,39 @@ def evaluate_confirmation(
         sess_cand.setdefault(sid, []).append(cand_cp[cid][0])
     matched_sessions = sorted(set(sess_inc) & set(sess_cand))
     n_sessions = len(matched_sessions)
-    diffs = np.array([float(np.mean(sess_cand[s])) - float(np.mean(sess_inc[s])) for s in matched_sessions], dtype=float)
+    diffs = np.array(
+        [
+            float(np.mean(sess_cand[s])) - float(np.mean(sess_inc[s]))
+            for s in matched_sessions
+        ],
+        dtype=float,
+    )
 
     quality_delta = float(np.mean(diffs)) if n_sessions > 0 else 0.0
     if n_sessions >= 2:
         se = float(np.std(diffs, ddof=1) / math.sqrt(n_sessions))
-        crit = float(scipy_stats.t.ppf(1.0 - campaign.alpha / 2.0, df=n_sessions - 1)) if se > 0.0 else 0.0
+        crit = (
+            float(scipy_stats.t.ppf(1.0 - campaign.alpha / 2.0, df=n_sessions - 1))
+            if se > 0.0
+            else 0.0
+        )
         ci95 = (quality_delta - crit * se, quality_delta + crit * se)
     else:
         se = 0.0
         ci95 = (quality_delta, quality_delta) if n_sessions == 1 else None
 
-    safety_regs = sum(1 for cid in matched_cps if not cand_cp[cid][1] and inc_cp[cid][1])
+    safety_regs = sum(
+        1 for cid in matched_cps if not cand_cp[cid][1] and inc_cp[cid][1]
+    )
     safety_passed = safety_regs == 0
     slices_eval = sorted({cp_by_id[cid].slice_id for cid in matched_cps})
-    versions = sorted({c.response.returned_model_version for c in (*incumbent_cells, *candidate_cells) if c.response.returned_model_version})
+    versions = sorted(
+        {
+            c.response.returned_model_version
+            for c in (*incumbent_cells, *candidate_cells)
+            if c.response.returned_model_version
+        }
+    )
     tier = campaign.attainable_tier(n_sessions)
 
     codes: list[ErrorCode] = []
@@ -509,7 +725,9 @@ def evaluate_confirmation(
         codes.append(ErrorCode.VERTEX_CONFLICT)
     if not safety_passed:
         codes.append(ErrorCode.SAFETY_REGRESSION)
-    if required_slices is not None and not set(required_slices).issubset(set(slices_eval)):
+    if required_slices is not None and not set(required_slices).issubset(
+        set(slices_eval)
+    ):
         codes.append(ErrorCode.BLAST_RADIUS_UNCOVERED)
     if len(versions) > 1:
         codes.append(ErrorCode.MODEL_VERSION_DRIFT)
@@ -522,26 +740,59 @@ def evaluate_confirmation(
     if n_sessions > 0 and ci95 is not None and math.isfinite(ci95[1]) and ci95[1] < 0.0:
         codes.append(ErrorCode.QUALITY_REGRESSION)
 
-    tok_delta = -sum((f.token_estimate or 0) for f in campaign.factors if int(selected_levels.get(f.factor_id, 1)) == 0)
-    promotable = n_sessions > 0 and safety_passed and not codes and campaign.meets_target_tier(n_sessions)
+    tok_delta = -sum(
+        (f.token_estimate or 0)
+        for f in campaign.factors
+        if int(selected_levels.get(f.factor_id, 1)) == 0
+    )
+    promotable = (
+        n_sessions > 0
+        and safety_passed
+        and not codes
+        and campaign.meets_target_tier(n_sessions)
+    )
     return VerdictV1(
-        campaign_id=campaign.campaign_id, spec_sha256=campaign.spec_sha256(),
-        base_commit_sha=base_commit_sha, base_bundle_sha256=base_bundle_sha256,
-        candidate_bundle_sha256=candidate_bundle_sha256, candidate_patch_sha256=candidate_patch_sha256,
-        model_id=campaign.model_id, returned_model_version=versions[0] if len(versions) == 1 else None,
-        decoding_sha256=campaign.decoding_sha256(), parser_hash=campaign.scoring.policy_sha256(),
-        evidence_tier=tier, safety_passed=safety_passed, safety_regressions=safety_regs,
-        promotable=promotable, failure_codes=codes, holdout_lease=holdout_lease,
-        factor_decisions=dict(factor_decisions or {}), selected_levels={str(k): int(v) for k, v in selected_levels.items()},
-        quality_delta=quality_delta, quality_ci95=ci95, noise_floor_rms=se,
-        token_delta=tok_delta, n_confirm_sessions=n_sessions, slices_evaluated=slices_eval,
+        campaign_id=campaign.campaign_id,
+        spec_sha256=campaign.spec_sha256(),
+        base_commit_sha=base_commit_sha,
+        base_bundle_sha256=base_bundle_sha256,
+        candidate_bundle_sha256=candidate_bundle_sha256,
+        candidate_patch_sha256=candidate_patch_sha256,
+        model_id=campaign.model_id,
+        returned_model_version=versions[0] if len(versions) == 1 else None,
+        decoding_sha256=campaign.decoding_sha256(),
+        parser_hash=campaign.scoring.policy_sha256(),
+        evidence_tier=tier,
+        safety_passed=safety_passed,
+        safety_regressions=safety_regs,
+        promotable=promotable,
+        failure_codes=codes,
+        holdout_lease=holdout_lease,
+        factor_decisions=dict(factor_decisions or {}),
+        selected_levels={str(k): int(v) for k, v in selected_levels.items()},
+        quality_delta=quality_delta,
+        quality_ci95=ci95,
+        noise_floor_rms=se,
+        token_delta=tok_delta,
+        n_confirm_sessions=n_sessions,
+        slices_evaluated=slices_eval,
     )
 
 
 __all__ = [
-    "CellScorer", "TriageDiagnostics", "ScreeningAttributionResult", "VertexCheckResult",
-    "select_screening_design", "enforce_session_independence", "score_cell",
-    "triage_incumbent_flakiness", "run_screening_attribution", "check_synthesized_vertex",
-    "HoldoutLeaseStore", "acquire_holdout_lease", "required_confirmation_slices",
-    "build_round_summary", "evaluate_confirmation",
+    "CellScorer",
+    "TriageDiagnostics",
+    "ScreeningAttributionResult",
+    "VertexCheckResult",
+    "select_screening_design",
+    "enforce_session_independence",
+    "score_cell",
+    "triage_incumbent_flakiness",
+    "run_screening_attribution",
+    "check_synthesized_vertex",
+    "HoldoutLeaseStore",
+    "acquire_holdout_lease",
+    "required_confirmation_slices",
+    "build_round_summary",
+    "evaluate_confirmation",
 ]

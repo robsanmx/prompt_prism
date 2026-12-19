@@ -123,14 +123,14 @@ def _validate_and_copy_tools(
     validated: List[Dict[str, Any]] = []
     for idx, tool in enumerate(tools):
         if not isinstance(tool, dict):
-            raise TypeError(
-                f"tools[{idx}] must be a dict, got {type(tool).__name__}."
-            )
+            raise TypeError(f"tools[{idx}] must be a dict, got {type(tool).__name__}.")
         if tool.get("type") == "function" and "function" in tool:
             fn_spec = tool["function"]
-            if not isinstance(fn_spec, dict) or not isinstance(
-                fn_spec.get("name"), str
-            ) or not fn_spec["name"].strip():
+            if (
+                not isinstance(fn_spec, dict)
+                or not isinstance(fn_spec.get("name"), str)
+                or not fn_spec["name"].strip()
+            ):
                 raise ValueError(
                     f"tools[{idx}]['function'] must be a dict with a non-empty string 'name'."
                 )
@@ -495,7 +495,8 @@ class PromptTemplate:
         tool_choice: Optional[Any] = None,
     ) -> PromptTemplate:
         """Build a multi-turn agent chat template with literal system clauses,
-        structured checkpoint ``messages[]`` passthrough, and non-interpolated ``tools[]``."""
+        structured checkpoint ``messages[]`` passthrough, and non-interpolated ``tools[]``.
+        """
         template = cls(
             default_role="user",
             mode="chat",
@@ -815,10 +816,7 @@ class PromptComposer:
                         continue
                     r_lbl = str(turn.get("role", "user")).capitalize()
                     raw_turn_content = turn.get("content")
-                    if (
-                        isinstance(raw_turn_content, str)
-                        and raw_turn_content.strip()
-                    ):
+                    if isinstance(raw_turn_content, str) and raw_turn_content.strip():
                         t_txt = sec.render(
                             factor_level_content=raw_turn_content, data=data
                         )
@@ -899,9 +897,9 @@ class PromptComposer:
             and _is_mergeable_plain_message(messages[-1])
             and _is_mergeable_plain_message(msg)
         ):
-            messages[-1]["content"] = (
-                f"{messages[-1]['content']}{self.template.delimiter}{msg['content']}".strip()
-            )
+            messages[-1][
+                "content"
+            ] = f"{messages[-1]['content']}{self.template.delimiter}{msg['content']}".strip()
         else:
             messages.append(msg)
 
@@ -937,9 +935,7 @@ class PromptComposer:
                     for turn in raw_history:
                         if not isinstance(turn, dict):
                             continue
-                        norm = self._normalize_structured_turn(
-                            turn, sec=sec, data=data
-                        )
+                        norm = self._normalize_structured_turn(turn, sec=sec, data=data)
                         if norm is None:
                             continue
                         is_plain_system = norm.get(
@@ -969,8 +965,8 @@ class PromptComposer:
                     norm = self._normalize_structured_turn(turn, sec=sec, data=data)
                     if norm is None:
                         continue
-                    allow_merge = (
-                        not last_was_boundary and _is_mergeable_plain_message(norm)
+                    allow_merge = not last_was_boundary and _is_mergeable_plain_message(
+                        norm
                     )
                     self._append_message(composed, norm, allow_merge=allow_merge)
                     last_was_boundary = not _is_mergeable_plain_message(norm)

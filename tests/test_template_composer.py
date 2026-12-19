@@ -450,7 +450,10 @@ def test_compose_messages_preserves_parallel_tool_turns_and_assistant_tool_calls
         "name": "noop",
         "content": "",
     }
-    assert msgs[6] == {"role": "user", "content": "<query>Compare temperatures.</query>"}
+    assert msgs[6] == {
+        "role": "user",
+        "content": "<query>Compare temperatures.</query>",
+    }
     assert len(msgs) == 7
 
     # Direct PromptSection tool / assistant turns also stay separate
@@ -461,7 +464,11 @@ def test_compose_messages_preserves_parallel_tool_turns_and_assistant_tool_calls
         role="assistant",
         content="",
         tool_calls=[
-            {"id": "c1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}
+            {
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "ping", "arguments": "{}"},
+            }
         ],
     )
     direct_tmpl.add_section(
@@ -531,7 +538,12 @@ def test_prompt_template_tools_no_jinja_interpolation_and_roundtrip():
     assert "{{ query }}" in req["tools"][0]["function"]["description"]
     assert "{% if unclosed %}" in req["tools"][0]["function"]["description"]
     assert ssti in req["tools"][0]["function"]["description"]
-    assert "{{ mustache }}" in req["tools"][0]["function"]["parameters"]["properties"]["pattern"]["description"]
+    assert (
+        "{{ mustache }}"
+        in req["tools"][0]["function"]["parameters"]["properties"]["pattern"][
+            "description"
+        ]
+    )
     assert any("Task: find invoices" in str(m["content"]) for m in req["messages"])
 
     # Validation rejects malformed tool schemas

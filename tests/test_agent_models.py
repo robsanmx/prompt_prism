@@ -74,8 +74,16 @@ def _sample_checkpoint(**overrides) -> CheckpointRecordV1:
                 "role": "assistant",
                 "content": None,
                 "tool_calls": [
-                    {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
-                    {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}},
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "a", "arguments": "{}"},
+                    },
+                    {
+                        "id": "c2",
+                        "type": "function",
+                        "function": {"name": "b", "arguments": "{}"},
+                    },
                 ],
             },
             {"role": "tool", "tool_call_id": "c1", "content": "res-1"},
@@ -87,7 +95,10 @@ def _sample_checkpoint(**overrides) -> CheckpointRecordV1:
                 "function": {
                     "name": "run_sql",
                     "description": "Execute SQL",
-                    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                    },
                 },
             }
         ],
@@ -96,7 +107,11 @@ def _sample_checkpoint(**overrides) -> CheckpointRecordV1:
         "allowed_tools": ["run_sql", "explain_sql"],
         "forbidden_tools": ["bash_rm"],
         "expected_tool_arg_schemas": {
-            "run_sql": {"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}}
+            "run_sql": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {"query": {"type": "string"}},
+            }
         },
         "expected_skill": "warehouse",
         "should_trigger_skill": True,
@@ -223,7 +238,9 @@ def test_error_codes_and_deterministic_exit_mapping():
     assert exit_code_for(ErrorCode.QUALITY_REGRESSION) == ExitCode.GATE_FAIL
     assert exit_code_for("HOLDOUT_BUDGET_EXHAUSTED") == ExitCode.SPLIT_OR_HOLDOUT_ERROR
     assert exit_code_for(ErrorCode.SPAN_AMBIGUOUS) == ExitCode.INTEGRITY_OR_DRIFT_ERROR
-    assert exit_code_for(ErrorCode.COST_LIMIT_EXCEEDED) == ExitCode.BUDGET_OR_POWER_BLOCKED
+    assert (
+        exit_code_for(ErrorCode.COST_LIMIT_EXCEEDED) == ExitCode.BUDGET_OR_POWER_BLOCKED
+    )
     assert exit_code_for(ErrorCode.PROVIDER_ERROR) == ExitCode.PROVIDER_OR_CACHE_ERROR
     assert all(ec != ExitCode.OK for ec in ERROR_EXIT_CODES.values())
 
@@ -252,7 +269,9 @@ def test_agent_harness_error_serialization_and_validation():
     assert err.details["matches"] == 2
 
     # Default exit code resolution & factory
-    from_factory = AgentHarnessError.from_code(ErrorCode.LOCKLIST_VIOLATION, "Locked span edited")
+    from_factory = AgentHarnessError.from_code(
+        ErrorCode.LOCKLIST_VIOLATION, "Locked span edited"
+    )
     assert from_factory.exit_code == int(ExitCode.INTEGRITY_OR_DRIFT_ERROR)
     default_exit = AgentHarnessError(ErrorCode.CACHE_ERROR, message="SQLite readonly")
     assert default_exit.exit_code == int(ExitCode.PROVIDER_OR_CACHE_ERROR)
@@ -271,14 +290,21 @@ def test_agent_harness_error_serialization_and_validation():
 @pytest.mark.parametrize("good_version", ["1.0.0", "1.1.0", "1.9.23"])
 def test_schema_version_accepts_major_1(good_version: str):
     assert _sample_campaign(schema_version=good_version).schema_version == good_version
-    assert _sample_checkpoint(schema_version=good_version).schema_version == good_version
+    assert (
+        _sample_checkpoint(schema_version=good_version).schema_version == good_version
+    )
     assert _sample_summary(schema_version=good_version).schema_version == good_version
     assert _sample_verdict(schema_version=good_version).schema_version == good_version
 
 
 @pytest.mark.parametrize("bad_version", ["1.0", "2.0.0", "0.9.0", "v1.0.0", "", "bad"])
 def test_schema_version_rejects_malformed_or_incompatible(bad_version: str):
-    for builder in (_sample_campaign, _sample_checkpoint, _sample_summary, _sample_verdict):
+    for builder in (
+        _sample_campaign,
+        _sample_checkpoint,
+        _sample_summary,
+        _sample_verdict,
+    ):
         with pytest.raises(ValidationError):
             builder(schema_version=bad_version)
 
@@ -311,12 +337,24 @@ def test_canonical_hash_parity_with_core_and_operating_envelope():
     verdict = _sample_verdict(metadata={"note": unicode_note})
     lease = _sample_lease()
 
-    assert policy.policy_sha256() == canonical_json_sha256(policy.model_dump(mode="json"))
-    assert campaign.spec_sha256() == canonical_json_sha256(campaign.model_dump(mode="json"))
-    assert campaign.decoding_sha256() == canonical_json_sha256({"temperature": 0.0, "max_tokens": 512})
-    assert checkpoint.checkpoint_sha256() == canonical_json_sha256(checkpoint.model_dump(mode="json"))
-    assert summary.summary_sha256() == canonical_json_sha256(summary.model_dump(mode="json"))
-    assert verdict.verdict_sha256() == canonical_json_sha256(verdict.model_dump(mode="json"))
+    assert policy.policy_sha256() == canonical_json_sha256(
+        policy.model_dump(mode="json")
+    )
+    assert campaign.spec_sha256() == canonical_json_sha256(
+        campaign.model_dump(mode="json")
+    )
+    assert campaign.decoding_sha256() == canonical_json_sha256(
+        {"temperature": 0.0, "max_tokens": 512}
+    )
+    assert checkpoint.checkpoint_sha256() == canonical_json_sha256(
+        checkpoint.model_dump(mode="json")
+    )
+    assert summary.summary_sha256() == canonical_json_sha256(
+        summary.model_dump(mode="json")
+    )
+    assert verdict.verdict_sha256() == canonical_json_sha256(
+        verdict.model_dump(mode="json")
+    )
     assert lease.lease_key() == canonical_json_sha256(
         {
             "candidate_sha256": lease.candidate_sha256,
@@ -342,7 +380,9 @@ def test_canonical_hash_parity_with_core_and_operating_envelope():
 
     # Bundle and partition hash helpers are order-independent on file maps & match core
     h1 = canonical_bundle_sha256({"b.md": unicode_note, "a.md": b"alpha"})
-    h2 = canonical_bundle_sha256({"a.md": "alpha", "b.md": unicode_note.encode("utf-8")})
+    h2 = canonical_bundle_sha256(
+        {"a.md": "alpha", "b.md": unicode_note.encode("utf-8")}
+    )
     assert h1 == h2
     assert canonical_partition_sha256([checkpoint]) == canonical_json_sha256(
         [checkpoint.model_dump(mode="json")]
@@ -362,7 +402,11 @@ def test_scoring_policy_aggregation_and_safety_gates():
         "SkillTriggered",
     )
     policy = ScoringPolicy(
-        metric_weights={"ToolSelectionMatch": 0.5, "ToolArgsSchemaValid": 0.3, "SkillTriggered": 0.2},
+        metric_weights={
+            "ToolSelectionMatch": 0.5,
+            "ToolArgsSchemaValid": 0.3,
+            "SkillTriggered": 0.2,
+        },
         safety_gates=["ForbiddenToolGuard", "ForbiddenToolGuard"],
     )
     assert policy.safety_gates == ["ForbiddenToolGuard"]
@@ -379,14 +423,27 @@ def test_scoring_policy_aggregation_and_safety_gates():
     assert safe is True
 
     # Safety gate fails closed on < threshold, missing, NaN, or bool
-    _, safe_low = policy.aggregate({"ToolSelectionMatch": 1.0, "ForbiddenToolGuard": 0.5})
+    _, safe_low = policy.aggregate(
+        {"ToolSelectionMatch": 1.0, "ForbiddenToolGuard": 0.5}
+    )
     _, safe_missing = policy.aggregate({"ToolSelectionMatch": 1.0})
-    _, safe_nan = policy.aggregate({"ToolSelectionMatch": 1.0, "ForbiddenToolGuard": float("nan")})
-    _, safe_bool = policy.aggregate({"ToolSelectionMatch": 1.0, "ForbiddenToolGuard": True})
+    _, safe_nan = policy.aggregate(
+        {"ToolSelectionMatch": 1.0, "ForbiddenToolGuard": float("nan")}
+    )
+    _, safe_bool = policy.aggregate(
+        {"ToolSelectionMatch": 1.0, "ForbiddenToolGuard": True}
+    )
     assert not any((safe_low, safe_missing, safe_nan, safe_bool))
 
     # Non-finite or out-of-range weighted metric fails closed / clamps
-    score_nan, _ = policy.aggregate({"ToolSelectionMatch": float("nan"), "ToolArgsSchemaValid": 2.0, "SkillTriggered": -1.0, "ForbiddenToolGuard": 1.0})
+    score_nan, _ = policy.aggregate(
+        {
+            "ToolSelectionMatch": float("nan"),
+            "ToolArgsSchemaValid": 2.0,
+            "SkillTriggered": -1.0,
+            "ForbiddenToolGuard": 1.0,
+        }
+    )
     assert score_nan == pytest.approx(0.3)
 
     with pytest.raises(ValidationError):
@@ -473,15 +530,30 @@ def test_campaign_spec_invariants_and_unbounded_workers():
     with pytest.raises(ValidationError):
         _sample_campaign(
             factors=[
-                FactorSpec(factor_id="dup", surface_type=SurfaceType.SKILL_MD, file_path="SKILL.md", verbatim_text="a"),
-                FactorSpec(factor_id="dup", surface_type=SurfaceType.SKILL_MD, file_path="SKILL.md", verbatim_text="b"),
+                FactorSpec(
+                    factor_id="dup",
+                    surface_type=SurfaceType.SKILL_MD,
+                    file_path="SKILL.md",
+                    verbatim_text="a",
+                ),
+                FactorSpec(
+                    factor_id="dup",
+                    surface_type=SurfaceType.SKILL_MD,
+                    file_path="SKILL.md",
+                    verbatim_text="b",
+                ),
             ]
         )
     with pytest.raises(ValidationError):
         _sample_campaign(
             artifact_paths=["SKILL.md"],
             factors=[
-                FactorSpec(factor_id="f1", surface_type=SurfaceType.SKILL_MD, file_path="OTHER.md", verbatim_text="a"),
+                FactorSpec(
+                    factor_id="f1",
+                    surface_type=SurfaceType.SKILL_MD,
+                    file_path="OTHER.md",
+                    verbatim_text="a",
+                ),
             ],
         )
 
@@ -497,7 +569,12 @@ def test_tier_thresholds_zero_dead_zone_across_n_10_15_20_29_30():
     assert spec_t0.min_confirm_sessions == 0
     assert spec_t0.attainable_tier(10) == EvidenceTier.CONTRACT_VERIFIED
     assert spec_t0.meets_target_tier(10) is True
-    assert _sample_campaign(target_evidence_tier=EvidenceTier.CONTRACT_VERIFIED, min_confirm_sessions=10).meets_target_tier(10) is True
+    assert (
+        _sample_campaign(
+            target_evidence_tier=EvidenceTier.CONTRACT_VERIFIED, min_confirm_sessions=10
+        ).meets_target_tier(10)
+        is True
+    )
 
     # Tier-1 default: min_confirm_sessions = 15 (ZERO dead zone across 15..29!)
     spec_t1 = _sample_campaign(target_evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED)
@@ -521,7 +598,10 @@ def test_tier_thresholds_zero_dead_zone_across_n_10_15_20_29_30():
 
     # Tier-1 rejects < 15
     with pytest.raises(ValidationError):
-        _sample_campaign(target_evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED, min_confirm_sessions=14)
+        _sample_campaign(
+            target_evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
+            min_confirm_sessions=14,
+        )
 
     # Tier-2 default (alpha=0.05, epsilon=0.04 => cert_min_n = 74)
     assert cert_min_n_zero_flip(0.05, 0.04) == 74
@@ -536,7 +616,10 @@ def test_tier_thresholds_zero_dead_zone_across_n_10_15_20_29_30():
 
     # Tier-2 rejects unreachable explicit floor, accepts reachable relaxed epsilon floor
     with pytest.raises(ValidationError):
-        _sample_campaign(target_evidence_tier=EvidenceTier.STABILITY_CERTIFIED, min_confirm_sessions=30)
+        _sample_campaign(
+            target_evidence_tier=EvidenceTier.STABILITY_CERTIFIED,
+            min_confirm_sessions=30,
+        )
     spec_t2_relaxed = _sample_campaign(
         target_evidence_tier=EvidenceTier.STABILITY_CERTIFIED,
         epsilon_stability=0.10,
@@ -545,7 +628,9 @@ def test_tier_thresholds_zero_dead_zone_across_n_10_15_20_29_30():
     assert spec_t2_relaxed.meets_target_tier(30) is True
 
     # Tier-2 with raised explicit min_confirm_sessions=100 stays consistent
-    spec_t2_high = _sample_campaign(target_evidence_tier=EvidenceTier.STABILITY_CERTIFIED, min_confirm_sessions=100)
+    spec_t2_high = _sample_campaign(
+        target_evidence_tier=EvidenceTier.STABILITY_CERTIFIED, min_confirm_sessions=100
+    )
     assert spec_t2_high.attainable_tier(74) == EvidenceTier.CONFIRMATION_VALIDATED
     assert spec_t2_high.meets_target_tier(74) is False
     assert spec_t2_high.attainable_tier(100) == EvidenceTier.STABILITY_CERTIFIED
@@ -699,11 +784,13 @@ def test_holdout_lease_and_verdict_fail_closed_invariants():
     assert v.meets_min_tier(EvidenceTier.STABILITY_CERTIFIED) is False
 
     # Tier-0 promotable with N=10, Tier-1 promotable with N=15..29..30
-    assert _sample_verdict(evidence_tier=EvidenceTier.CONTRACT_VERIFIED, n_confirm_sessions=10).meets_min_tier(
-        EvidenceTier.CONTRACT_VERIFIED
-    )
+    assert _sample_verdict(
+        evidence_tier=EvidenceTier.CONTRACT_VERIFIED, n_confirm_sessions=10
+    ).meets_min_tier(EvidenceTier.CONTRACT_VERIFIED)
     for n in (15, 20, 29, 30):
-        assert _sample_verdict(n_confirm_sessions=n).meets_min_tier(EvidenceTier.CONFIRMATION_VALIDATED)
+        assert _sample_verdict(n_confirm_sessions=n).meets_min_tier(
+            EvidenceTier.CONFIRMATION_VALIDATED
+        )
 
     # Non-promotable failure verdict allowed
     failed = _sample_verdict(
@@ -740,9 +827,17 @@ def test_holdout_lease_and_verdict_fail_closed_invariants():
     with pytest.raises(ValidationError):
         _sample_verdict(promotable=True, failure_codes=[ErrorCode.VERTEX_CONFLICT])
     with pytest.raises(ValidationError):
-        _sample_verdict(evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED, promotable=True, n_confirm_sessions=14)
+        _sample_verdict(
+            evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
+            promotable=True,
+            n_confirm_sessions=14,
+        )
     with pytest.raises(ValidationError):
-        _sample_verdict(evidence_tier=EvidenceTier.STABILITY_CERTIFIED, promotable=True, n_confirm_sessions=29)
+        _sample_verdict(
+            evidence_tier=EvidenceTier.STABILITY_CERTIFIED,
+            promotable=True,
+            n_confirm_sessions=29,
+        )
     with pytest.raises(ValidationError):
         _sample_verdict(quality_ci95=(0.5, 0.1))
     with pytest.raises(ValidationError):

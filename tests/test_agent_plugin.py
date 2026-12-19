@@ -13,7 +13,8 @@ import yaml
 
 import prompt_prism
 from prompt_prism.agent.models import MAX_ROUND_SUMMARY_BYTES, RoundSummaryV1
-from prompt_prism.cli.main import build_parser, main as cli_main
+from prompt_prism.cli.main import build_parser
+from prompt_prism.cli.main import main as cli_main
 from prompt_prism.core.llm import LLMResponse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -33,7 +34,11 @@ def _agent_subcommand_flags() -> dict[str, set[str]]:
                 sub_choices = getattr(sub_action, "choices", None)
                 if isinstance(sub_choices, dict):
                     return {
-                        name: {opt for opt_act in sp._actions for opt in opt_act.option_strings}
+                        name: {
+                            opt
+                            for opt_act in sp._actions
+                            for opt in opt_act.option_strings
+                        }
                         for name, sp in sub_choices.items()
                     }
     raise AssertionError("prism agent subparser not registered")
@@ -77,7 +82,9 @@ def plugin_smoke_mock_client(prompt, **kwargs) -> LLMResponse:
     """Deterministic zero-network mock client for the SKILL.md workflow smoke test."""
     sys_text = ""
     if isinstance(prompt, list):
-        sys_text = "\n".join(str(m.get("content", "")) for m in prompt if m.get("role") == "system")
+        sys_text = "\n".join(
+            str(m.get("content", "")) for m in prompt if m.get("role") == "system"
+        )
     else:
         sys_text = str(prompt)
 
@@ -97,7 +104,11 @@ def plugin_smoke_mock_client(prompt, **kwargs) -> LLMResponse:
     return LLMResponse(
         content="",
         tool_calls=[{"id": "call_1", "name": tool_name, "arguments": args}],
-        token_usage={"prompt_tokens": 120, "completion_tokens": 24, "total_tokens": 144},
+        token_usage={
+            "prompt_tokens": 120,
+            "completion_tokens": 24,
+            "total_tokens": 144,
+        },
         returned_model_version="mock-gemini-2.5-flash",
     )
 
@@ -109,7 +120,9 @@ def test_plugin_and_marketplace_manifests_valid():
     assert plugin["name"] == "prompt-prism"
     assert plugin["version"] == prompt_prism.__version__ == "2.2.0"
     assert isinstance(plugin["description"], str) and plugin["description"].strip()
-    assert isinstance(plugin["repository"], str) and plugin["repository"].startswith("https://")
+    assert isinstance(plugin["repository"], str) and plugin["repository"].startswith(
+        "https://"
+    )
     assert isinstance(plugin["author"], dict) and plugin["author"].get("name")
     assert plugin["skills"] == ["./skills/prompt-prism"]
     for rel_skill in plugin["skills"]:
@@ -129,15 +142,25 @@ def test_plugin_and_marketplace_manifests_valid():
 def test_skill_md_frontmatter_context_firewall_and_verified_cli_flags():
     text = SKILL_PATH.read_text(encoding="utf-8")
     lines = text.splitlines()
-    assert len(lines) <= 220, f"SKILL.md should stay concise (progressive disclosure), got {len(lines)} lines"
+    assert (
+        len(lines) <= 220
+    ), f"SKILL.md should stay concise (progressive disclosure), got {len(lines)} lines"
 
     match = re.match(r"\A---\n(.*?)\n---\n", text, re.DOTALL)
     assert match is not None, "SKILL.md missing YAML frontmatter"
     fm = yaml.safe_load(match.group(1))
     assert fm["name"] == "prompt-prism"
     desc = fm["description"]
-    for keyword in ("SKILL.md", "CLAUDE.md", "AGENTS.md", "tools.json", ".agent-traces/"):
-        assert keyword in desc, f"Frontmatter description missing trigger keyword {keyword!r}"
+    for keyword in (
+        "SKILL.md",
+        "CLAUDE.md",
+        "AGENTS.md",
+        "tools.json",
+        ".agent-traces/",
+    ):
+        assert (
+            keyword in desc
+        ), f"Frontmatter description missing trigger keyword {keyword!r}"
 
     # Context firewall & non-mutation guardrails documented explicitly
     assert "4,096" in text and "RoundSummaryV1" in text
@@ -150,7 +173,9 @@ def test_skill_md_frontmatter_context_firewall_and_verified_cli_flags():
     assert extracted, "No CLI commands found in SKILL.md"
     seen_subcmds: set[str] = set()
     for subcmd, flags in extracted:
-        assert subcmd in real_flags, f"SKILL.md references unknown subcommand {subcmd!r}"
+        assert (
+            subcmd in real_flags
+        ), f"SKILL.md references unknown subcommand {subcmd!r}"
         seen_subcmds.add(subcmd)
         for flag in flags:
             assert flag in real_flags[subcmd], (
@@ -164,10 +189,22 @@ def test_skill_workflow_smoke_init_plan_screen_stays_under_4kb(tmp_path: Path, c
     repo = tmp_path / "repo"
     shutil.copytree(EXAMPLE_DIR, repo)
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "smoke@example.com"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "Smoke"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "smoke@example.com"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Smoke"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True
+    )
 
     orig_skill = (repo / "SKILL.md").read_text(encoding="utf-8")
     out_dir = tmp_path / "audit_out"
@@ -175,47 +212,76 @@ def test_skill_workflow_smoke_init_plan_screen_stays_under_4kb(tmp_path: Path, c
     cache_db = out_dir / "cache.db"
 
     # 1. prism agent init
-    cli_main([
-        "agent", "init",
-        "--repo", str(repo),
-        "--artifacts", "SKILL.md",
-        "--surface", "skill_md",
-        "--screen", str(repo / "screen.jsonl"),
-        "--holdout", str(repo / "holdout.jsonl"),
-        "--target-tier", "confirmation-validated",
-        "--out", str(campaign_path),
-    ])
+    cli_main(
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(repo),
+            "--artifacts",
+            "SKILL.md",
+            "--surface",
+            "skill_md",
+            "--screen",
+            str(repo / "screen.jsonl"),
+            "--holdout",
+            str(repo / "holdout.jsonl"),
+            "--target-tier",
+            "confirmation-validated",
+            "--out",
+            str(campaign_path),
+        ]
+    )
     init_out = json.loads(capsys.readouterr().out)
     assert init_out["ok"] is True
     assert Path(init_out["campaign_path"]).is_file()
     assert init_out["num_immutable_spans"] >= 1
 
     # 2. prism agent plan
-    cli_main([
-        "agent", "plan",
-        "--campaign", str(campaign_path),
-        "--repo", str(repo),
-        "--round-id", "round_01",
-        "--cache-db", str(cache_db),
-    ])
+    cli_main(
+        [
+            "agent",
+            "plan",
+            "--campaign",
+            str(campaign_path),
+            "--repo",
+            str(repo),
+            "--round-id",
+            "round_01",
+            "--cache-db",
+            str(cache_db),
+        ]
+    )
     plan_out = json.loads(capsys.readouterr().out)
     assert plan_out["ok"] is True
     assert plan_out["num_arms"] >= 2
     assert plan_out["n_screen_checkpoints"] == 16
 
     # 3. prism agent screen (using deterministic zero-network mock client)
-    cli_main([
-        "agent", "screen",
-        "--campaign", str(campaign_path),
-        "--repo", str(repo),
-        "--out-dir", str(out_dir),
-        "--round-id", "round_01",
-        "--cache-db", str(cache_db),
-        "--client", "tests.test_agent_plugin:plugin_smoke_mock_client",
-        "--n-sign-flip", "50",
-        "--seed", "42",
-        "--max-workers", "1",
-    ])
+    cli_main(
+        [
+            "agent",
+            "screen",
+            "--campaign",
+            str(campaign_path),
+            "--repo",
+            str(repo),
+            "--out-dir",
+            str(out_dir),
+            "--round-id",
+            "round_01",
+            "--cache-db",
+            str(cache_db),
+            "--client",
+            "tests.test_agent_plugin:plugin_smoke_mock_client",
+            "--n-sign-flip",
+            "50",
+            "--seed",
+            "42",
+            "--max-workers",
+            "1",
+        ]
+    )
     screen_stdout = capsys.readouterr().out.strip()
     assert len(screen_stdout.encode("utf-8")) <= MAX_ROUND_SUMMARY_BYTES
     summary = RoundSummaryV1.model_validate_json(screen_stdout)

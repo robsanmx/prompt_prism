@@ -100,10 +100,22 @@ def _init_git_repo(repo: Path, files: dict[str, str]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test User"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -122,14 +134,19 @@ def test_auto_slice_skill_md_frontmatter_sections_and_safety_locklist(tmp_path: 
     assert skill_path.read_text(encoding="utf-8") == SAMPLE_SKILL_MD
 
     # Frontmatter fields sliced with frontmatter_key and L1_routing tags
-    fm_factors = {f.frontmatter_key: f for f in spec.factors if f.frontmatter_key is not None}
+    fm_factors = {
+        f.frontmatter_key: f for f in spec.factors if f.frontmatter_key is not None
+    }
     assert set(fm_factors) == {"name", "description"}
     assert fm_factors["description"].is_global_surface is True
     assert "L1_routing" in fm_factors["description"].target_tags
 
     # Body sections sliced; fenced code block `## Not a heading` NOT sliced
     body_texts = [f.verbatim_text for f in spec.factors if f.frontmatter_key is None]
-    assert any("Query Guidelines" in t and "Not a heading inside fenced code" in t for t in body_texts)
+    assert any(
+        "Query Guidelines" in t and "Not a heading inside fenced code" in t
+        for t in body_texts
+    )
     assert any("Legacy Dialect Hints" in t for t in body_texts)
     assert any("Output Formatting" in t for t in body_texts)
     assert all("Safety & Permissions" not in t for t in body_texts)
@@ -165,13 +182,22 @@ def test_auto_slice_claude_md_instructions(tmp_path: Path):
         SAMPLE_MCP_LIST,
         {"tools": SAMPLE_MCP_LIST},
         [
-            {"type": "function", "function": {"name": item["name"], "description": item["description"], "parameters": item["inputSchema"]}}
+            {
+                "type": "function",
+                "function": {
+                    "name": item["name"],
+                    "description": item["description"],
+                    "parameters": item["inputSchema"],
+                },
+            }
             for item in SAMPLE_MCP_LIST
         ],
     ],
 )
 def test_auto_slice_mcp_tools_formats_and_safety_lock(tmp_path: Path, payload):
-    (tmp_path / "tools.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    (tmp_path / "tools.json").write_text(
+        json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+    )
     spec = auto_slice_campaign(tmp_path, ["tools.json"])
     assert spec.surface_type == SurfaceType.MCP_TOOLS
     tool_names = {f.tool_name for f in spec.factors}
@@ -192,7 +218,14 @@ def test_splice_fail_closed_span_not_found_and_ambiguous_markdown(tmp_path: Path
         campaign_id="c_miss",
         artifact_paths=["SKILL.md"],
         surface_type=SurfaceType.SKILL_MD,
-        factors=[FactorSpec(factor_id="f1", surface_type=SurfaceType.SKILL_MD, file_path="SKILL.md", verbatim_text="gamma")],
+        factors=[
+            FactorSpec(
+                factor_id="f1",
+                surface_type=SurfaceType.SKILL_MD,
+                file_path="SKILL.md",
+                verbatim_text="gamma",
+            )
+        ],
     )
     with pytest.raises(AgentHarnessError) as exc_miss:
         splice_campaign(missing, tmp_path, {"f1": 0})
@@ -202,7 +235,14 @@ def test_splice_fail_closed_span_not_found_and_ambiguous_markdown(tmp_path: Path
         campaign_id="c_amb",
         artifact_paths=["SKILL.md"],
         surface_type=SurfaceType.SKILL_MD,
-        factors=[FactorSpec(factor_id="f1", surface_type=SurfaceType.SKILL_MD, file_path="SKILL.md", verbatim_text="alpha")],
+        factors=[
+            FactorSpec(
+                factor_id="f1",
+                surface_type=SurfaceType.SKILL_MD,
+                file_path="SKILL.md",
+                verbatim_text="alpha",
+            )
+        ],
     )
     with pytest.raises(AgentHarnessError) as exc_amb:
         splice_campaign(ambiguous, tmp_path, {"f1": 0})
@@ -215,8 +255,18 @@ def test_splice_fail_closed_span_not_found_and_ambiguous_markdown(tmp_path: Path
         artifact_paths=["OVER.md"],
         surface_type=SurfaceType.INSTRUCTIONS_MD,
         factors=[
-            FactorSpec(factor_id="f1", surface_type=SurfaceType.INSTRUCTIONS_MD, file_path="OVER.md", verbatim_text="hello world"),
-            FactorSpec(factor_id="f2", surface_type=SurfaceType.INSTRUCTIONS_MD, file_path="OVER.md", verbatim_text="world today"),
+            FactorSpec(
+                factor_id="f1",
+                surface_type=SurfaceType.INSTRUCTIONS_MD,
+                file_path="OVER.md",
+                verbatim_text="hello world",
+            ),
+            FactorSpec(
+                factor_id="f2",
+                surface_type=SurfaceType.INSTRUCTIONS_MD,
+                file_path="OVER.md",
+                verbatim_text="world today",
+            ),
         ],
     )
     with pytest.raises(AgentHarnessError) as exc_ov:
@@ -226,18 +276,40 @@ def test_splice_fail_closed_span_not_found_and_ambiguous_markdown(tmp_path: Path
 
 def test_splice_fail_closed_mcp_not_found_ambiguous_and_locklist(tmp_path: Path):
     dup_tools = [
-        {"name": "t1", "description": "Shared helper text.", "inputSchema": {"type": "object"}},
-        {"name": "t2", "description": "Shared helper text.", "inputSchema": {"type": "object"}},
-        {"name": "t3", "description": "Read-only query. Never drop tables.", "inputSchema": {"type": "object"}},
+        {
+            "name": "t1",
+            "description": "Shared helper text.",
+            "inputSchema": {"type": "object"},
+        },
+        {
+            "name": "t2",
+            "description": "Shared helper text.",
+            "inputSchema": {"type": "object"},
+        },
+        {
+            "name": "t3",
+            "description": "Read-only query. Never drop tables.",
+            "inputSchema": {"type": "object"},
+        },
     ]
-    (tmp_path / "tools.json").write_text(json.dumps(dup_tools, indent=2) + "\n", encoding="utf-8")
+    (tmp_path / "tools.json").write_text(
+        json.dumps(dup_tools, indent=2) + "\n", encoding="utf-8"
+    )
 
     # Missing span
     c_miss = CampaignSpecV1(
         campaign_id="mcp_miss",
         artifact_paths=["tools.json"],
         surface_type=SurfaceType.MCP_TOOLS,
-        factors=[FactorSpec(factor_id="f1", surface_type=SurfaceType.MCP_TOOLS, file_path="tools.json", verbatim_text="nonexistent", tool_name="t1")],
+        factors=[
+            FactorSpec(
+                factor_id="f1",
+                surface_type=SurfaceType.MCP_TOOLS,
+                file_path="tools.json",
+                verbatim_text="nonexistent",
+                tool_name="t1",
+            )
+        ],
     )
     with pytest.raises(AgentHarnessError) as exc:
         splice_campaign(c_miss, tmp_path, {"f1": 0})
@@ -248,7 +320,14 @@ def test_splice_fail_closed_mcp_not_found_ambiguous_and_locklist(tmp_path: Path)
         campaign_id="mcp_amb",
         artifact_paths=["tools.json"],
         surface_type=SurfaceType.MCP_TOOLS,
-        factors=[FactorSpec(factor_id="f1", surface_type=SurfaceType.MCP_TOOLS, file_path="tools.json", verbatim_text="Shared helper text.")],
+        factors=[
+            FactorSpec(
+                factor_id="f1",
+                surface_type=SurfaceType.MCP_TOOLS,
+                file_path="tools.json",
+                verbatim_text="Shared helper text.",
+            )
+        ],
     )
     with pytest.raises(AgentHarnessError) as exc:
         splice_campaign(c_amb, tmp_path, {"f1": 0})
@@ -259,8 +338,18 @@ def test_splice_fail_closed_mcp_not_found_ambiguous_and_locklist(tmp_path: Path)
         campaign_id="mcp_lock",
         artifact_paths=["tools.json"],
         surface_type=SurfaceType.MCP_TOOLS,
-        factors=[FactorSpec(factor_id="f1", surface_type=SurfaceType.MCP_TOOLS, file_path="tools.json", verbatim_text="Never drop tables.", tool_name="t3")],
-        immutable_spans=[ImmutableSpan(file_path="tools.json", verbatim_text="Never drop tables.")],
+        factors=[
+            FactorSpec(
+                factor_id="f1",
+                surface_type=SurfaceType.MCP_TOOLS,
+                file_path="tools.json",
+                verbatim_text="Never drop tables.",
+                tool_name="t3",
+            )
+        ],
+        immutable_spans=[
+            ImmutableSpan(file_path="tools.json", verbatim_text="Never drop tables.")
+        ],
     )
     with pytest.raises(AgentHarnessError) as exc:
         splice_campaign(c_lock, tmp_path, {"f1": 0})
@@ -284,7 +373,9 @@ def test_locklist_violation_direct_overlap_and_mutated_span(tmp_path: Path):
                 verbatim_text="Use ANSI SQL.\nNever run DROP TABLE.",
             )
         ],
-        immutable_spans=[ImmutableSpan(file_path="SKILL.md", verbatim_text="Never run DROP TABLE.")],
+        immutable_spans=[
+            ImmutableSpan(file_path="SKILL.md", verbatim_text="Never run DROP TABLE.")
+        ],
     )
     with pytest.raises(AgentHarnessError) as exc_ov:
         splice_campaign(overlapping, tmp_path, {"f_overlap": 1})
@@ -295,16 +386,28 @@ def test_locklist_violation_direct_overlap_and_mutated_span(tmp_path: Path):
         campaign_id="c_lock_clean",
         artifact_paths=["SKILL.md"],
         surface_type=SurfaceType.SKILL_MD,
-        immutable_spans=[ImmutableSpan(file_path="SKILL.md", verbatim_text="Never run DROP TABLE.")],
+        immutable_spans=[
+            ImmutableSpan(file_path="SKILL.md", verbatim_text="Never run DROP TABLE.")
+        ],
     )
-    validate_locklist(clean_spec, {"SKILL.md": base_md}, {"SKILL.md": base_md.replace("Use ANSI SQL.\n", "")})
+    validate_locklist(
+        clean_spec,
+        {"SKILL.md": base_md},
+        {"SKILL.md": base_md.replace("Use ANSI SQL.\n", "")},
+    )
 
     with pytest.raises(AgentHarnessError) as exc_mut:
-        validate_locklist(clean_spec, {"SKILL.md": base_md}, {"SKILL.md": base_md.replace("DROP TABLE", "DELETE")})
+        validate_locklist(
+            clean_spec,
+            {"SKILL.md": base_md},
+            {"SKILL.md": base_md.replace("DROP TABLE", "DELETE")},
+        )
     assert exc_mut.value.code == ErrorCode.LOCKLIST_VIOLATION
 
     with pytest.raises(AgentHarnessError) as exc_base:
-        validate_locklist(clean_spec, {"SKILL.md": "no safety text"}, {"SKILL.md": "no safety text"})
+        validate_locklist(
+            clean_spec, {"SKILL.md": "no safety text"}, {"SKILL.md": "no safety text"}
+        )
     assert exc_base.value.code == ErrorCode.LOCKLIST_VIOLATION
 
     with pytest.raises(AgentHarnessError) as exc_missing_file:
@@ -354,9 +457,13 @@ def test_emit_unified_diff_passes_git_apply_check_and_apply(tmp_path: Path):
     assert emit_unified_diff(tmp_path, incumbent) == ""
 
     # Toggle 2 factors off (1 markdown body section + 1 MCP tool description)
-    md_factor = next(f for f in spec.factors if "Legacy Dialect Hints" in f.verbatim_text)
+    md_factor = next(
+        f for f in spec.factors if "Legacy Dialect Hints" in f.verbatim_text
+    )
     mcp_factor = next(f for f in spec.factors if f.tool_name == "list_tables")
-    modified = splice_campaign(spec, tmp_path, {md_factor.factor_id: 0, mcp_factor.factor_id: 0})
+    modified = splice_campaign(
+        spec, tmp_path, {md_factor.factor_id: 0, mcp_factor.factor_id: 0}
+    )
 
     # Repo files untouched on disk
     assert (tmp_path / "SKILL.md").read_text(encoding="utf-8") == SAMPLE_SKILL_MD
@@ -364,8 +471,14 @@ def test_emit_unified_diff_passes_git_apply_check_and_apply(tmp_path: Path):
     assert "Legacy Dialect Hints" not in modified["SKILL.md"]
     assert "Safety & Permissions" in modified["SKILL.md"]
     parsed_mod_tools = json.loads(modified["tools.json"])
-    assert next(t for t in parsed_mod_tools if t["name"] == "list_tables")["description"] == ""
-    assert next(t for t in parsed_mod_tools if t["name"] == "run_sql")["description"] == SAMPLE_MCP_LIST[0]["description"]
+    assert (
+        next(t for t in parsed_mod_tools if t["name"] == "list_tables")["description"]
+        == ""
+    )
+    assert (
+        next(t for t in parsed_mod_tools if t["name"] == "run_sql")["description"]
+        == SAMPLE_MCP_LIST[0]["description"]
+    )
 
     patch = emit_unified_diff(tmp_path, modified)
     assert "diff --git a/SKILL.md b/SKILL.md\n" in patch
@@ -373,13 +486,22 @@ def test_emit_unified_diff_passes_git_apply_check_and_apply(tmp_path: Path):
 
     patch_file = tmp_path / "candidate.patch"
     patch_file.write_text(patch, encoding="utf-8")
-    check = subprocess.run(["git", "apply", "--check", str(patch_file)], cwd=tmp_path, capture_output=True, text=True)
+    check = subprocess.run(
+        ["git", "apply", "--check", str(patch_file)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
     assert check.returncode == 0, check.stderr
 
-    apply_res = subprocess.run(["git", "apply", str(patch_file)], cwd=tmp_path, capture_output=True, text=True)
+    apply_res = subprocess.run(
+        ["git", "apply", str(patch_file)], cwd=tmp_path, capture_output=True, text=True
+    )
     assert apply_res.returncode == 0, apply_res.stderr
     assert (tmp_path / "SKILL.md").read_text(encoding="utf-8") == modified["SKILL.md"]
-    assert (tmp_path / "tools.json").read_text(encoding="utf-8") == modified["tools.json"]
+    assert (tmp_path / "tools.json").read_text(encoding="utf-8") == modified[
+        "tools.json"
+    ]
 
 
 def test_emit_unified_diff_no_trailing_newline_passes_git_apply_check(tmp_path: Path):
@@ -393,7 +515,12 @@ def test_emit_unified_diff_no_trailing_newline_passes_git_apply_check(tmp_path: 
 
     patch_file = tmp_path / "no_nl.patch"
     patch_file.write_text(patch, encoding="utf-8")
-    check = subprocess.run(["git", "apply", "--check", str(patch_file)], cwd=tmp_path, capture_output=True, text=True)
+    check = subprocess.run(
+        ["git", "apply", "--check", str(patch_file)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
     assert check.returncode == 0, check.stderr
 
 
@@ -402,14 +529,20 @@ def test_emit_unified_diff_no_trailing_newline_passes_git_apply_check(tmp_path: 
 # ---------------------------------------------------------------------------
 
 
-def test_build_arm_payload_markdown_and_mcp_splicing_without_mutating_checkpoint(tmp_path: Path):
+def test_build_arm_payload_markdown_and_mcp_splicing_without_mutating_checkpoint(
+    tmp_path: Path,
+):
     tools_text = json.dumps(SAMPLE_MCP_LIST, indent=2) + "\n"
     (tmp_path / "SKILL.md").write_text(SAMPLE_SKILL_MD, encoding="utf-8")
     (tmp_path / "tools.json").write_text(tools_text, encoding="utf-8")
     spec = auto_slice_campaign(tmp_path, ["SKILL.md", "tools.json"])
-    md_factor = next(f for f in spec.factors if "Legacy Dialect Hints" in f.verbatim_text)
+    md_factor = next(
+        f for f in spec.factors if "Legacy Dialect Hints" in f.verbatim_text
+    )
     mcp_factor = next(f for f in spec.factors if f.tool_name == "run_sql")
-    modified = splice_campaign(spec, tmp_path, {md_factor.factor_id: 0, mcp_factor.factor_id: 0})
+    modified = splice_campaign(
+        spec, tmp_path, {md_factor.factor_id: 0, mcp_factor.factor_id: 0}
+    )
 
     # Case 1: base text present in system message -> verbatim replacement + MCP description spliced
     ckpt_sys = CheckpointRecordV1(
@@ -422,12 +555,31 @@ def test_build_arm_payload_markdown_and_mcp_splicing_without_mutating_checkpoint
             {"role": "tool", "tool_call_id": "t2", "content": "r2"},
         ],
         tools=[
-            {"type": "function", "function": {"name": "run_sql", "description": "OLD", "parameters": {"type": "object"}}},
-            {"type": "function", "function": {"name": "other_tool", "description": "KEEP", "parameters": {"type": "object"}}},
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_sql",
+                    "description": "OLD",
+                    "parameters": {"type": "object"},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "other_tool",
+                    "description": "KEEP",
+                    "parameters": {"type": "object"},
+                },
+            },
         ],
     )
     orig_snapshot = copy.deepcopy(ckpt_sys.model_dump())
-    msgs, tools = build_arm_payload(spec, ckpt_sys, modified, base_files={"SKILL.md": SAMPLE_SKILL_MD, "tools.json": tools_text})
+    msgs, tools = build_arm_payload(
+        spec,
+        ckpt_sys,
+        modified,
+        base_files={"SKILL.md": SAMPLE_SKILL_MD, "tools.json": tools_text},
+    )
 
     # Checkpoint untouched in place
     assert ckpt_sys.model_dump() == orig_snapshot
@@ -453,7 +605,11 @@ def test_build_arm_payload_markdown_and_mcp_splicing_without_mutating_checkpoint
     assert msgs2[0] == {"role": "system", "content": modified["SKILL.md"]}
     assert msgs2[1] == {"role": "user", "content": "List tables."}
     assert tools2 is not None
-    assert {t["function"]["name"] for t in tools2} == {"run_sql", "list_tables", "delete_table"}
+    assert {t["function"]["name"] for t in tools2} == {
+        "run_sql",
+        "list_tables",
+        "delete_table",
+    }
 
     # Case 3: base text embedded in Layer-2 tool message -> replaces inside tool message
     ckpt_l2 = CheckpointRecordV1(
@@ -464,7 +620,9 @@ def test_build_arm_payload_markdown_and_mcp_splicing_without_mutating_checkpoint
             {"role": "tool", "tool_call_id": "call_skill", "content": SAMPLE_SKILL_MD},
         ],
     )
-    msgs3, _ = build_arm_payload(spec, ckpt_l2, modified, base_files={"SKILL.md": SAMPLE_SKILL_MD})
+    msgs3, _ = build_arm_payload(
+        spec, ckpt_l2, modified, base_files={"SKILL.md": SAMPLE_SKILL_MD}
+    )
     assert len(msgs3) == 2
     assert msgs3[1]["content"] == modified["SKILL.md"]
 
@@ -490,29 +648,61 @@ def test_duplicate_heading_slugs_and_multi_clause_same_mcp_tool(tmp_path: Path):
     md_spec = auto_slice_campaign(tmp_path, ["AGENTS.md"])
     assert [f.factor_id for f in md_spec.factors] == ["f_tips", "f_tips_2"]
 
-    tools_doc = [{"name": "run_sql", "description": "Clause A. Clause B. Keep C.", "inputSchema": {"type": "object"}}]
-    (tmp_path / "tools.json").write_text(json.dumps(tools_doc, indent=2) + "\n", encoding="utf-8")
+    tools_doc = [
+        {
+            "name": "run_sql",
+            "description": "Clause A. Clause B. Keep C.",
+            "inputSchema": {"type": "object"},
+        }
+    ]
+    (tmp_path / "tools.json").write_text(
+        json.dumps(tools_doc, indent=2) + "\n", encoding="utf-8"
+    )
     mcp_spec = CampaignSpecV1(
         campaign_id="multi_clause",
         artifact_paths=["tools.json"],
         surface_type=SurfaceType.MCP_TOOLS,
         factors=[
-            FactorSpec(factor_id="fa", surface_type=SurfaceType.MCP_TOOLS, file_path="tools.json", verbatim_text="Clause A. ", tool_name="run_sql"),
-            FactorSpec(factor_id="fb", surface_type=SurfaceType.MCP_TOOLS, file_path="tools.json", verbatim_text="Clause B. ", tool_name="run_sql"),
+            FactorSpec(
+                factor_id="fa",
+                surface_type=SurfaceType.MCP_TOOLS,
+                file_path="tools.json",
+                verbatim_text="Clause A. ",
+                tool_name="run_sql",
+            ),
+            FactorSpec(
+                factor_id="fb",
+                surface_type=SurfaceType.MCP_TOOLS,
+                file_path="tools.json",
+                verbatim_text="Clause B. ",
+                tool_name="run_sql",
+            ),
         ],
     )
     spliced = splice_campaign(mcp_spec, tmp_path, {"fa": 0, "fb": 0})
     assert json.loads(spliced["tools.json"])[0]["description"] == "Keep C."
 
 
-def test_mcp_multiline_quote_locklist_overlap_at_level_1_and_ensure_ascii_roundtrip(tmp_path: Path):
+def test_mcp_multiline_quote_locklist_overlap_at_level_1_and_ensure_ascii_roundtrip(
+    tmp_path: Path,
+):
     # Bug 1 regression: multiline & quoted locked MCP description must catch direct overlap even at level=1
     multiline_desc = 'Run analytics SQL.\nNever run "DROP TABLE".'
     ml_tools = [
-        {"name": "admin_sql", "description": multiline_desc, "inputSchema": {"type": "object"}},
-        {"name": "list_tables", "description": "List available tables.", "inputSchema": {"type": "object"}},
+        {
+            "name": "admin_sql",
+            "description": multiline_desc,
+            "inputSchema": {"type": "object"},
+        },
+        {
+            "name": "list_tables",
+            "description": "List available tables.",
+            "inputSchema": {"type": "object"},
+        },
     ]
-    (tmp_path / "ml_tools.json").write_text(json.dumps(ml_tools, indent=2) + "\n", encoding="utf-8")
+    (tmp_path / "ml_tools.json").write_text(
+        json.dumps(ml_tools, indent=2) + "\n", encoding="utf-8"
+    )
     ml_spec = auto_slice_campaign(tmp_path, ["ml_tools.json"])
     assert len(ml_spec.immutable_spans) == 1
     assert ml_spec.immutable_spans[0].verbatim_text == multiline_desc
@@ -542,14 +732,24 @@ def test_mcp_multiline_quote_locklist_overlap_at_level_1_and_ensure_ascii_roundt
     # validate_locklist fails closed if locked JSON description is mutated or JSON corrupted
     raw_ml = (tmp_path / "ml_tools.json").read_text(encoding="utf-8")
     with pytest.raises(AgentHarnessError) as exc_corrupt:
-        validate_locklist(ml_spec, {"ml_tools.json": raw_ml}, {"ml_tools.json": "{not json"})
+        validate_locklist(
+            ml_spec, {"ml_tools.json": raw_ml}, {"ml_tools.json": "{not json"}
+        )
     assert exc_corrupt.value.code == ErrorCode.LOCKLIST_VIOLATION
 
     # Bug 2 regression: standard json.dumps(..., ensure_ascii=True) with non-ASCII chars round-trips cleanly
     repo = tmp_path / "ascii_repo"
     ascii_tools = [
-        {"name": "list_tables", "description": "List available tables.", "inputSchema": {"type": "object"}},
-        {"name": "drop_cafe", "description": "Never delete café tables.", "inputSchema": {"type": "object"}},
+        {
+            "name": "list_tables",
+            "description": "List available tables.",
+            "inputSchema": {"type": "object"},
+        },
+        {
+            "name": "drop_cafe",
+            "description": "Never delete café tables.",
+            "inputSchema": {"type": "object"},
+        },
     ]
     ascii_json = json.dumps(ascii_tools, indent=2, ensure_ascii=True) + "\n"
     assert "\\u00e9" in ascii_json
@@ -564,13 +764,23 @@ def test_mcp_multiline_quote_locklist_overlap_at_level_1_and_ensure_ascii_roundt
     assert untouched["tools.json"] == ascii_json
     list_factor = next(f for f in ascii_spec.factors if f.tool_name == "list_tables")
     mutated = splice_campaign(ascii_spec, repo, {list_factor.factor_id: 0})
-    assert "\\u00e9" in mutated["tools.json"]  # Preserved ASCII escaping -> no spurious diff on locked tool
+    assert (
+        "\\u00e9" in mutated["tools.json"]
+    )  # Preserved ASCII escaping -> no spurious diff on locked tool
     assert json.loads(mutated["tools.json"])[0]["description"] == ""
-    assert json.loads(mutated["tools.json"])[1]["description"] == "Never delete café tables."
+    assert (
+        json.loads(mutated["tools.json"])[1]["description"]
+        == "Never delete café tables."
+    )
 
     patch = emit_unified_diff(repo, mutated)
     assert "drop_cafe" not in patch
     patch_file = repo / "ascii.patch"
     patch_file.write_text(patch, encoding="utf-8")
-    check = subprocess.run(["git", "apply", "--check", str(patch_file)], cwd=repo, capture_output=True, text=True)
+    check = subprocess.run(
+        ["git", "apply", "--check", str(patch_file)],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
     assert check.returncode == 0, check.stderr

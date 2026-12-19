@@ -248,7 +248,9 @@ class ExperimentResults(BaseModel):
                     row[tok_k] = tok_val
 
             if any_tool_calls:
-                tc_col = "trial.tool_calls" if "tool_calls" in protected else "tool_calls"
+                tc_col = (
+                    "trial.tool_calls" if "tool_calls" in protected else "tool_calls"
+                )
                 row[tc_col] = list(t.tool_calls)
             if any_model_version:
                 mv_col = (
@@ -263,7 +265,10 @@ class ExperimentResults(BaseModel):
                 for meta_k, meta_v in t.metadata.items():
                     if meta_k in protected:
                         row[f"metadata.{meta_k}"] = meta_v
-                    elif meta_k in ("tool_calls", "returned_model_version") and meta_k in row:
+                    elif (
+                        meta_k in ("tool_calls", "returned_model_version")
+                        and meta_k in row
+                    ):
                         continue
                     else:
                         row[meta_k] = meta_v

@@ -104,8 +104,14 @@ class _RecordingClient(LLMClient):
             return self.handler(prompt, kwargs, len(self.calls))
         return LLMResponse(
             content="ok",
-            tool_calls=[{"id": "c1", "name": "read_file", "arguments": {"path": "SKILL.md"}}],
-            token_usage={"prompt_tokens": 200, "completion_tokens": 40, "total_tokens": 240},
+            tool_calls=[
+                {"id": "c1", "name": "read_file", "arguments": {"path": "SKILL.md"}}
+            ],
+            token_usage={
+                "prompt_tokens": 200,
+                "completion_tokens": 40,
+                "total_tokens": 240,
+            },
             returned_model_version="gemini-2.5-flash-001",
         )
 
@@ -173,7 +179,10 @@ def test_mid_matrix_crash_resumes_from_wal_cache_without_duplicate_calls(tmp_pat
     assert res2.live_count == 11
     assert res2.cache_hit_ratio == pytest.approx(5 / 16)
     assert res2.returned_model_versions == ["gemini-2.5-flash-001"]
-    assert all(c.error is None and c.response.tool_calls[0]["name"] == "read_file" for c in res2.cells)
+    assert all(
+        c.error is None and c.response.tool_calls[0]["name"] == "read_file"
+        for c in res2.cells
+    )
 
     # Third run: 100% cached -> works with client=None and $0 cost
     res3 = run_replay_matrix(
@@ -201,7 +210,9 @@ def test_provider_errors_are_never_cached(tmp_path):
     def _fail_second(prompt, kwargs, call_num):
         if "task 1" in str(prompt):
             return LLMResponse(content="", error="503 transient outage")
-        return LLMResponse(content="ok", token_usage={"prompt_tokens": 100, "completion_tokens": 20})
+        return LLMResponse(
+            content="ok", token_usage={"prompt_tokens": 100, "completion_tokens": 20}
+        )
 
     c_fail = _RecordingClient(handler=_fail_second)
     with pytest.raises(AgentHarnessError) as exc_info:
@@ -286,7 +297,9 @@ def test_semantic_env_id_namespace_and_repeat_isolation(tmp_path):
 
 
 def test_preflight_cost_gate_pricing_and_cost_limit_exceeded(tmp_path):
-    claude_camp = _make_campaign(model_id="anthropic/claude-sonnet-4-6", max_spend_usd=0.0001)
+    claude_camp = _make_campaign(
+        model_id="anthropic/claude-sonnet-4-6", max_spend_usd=0.0001
+    )
     arms = [ReplayArm(arm_id=f"a{i}", levels={"F1": i}) for i in range(2)]
     checkpoints = [_make_checkpoint(i) for i in range(5)]
 
@@ -345,8 +358,12 @@ def test_preflight_cost_gate_pricing_and_cost_limit_exceeded(tmp_path):
 
 
 def test_symmetric_preflight_eligibility_drops_tool_conflicts_identically():
-    cp_clean = _make_checkpoint(0, tools=[TOOL_READ, TOOL_BASH], expected_tools=["read_file"])
-    cp_in_tools = _make_checkpoint(1, tools=[TOOL_READ, TOOL_GREP], expected_tools=["read_file"])
+    cp_clean = _make_checkpoint(
+        0, tools=[TOOL_READ, TOOL_BASH], expected_tools=["read_file"]
+    )
+    cp_in_tools = _make_checkpoint(
+        1, tools=[TOOL_READ, TOOL_GREP], expected_tools=["read_file"]
+    )
     cp_in_expected = _make_checkpoint(2, tools=[TOOL_READ], expected_tools=["grep"])
     cp_in_msg_call = _make_checkpoint(
         3,
@@ -358,7 +375,11 @@ def test_symmetric_preflight_eligibility_drops_tool_conflicts_identically():
                 "role": "assistant",
                 "content": None,
                 "tool_calls": [
-                    {"id": "c1", "type": "function", "function": {"name": "grep", "arguments": "{}"}}
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "grep", "arguments": "{}"},
+                    }
                 ],
             },
             {"role": "tool", "tool_call_id": "c1", "name": "grep", "content": "hit"},
@@ -385,7 +406,11 @@ def test_symmetric_preflight_eligibility_drops_tool_conflicts_identically():
     # 2. Cross-arm removal: arm_0 removes grep, arm_1 keeps grep -> drops cp_2, cp_3, cp_4
     #    symmetrically across BOTH arms while keeping cp_0 and cp_1 (which don't use/expect grep)
     def _arm_drops_grep(cp: CheckpointRecordV1, levels: Mapping[str, int]):
-        tools = [TOOL_READ, TOOL_BASH] if levels.get("keep_grep") == 0 else [TOOL_READ, TOOL_GREP, TOOL_BASH]
+        tools = (
+            [TOOL_READ, TOOL_BASH]
+            if levels.get("keep_grep") == 0
+            else [TOOL_READ, TOOL_GREP, TOOL_BASH]
+        )
         return copy.deepcopy(cp.messages), tools
 
     arms = [
@@ -429,7 +454,10 @@ def test_bounded_tail_retry_recovers_under_5pct_and_aborts_at_or_above_5pct(tmp_
             flaky_attempts["cp_12"] += 1
             if flaky_attempts["cp_12"] == 1:
                 raise ConnectionError("Transient 502 blip")
-        return LLMResponse(content="recovered", token_usage={"prompt_tokens": 50, "completion_tokens": 10})
+        return LLMResponse(
+            content="recovered",
+            token_usage={"prompt_tokens": 50, "completion_tokens": 10},
+        )
 
     res_ok = run_replay_matrix(
         campaign,
@@ -542,13 +570,20 @@ def test_default_litellm_client_lazy_wiring_when_client_omitted(monkeypatch, tmp
                             {
                                 "id": "toolu_1",
                                 "type": "function",
-                                "function": {"name": "read_file", "arguments": '{"path": "SKILL.md"}'},
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": '{"path": "SKILL.md"}',
+                                },
                             }
                         ],
                     },
                 }
             ],
-            "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150},
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 30,
+                "total_tokens": 150,
+            },
         }
 
     fake_litellm = types.ModuleType("litellm")
@@ -635,7 +670,9 @@ def test_edge_cases_empty_grid_invalid_repeats_lazy_workspace_and_multithreaded_
         return {"SKILL.md": f"# Skill {levels}"}
 
     def _fake_build_arm_payload(camp, cp, modified_files, base_files=None):
-        return [{"role": "system", "content": modified_files["SKILL.md"]}] + list(cp.messages), cp.tools
+        return [{"role": "system", "content": modified_files["SKILL.md"]}] + list(
+            cp.messages
+        ), cp.tools
 
     fake_ws.splice_campaign = _fake_splice  # type: ignore[attr-defined]
     fake_ws.build_arm_payload = _fake_build_arm_payload  # type: ignore[attr-defined]
@@ -686,5 +723,3 @@ def test_edge_cases_empty_grid_invalid_repeats_lazy_workspace_and_multithreaded_
     assert _resolve_pricing("gemini/gemini-3.5-flash-lite", None) == (0.30, 2.50)
     assert _resolve_pricing("gemini/gemini-3.1-flash-lite", None) == (0.25, 1.50)
     assert _resolve_pricing("gemini/gemini-3.8-flash", None) == (0.75, 3.75)
-
-

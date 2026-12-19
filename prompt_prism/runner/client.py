@@ -287,11 +287,7 @@ class LiteLLMClient(LLMClient):
         eff_tools = (
             copy.deepcopy(list(tools))
             if tools is not None
-            else (
-                copy.deepcopy(self.tools)
-                if self.tools is not None
-                else None
-            )
+            else (copy.deepcopy(self.tools) if self.tools is not None else None)
         )
         if eff_tools is not None:
             call_kwargs["tools"] = eff_tools
@@ -316,10 +312,9 @@ class LiteLLMClient(LLMClient):
             try:
                 resp = self._litellm.completion(**call_kwargs)
             except Exception as first_exc:
-                if (
-                    _is_unsupported_params_error(first_exc, self._litellm)
-                    and not call_kwargs.get("drop_params")
-                ):
+                if _is_unsupported_params_error(
+                    first_exc, self._litellm
+                ) and not call_kwargs.get("drop_params"):
                     retry_kwargs = dict(call_kwargs)
                     retry_kwargs["drop_params"] = True
                     resp = self._litellm.completion(**retry_kwargs)
@@ -387,7 +382,9 @@ class LiteLLMClient(LLMClient):
             for block in top_content:
                 if isinstance(block, dict) and block.get("type") == "text":
                     parts.append(str(block.get("text", "")))
-                elif not isinstance(block, dict) and _get_field(block, "type") == "text":
+                elif (
+                    not isinstance(block, dict) and _get_field(block, "type") == "text"
+                ):
                     parts.append(str(_get_field(block, "text", "")))
             return "".join(parts)
         return ""

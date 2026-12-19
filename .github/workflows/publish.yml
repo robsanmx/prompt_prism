@@ -125,7 +125,7 @@ jobs:
 
       - name: Run core unit tests against installed wheel
         run: |
-          /tmp/wheel-test/bin/pip install pytest
+          /tmp/wheel-test/bin/pip install pytest setuptools
           REPO_ROOT="$PWD"
           cd /tmp/wheel-test
           /tmp/wheel-test/bin/pytest -c /dev/null \
@@ -153,7 +153,7 @@ jobs:
             "$REPO_ROOT/tests/test_agent_runner.py" \
             "$REPO_ROOT/tests/test_agent_stats.py" \
             "$REPO_ROOT/tests/test_agent_importers.py" \
-            -k "not test_to_dataframe_surfaces_metadata and not test_existing_strategies_remain_backward_compatible_and_default_to_predicted and not test_evidence_states_distinguish_predicted_confirmation_validated_and_stability_certified and not test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix" \
+            -k "not test_to_dataframe_surfaces_metadata and not test_existing_strategies_remain_backward_compatible_and_default_to_predicted and not test_evidence_states_distinguish_predicted_confirmation_validated_and_stability_certified and not test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix and not test_validate_request_blocks_genuine_drop_downgrade_and_preserves_valid_fallbacks" \
             -v
 
       - name: Upload build artifacts

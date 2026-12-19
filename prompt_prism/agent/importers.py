@@ -17,9 +17,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from .errors import AgentHarnessError, ErrorCode
 from .models import CheckpointRecordV1, canonical_partition_sha256
 
-_SKILL_TOOLS = frozenset({"skill", "activate_skill", "use_skill", "load_skill", "read_skill"})
+_SKILL_TOOLS = frozenset(
+    {"skill", "activate_skill", "use_skill", "load_skill", "read_skill"}
+)
 _READ_TOOLS = frozenset({"read", "read_file", "view_file", "cat", "open_file"})
-_SKIP_COPY_DIRS = frozenset({".git", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache"})
+_SKIP_COPY_DIRS = frozenset(
+    {".git", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache"}
+)
 _DIFF_HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)\s*$", re.MULTILINE)
 
 
@@ -51,7 +55,9 @@ def _text(content: Any) -> str:
         return "\n".join(
             str(b.get("text", ""))
             for b in content
-            if isinstance(b, dict) and b.get("type") in (None, "text", "input_text", "output_text") and b.get("text")
+            if isinstance(b, dict)
+            and b.get("type") in (None, "text", "input_text", "output_text")
+            and b.get("text")
         )
     return "" if content is None else json.dumps(content, ensure_ascii=False)
 
@@ -81,12 +87,28 @@ def _norm_call(raw: dict[str, Any], idx: int) -> tuple[dict[str, Any], str, Any]
     fn = raw["function"] if isinstance(raw.get("function"), dict) else raw
     name = str(fn.get("name") or raw.get("tool_name") or raw.get("tool") or "").strip()
     args = fn.get("arguments", raw.get("tool_input", raw.get("input", {})))
-    args_str = args if isinstance(args, str) else json.dumps(args, sort_keys=True, ensure_ascii=False)
-    cid = str(raw.get("id") or raw.get("call_id") or raw.get("tool_call_id") or f"call_{idx}")
-    return {"id": cid, "type": "function", "function": {"name": name, "arguments": args_str}}, name, args
+    args_str = (
+        args
+        if isinstance(args, str)
+        else json.dumps(args, sort_keys=True, ensure_ascii=False)
+    )
+    cid = str(
+        raw.get("id") or raw.get("call_id") or raw.get("tool_call_id") or f"call_{idx}"
+    )
+    return (
+        {
+            "id": cid,
+            "type": "function",
+            "function": {"name": name, "arguments": args_str},
+        },
+        name,
+        args,
+    )
 
 
-def _read_ndjson(path: Path, label: str, skipped: list[dict[str, str]]) -> list[dict[str, Any]] | None:
+def _read_ndjson(
+    path: Path, label: str, skipped: list[dict[str, str]]
+) -> list[dict[str, Any]] | None:
     items: list[dict[str, Any]] = []
     for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not raw.strip():
@@ -97,12 +119,19 @@ def _read_ndjson(path: Path, label: str, skipped: list[dict[str, str]]) -> list[
                 raise ValueError("line must be a JSON object")
             items.append(obj)
         except (json.JSONDecodeError, ValueError) as exc:
-            skipped.append({"session": label, "reason": f"Malformed {path.name} line {lineno}: {exc}"})
+            skipped.append(
+                {
+                    "session": label,
+                    "reason": f"Malformed {path.name} line {lineno}: {exc}",
+                }
+            )
             return None
     return items
 
 
-def _dedupe(records: list[CheckpointRecordV1], enabled: bool) -> tuple[list[CheckpointRecordV1], int]:
+def _dedupe(
+    records: list[CheckpointRecordV1], enabled: bool
+) -> tuple[list[CheckpointRecordV1], int]:
     if not enabled:
         return records, 0
     kept, seen, dropped = [], set(), 0
@@ -117,25 +146,57 @@ def _dedupe(records: list[CheckpointRecordV1], enabled: bool) -> tuple[list[Chec
 
 
 def _build_session_checkpoints(
-    sid: str, events: list[dict[str, Any]], *, default_slice_id: str, tools: list[dict[str, Any]] | None, meta: dict[str, Any]
+    sid: str,
+    events: list[dict[str, Any]],
+    *,
+    default_slice_id: str,
+    tools: list[dict[str, Any]] | None,
+    meta: dict[str, Any],
 ) -> list[CheckpointRecordV1]:
     history: list[dict[str, Any]] = []
     emitted: list[CheckpointRecordV1] = []
     fallback: CheckpointRecordV1 | None = None
-    active_skill: str | None = meta.get("skill_name") if isinstance(meta.get("skill_name"), str) else None
+    active_skill: str | None = (
+        meta.get("skill_name") if isinstance(meta.get("skill_name"), str) else None
+    )
     cur_tools = copy.deepcopy(tools) if isinstance(tools, list) else None
 
-    def _emit(idx: int, names: list[str], skill_hit: str | None, extra_tags: list[str] | None = None) -> None:
+    def _emit(
+        idx: int,
+        names: list[str],
+        skill_hit: str | None,
+        extra_tags: list[str] | None = None,
+    ) -> None:
         nonlocal active_skill
         if history:
-            slc = str(meta.get("slice_id") or ("L1_routing" if skill_hit else (f"L2_execution:{active_skill}" if active_skill else default_slice_id)))
-            emitted.append(CheckpointRecordV1(
-                checkpoint_id=f"{sid}_t{idx}", session_id=sid, slice_id=slc, turn_index=idx,
-                messages=copy.deepcopy(history), tools=copy.deepcopy(cur_tools),
-                expected_tools=names, allowed_tools=list(dict.fromkeys(names)),
-                expected_skill=skill_hit or active_skill, should_trigger_skill=True if skill_hit else None,
-                surface_tags=(extra_tags or []) + [f"tool:{n}" for n in names], metadata=dict(meta),
-            ))
+            slc = str(
+                meta.get("slice_id")
+                or (
+                    "L1_routing"
+                    if skill_hit
+                    else (
+                        f"L2_execution:{active_skill}"
+                        if active_skill
+                        else default_slice_id
+                    )
+                )
+            )
+            emitted.append(
+                CheckpointRecordV1(
+                    checkpoint_id=f"{sid}_t{idx}",
+                    session_id=sid,
+                    slice_id=slc,
+                    turn_index=idx,
+                    messages=copy.deepcopy(history),
+                    tools=copy.deepcopy(cur_tools),
+                    expected_tools=names,
+                    allowed_tools=list(dict.fromkeys(names)),
+                    expected_skill=skill_hit or active_skill,
+                    should_trigger_skill=True if skill_hit else None,
+                    surface_tags=(extra_tags or []) + [f"tool:{n}" for n in names],
+                    metadata=dict(meta),
+                )
+            )
         if skill_hit:
             active_skill = skill_hit
 
@@ -146,26 +207,69 @@ def _build_session_checkpoints(
             cur_tools = copy.deepcopy(data["tools"])
         role = str(data.get("role") or ev.get("role") or "").lower()
 
-        if kind in ("system", "system_prompt") or (kind in ("", "message") and role == "system"):
-            history.append({"role": "system", "content": _text(data.get("content", data.get("text", "")))})
-        elif kind in ("user", "user_message", "user_prompt", "prompt", "input") or (kind in ("", "message") and role == "user"):
-            if txt := _text(data.get("content", data.get("prompt", data.get("text", "")))):
+        if kind in ("system", "system_prompt") or (
+            kind in ("", "message") and role == "system"
+        ):
+            history.append(
+                {
+                    "role": "system",
+                    "content": _text(data.get("content", data.get("text", ""))),
+                }
+            )
+        elif kind in ("user", "user_message", "user_prompt", "prompt", "input") or (
+            kind in ("", "message") and role == "user"
+        ):
+            if txt := _text(
+                data.get("content", data.get("prompt", data.get("text", "")))
+            ):
                 history.append({"role": "user", "content": txt})
         elif kind in ("skill", "skill_trigger", "skill_loaded", "skill_activated"):
-            if sname := str(data.get("skill_name") or data.get("skill") or data.get("name") or "").strip():
+            if sname := str(
+                data.get("skill_name") or data.get("skill") or data.get("name") or ""
+            ).strip():
                 _emit(idx, [], sname, ["L1_routing", f"skill:{sname}"])
         elif kind in ("tool_call", "tool_use", "pre_tool_use", "assistant_tool_call"):
             call_obj, name, args = _norm_call(data, idx)
             if not name:
                 continue
             _emit(idx, [name], _detect_skill(name, args))
-            history.append({"role": "assistant", "content": None, "tool_calls": [call_obj]})
+            history.append(
+                {"role": "assistant", "content": None, "tool_calls": [call_obj]}
+            )
             if "tool_output" in data or "result" in data:
-                history.append({"role": "tool", "tool_call_id": call_obj["id"], "content": _text(data.get("tool_output", data.get("result")))})
-        elif kind in ("tool_result", "post_tool_use", "tool_output") or (kind in ("", "message") and role == "tool"):
-            cid = str(data.get("tool_call_id") or data.get("call_id") or data.get("id") or f"call_{idx}")
-            history.append({"role": "tool", "tool_call_id": cid, "content": _text(data.get("tool_output", data.get("output", data.get("content", data.get("result", "")))))})
-        elif kind in ("assistant", "assistant_message", "llm_response") or (kind in ("", "message") and role == "assistant"):
+                history.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_obj["id"],
+                        "content": _text(data.get("tool_output", data.get("result"))),
+                    }
+                )
+        elif kind in ("tool_result", "post_tool_use", "tool_output") or (
+            kind in ("", "message") and role == "tool"
+        ):
+            cid = str(
+                data.get("tool_call_id")
+                or data.get("call_id")
+                or data.get("id")
+                or f"call_{idx}"
+            )
+            history.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "content": _text(
+                        data.get(
+                            "tool_output",
+                            data.get(
+                                "output", data.get("content", data.get("result", ""))
+                            ),
+                        )
+                    ),
+                }
+            )
+        elif kind in ("assistant", "assistant_message", "llm_response") or (
+            kind in ("", "message") and role == "assistant"
+        ):
             calls, names, skill_hit = [], [], None
             for c_i, rc in enumerate(data.get("tool_calls") or []):
                 if isinstance(rc, dict):
@@ -178,11 +282,20 @@ def _build_session_checkpoints(
                 _emit(idx, names, skill_hit)
             elif history and fallback is None:
                 fallback = CheckpointRecordV1(
-                    checkpoint_id=f"{sid}_t{idx}", session_id=sid, slice_id=str(meta.get("slice_id") or default_slice_id),
-                    turn_index=idx, messages=copy.deepcopy(history), tools=copy.deepcopy(cur_tools),
-                    expected_skill=active_skill, should_trigger_skill=False if active_skill is None else None, metadata=dict(meta),
+                    checkpoint_id=f"{sid}_t{idx}",
+                    session_id=sid,
+                    slice_id=str(meta.get("slice_id") or default_slice_id),
+                    turn_index=idx,
+                    messages=copy.deepcopy(history),
+                    tools=copy.deepcopy(cur_tools),
+                    expected_skill=active_skill,
+                    should_trigger_skill=False if active_skill is None else None,
+                    metadata=dict(meta),
                 )
-            msg: dict[str, Any] = {"role": "assistant", "content": _text(data.get("content"))}
+            msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": _text(data.get("content")),
+            }
             if calls:
                 msg["tool_calls"] = calls
             history.append(msg)
@@ -190,13 +303,25 @@ def _build_session_checkpoints(
     return emitted or ([fallback] if fallback is not None else [])
 
 
-def import_agent_traces(trace_dir: Path, *, default_slice_id: str = "default", deduplicate: bool = True) -> ImportReport:
+def import_agent_traces(
+    trace_dir: Path, *, default_slice_id: str = "default", deduplicate: bool = True
+) -> ImportReport:
     """Import ``Siddhant-K-code/agent-trace`` v1 session dirs (``meta.json`` + ``events.ndjson``)."""
     root = Path(trace_dir)
     if not root.is_dir():
-        raise AgentHarnessError.from_code(ErrorCode.IMPORT_ERROR, f"Trace directory not found: {root}")
+        raise AgentHarnessError.from_code(
+            ErrorCode.IMPORT_ERROR, f"Trace directory not found: {root}"
+        )
     is_single = (root / "events.ndjson").is_file() or (root / "meta.json").is_file()
-    dirs = [root] if is_single else [d for d in sorted(root.iterdir()) if d.is_dir() and not d.name.startswith(".")]
+    dirs = (
+        [root]
+        if is_single
+        else [
+            d
+            for d in sorted(root.iterdir())
+            if d.is_dir() and not d.name.startswith(".")
+        ]
+    )
 
     all_recs, skipped, sessions = [], [], set()
     for sdir in dirs:
@@ -208,7 +333,9 @@ def import_agent_traces(trace_dir: Path, *, default_slice_id: str = "default", d
                     raise ValueError("meta.json root must be an object")
                 meta = loaded
             except (json.JSONDecodeError, ValueError) as exc:
-                skipped.append({"session": sdir.name, "reason": f"Malformed meta.json: {exc}"})
+                skipped.append(
+                    {"session": sdir.name, "reason": f"Malformed meta.json: {exc}"}
+                )
                 continue
         if not (ep := sdir / "events.ndjson").is_file():
             skipped.append({"session": sdir.name, "reason": "Missing events.ndjson"})
@@ -222,48 +349,127 @@ def import_agent_traces(trace_dir: Path, *, default_slice_id: str = "default", d
         sid = str(meta.get("session_id") or meta.get("id") or sdir.name)
         tools = meta.get("tools") if isinstance(meta.get("tools"), list) else None
         recs = _build_session_checkpoints(
-            sid, events, default_slice_id=default_slice_id, tools=tools,
+            sid,
+            events,
+            default_slice_id=default_slice_id,
+            tools=tools,
             meta={k: v for k, v in meta.items() if k != "tools"},
         )
         if not recs:
-            skipped.append({"session": sid, "reason": "No replayable turn checkpoints extracted"})
+            skipped.append(
+                {"session": sid, "reason": "No replayable turn checkpoints extracted"}
+            )
             continue
         sessions.add(sid)
         all_recs.extend(recs)
 
     deduped, dropped = _dedupe(all_recs, deduplicate)
     if not deduped:
-        raise AgentHarnessError.from_code(ErrorCode.IMPORT_ERROR, "No valid checkpoints extracted from agent-trace directory.", {"skipped": skipped})
-    return ImportReport(source_format="agent_trace_v1", checkpoints=deduped, sessions_imported=len(sessions), deduplicated_count=dropped, skipped=skipped)
+        raise AgentHarnessError.from_code(
+            ErrorCode.IMPORT_ERROR,
+            "No valid checkpoints extracted from agent-trace directory.",
+            {"skipped": skipped},
+        )
+    return ImportReport(
+        source_format="agent_trace_v1",
+        checkpoints=deduped,
+        sessions_imported=len(sessions),
+        deduplicated_count=dropped,
+        skipped=skipped,
+    )
 
 
 def _normalize_transcript_line(obj: dict[str, Any]) -> list[dict[str, Any]]:
     if isinstance(obj.get("message"), dict):
         msg = obj["message"]
-        role, content = str(msg.get("role") or obj.get("type") or "").lower(), msg.get("content")
+        role, content = str(msg.get("role") or obj.get("type") or "").lower(), msg.get(
+            "content"
+        )
         if role == "assistant" and isinstance(content, list):
-            texts = [str(b.get("text", "")) for b in content if isinstance(b, dict) and b.get("type") == "text"]
-            calls = [{"id": b.get("id"), "name": b.get("name"), "arguments": b.get("input", {})} for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
-            return [{"type": "assistant", "content": "\n".join(texts), "tool_calls": calls}]
+            texts = [
+                str(b.get("text", ""))
+                for b in content
+                if isinstance(b, dict) and b.get("type") == "text"
+            ]
+            calls = [
+                {
+                    "id": b.get("id"),
+                    "name": b.get("name"),
+                    "arguments": b.get("input", {}),
+                }
+                for b in content
+                if isinstance(b, dict) and b.get("type") == "tool_use"
+            ]
+            return [
+                {"type": "assistant", "content": "\n".join(texts), "tool_calls": calls}
+            ]
         if role == "user" and isinstance(content, list):
             return [
-                {"type": "tool_result", "tool_call_id": b.get("tool_use_id"), "content": b.get("content", "")}
-                if b.get("type") == "tool_result" else {"type": "user", "content": b.get("text", "")}
-                for b in content if isinstance(b, dict) and b.get("type") in ("tool_result", "text")
+                (
+                    {
+                        "type": "tool_result",
+                        "tool_call_id": b.get("tool_use_id"),
+                        "content": b.get("content", ""),
+                    }
+                    if b.get("type") == "tool_result"
+                    else {"type": "user", "content": b.get("text", "")}
+                )
+                for b in content
+                if isinstance(b, dict) and b.get("type") in ("tool_result", "text")
             ]
-        return [{"type": role, "content": content, "tool_calls": msg.get("tool_calls", [])}] if role in ("user", "assistant", "system", "tool") else []
+        return (
+            [
+                {
+                    "type": role,
+                    "content": content,
+                    "tool_calls": msg.get("tool_calls", []),
+                }
+            ]
+            if role in ("user", "assistant", "system", "tool")
+            else []
+        )
     if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):
         p = obj["payload"]
         pt = str(p.get("type") or "").lower()
         if pt == "function_call":
-            return [{"type": "tool_call", "id": p.get("call_id"), "name": p.get("name"), "arguments": p.get("arguments", "{}")}]
+            return [
+                {
+                    "type": "tool_call",
+                    "id": p.get("call_id"),
+                    "name": p.get("name"),
+                    "arguments": p.get("arguments", "{}"),
+                }
+            ]
         if pt == "function_call_output":
-            return [{"type": "tool_result", "tool_call_id": p.get("call_id"), "content": p.get("output", "")}]
-        return [{"type": str(p["role"]).lower(), "content": p.get("content", "")}] if pt == "message" and p.get("role") else []
-    return [obj] if (obj.get("role") or obj.get("type") in ("user", "assistant", "system", "tool_call", "tool_result", "skill")) else []
+            return [
+                {
+                    "type": "tool_result",
+                    "tool_call_id": p.get("call_id"),
+                    "content": p.get("output", ""),
+                }
+            ]
+        return (
+            [{"type": str(p["role"]).lower(), "content": p.get("content", "")}]
+            if pt == "message" and p.get("role")
+            else []
+        )
+    return (
+        [obj]
+        if (
+            obj.get("role")
+            or obj.get("type")
+            in ("user", "assistant", "system", "tool_call", "tool_result", "skill")
+        )
+        else []
+    )
 
 
-def import_jsonl_transcripts(paths: Sequence[Path], *, default_slice_id: str = "default", deduplicate: bool = True) -> ImportReport:
+def import_jsonl_transcripts(
+    paths: Sequence[Path],
+    *,
+    default_slice_id: str = "default",
+    deduplicate: bool = True,
+) -> ImportReport:
     """Import Claude Code, Codex, or OpenAI-style JSONL session transcripts."""
     all_recs, skipped, sessions = [], [], set()
     for raw_path in paths:
@@ -276,82 +482,146 @@ def import_jsonl_transcripts(paths: Sequence[Path], *, default_slice_id: str = "
             continue
         sid, events = path.stem, []
         for obj in raw_objs:
-            if obj.get("type") == "session_meta" and isinstance(obj.get("payload"), dict) and obj["payload"].get("id"):
+            if (
+                obj.get("type") == "session_meta"
+                and isinstance(obj.get("payload"), dict)
+                and obj["payload"].get("id")
+            ):
                 sid = str(obj["payload"]["id"])
             else:
                 if obj.get("sessionId") or obj.get("session_id"):
                     sid = str(obj.get("sessionId") or obj.get("session_id"))
                 events.extend(_normalize_transcript_line(obj))
-        recs = _build_session_checkpoints(sid, events, default_slice_id=default_slice_id, tools=None, meta={"source_file": path.name})
+        recs = _build_session_checkpoints(
+            sid,
+            events,
+            default_slice_id=default_slice_id,
+            tools=None,
+            meta={"source_file": path.name},
+        )
         if not recs:
-            skipped.append({"session": sid, "reason": "No replayable turn checkpoints extracted"})
+            skipped.append(
+                {"session": sid, "reason": "No replayable turn checkpoints extracted"}
+            )
             continue
         sessions.add(sid)
         all_recs.extend(recs)
 
     deduped, dropped = _dedupe(all_recs, deduplicate)
     if not deduped:
-        raise AgentHarnessError.from_code(ErrorCode.IMPORT_ERROR, "No valid checkpoints extracted from JSONL transcripts.", {"skipped": skipped})
-    return ImportReport(source_format="jsonl_transcript", checkpoints=deduped, sessions_imported=len(sessions), deduplicated_count=dropped, skipped=skipped)
+        raise AgentHarnessError.from_code(
+            ErrorCode.IMPORT_ERROR,
+            "No valid checkpoints extracted from JSONL transcripts.",
+            {"skipped": skipped},
+        )
+    return ImportReport(
+        source_format="jsonl_transcript",
+        checkpoints=deduped,
+        sessions_imported=len(sessions),
+        deduplicated_count=dropped,
+        skipped=skipped,
+    )
 
 
-def import_sessions(source_path: Path, *, default_slice_id: str = "default", deduplicate: bool = True) -> ImportReport:
+def import_sessions(
+    source_path: Path, *, default_slice_id: str = "default", deduplicate: bool = True
+) -> ImportReport:
     """Auto-detect and import either an ``.agent-traces/`` v1 dir or JSONL transcript file(s)."""
     src = Path(source_path)
     if src.is_file():
-        return import_jsonl_transcripts([src], default_slice_id=default_slice_id, deduplicate=deduplicate)
+        return import_jsonl_transcripts(
+            [src], default_slice_id=default_slice_id, deduplicate=deduplicate
+        )
     if src.is_dir():
-        has_traces = (src / "events.ndjson").is_file() or (src / "meta.json").is_file() or any(
-            (d / "events.ndjson").is_file() or (d / "meta.json").is_file()
-            for d in src.iterdir() if d.is_dir() and not d.name.startswith(".")
+        has_traces = (
+            (src / "events.ndjson").is_file()
+            or (src / "meta.json").is_file()
+            or any(
+                (d / "events.ndjson").is_file() or (d / "meta.json").is_file()
+                for d in src.iterdir()
+                if d.is_dir() and not d.name.startswith(".")
+            )
         )
         if has_traces:
-            return import_agent_traces(src, default_slice_id=default_slice_id, deduplicate=deduplicate)
+            return import_agent_traces(
+                src, default_slice_id=default_slice_id, deduplicate=deduplicate
+            )
         if jsonls := sorted(src.glob("*.jsonl")):
-            return import_jsonl_transcripts(jsonls, default_slice_id=default_slice_id, deduplicate=deduplicate)
-    raise AgentHarnessError.from_code(ErrorCode.IMPORT_ERROR, f"Unsupported or empty trace source: {src}")
+            return import_jsonl_transcripts(
+                jsonls, default_slice_id=default_slice_id, deduplicate=deduplicate
+            )
+    raise AgentHarnessError.from_code(
+        ErrorCode.IMPORT_ERROR, f"Unsupported or empty trace source: {src}"
+    )
 
 
-def write_checkpoints_jsonl(path: Path, checkpoints: Sequence[CheckpointRecordV1]) -> Path:
+def write_checkpoints_jsonl(
+    path: Path, checkpoints: Sequence[CheckpointRecordV1]
+) -> Path:
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text("".join(rec.model_dump_json() + "\n" for rec in checkpoints), encoding="utf-8")
+    out.write_text(
+        "".join(rec.model_dump_json() + "\n" for rec in checkpoints), encoding="utf-8"
+    )
     return out
 
 
 def load_checkpoints_jsonl(path: Path) -> list[CheckpointRecordV1]:
     src = Path(path)
     if not src.is_file():
-        raise AgentHarnessError.from_code(ErrorCode.IMPORT_ERROR, f"Checkpoint file not found: {src}")
+        raise AgentHarnessError.from_code(
+            ErrorCode.IMPORT_ERROR, f"Checkpoint file not found: {src}"
+        )
     records: list[CheckpointRecordV1] = []
     for lineno, line in enumerate(src.read_text(encoding="utf-8").splitlines(), 1):
         if line.strip():
             try:
                 records.append(CheckpointRecordV1.model_validate_json(line))
             except Exception as exc:
-                raise AgentHarnessError.from_code(ErrorCode.INVALID_SCHEMA, f"Invalid checkpoint at {src}:{lineno}: {exc}") from exc
+                raise AgentHarnessError.from_code(
+                    ErrorCode.INVALID_SCHEMA,
+                    f"Invalid checkpoint at {src}:{lineno}: {exc}",
+                ) from exc
     return records
 
 
 def split_screen_holdout(
-    checkpoints: Sequence[CheckpointRecordV1], *, holdout_fraction: float = 0.5, seed: int = 42, out_dir: Path | None = None
+    checkpoints: Sequence[CheckpointRecordV1],
+    *,
+    holdout_fraction: float = 0.5,
+    seed: int = 42,
+    out_dir: Path | None = None,
 ) -> SplitResult:
     """Deterministically stratify checkpoints by ``session_id`` with zero cross-split overlap."""
     if not (0.0 < holdout_fraction < 1.0):
-        raise AgentHarnessError.from_code(ErrorCode.INVALID_SCHEMA, f"holdout_fraction must be in (0, 1), got {holdout_fraction!r}.")
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"holdout_fraction must be in (0, 1), got {holdout_fraction!r}.",
+        )
     if not checkpoints:
-        raise AgentHarnessError.from_code(ErrorCode.IMPORT_ERROR, "Cannot split an empty checkpoint sequence.")
+        raise AgentHarnessError.from_code(
+            ErrorCode.IMPORT_ERROR, "Cannot split an empty checkpoint sequence."
+        )
     seen_pairs: set[tuple[str, str]] = set()
     by_session: dict[str, list[CheckpointRecordV1]] = {}
     for rec in checkpoints:
         if (pair := (rec.session_id, rec.slice_id)) in seen_pairs:
-            raise AgentHarnessError.from_code(ErrorCode.SPLIT_LEAKAGE, f"Duplicate checkpoint for (session_id, slice_id)={pair!r}.")
+            raise AgentHarnessError.from_code(
+                ErrorCode.SPLIT_LEAKAGE,
+                f"Duplicate checkpoint for (session_id, slice_id)={pair!r}.",
+            )
         seen_pairs.add(pair)
         by_session.setdefault(rec.session_id, []).append(rec)
     if len(by_session) < 2:
-        raise AgentHarnessError.from_code(ErrorCode.SPLIT_LEAKAGE, "Need at least 2 distinct sessions for screen/holdout split.")
+        raise AgentHarnessError.from_code(
+            ErrorCode.SPLIT_LEAKAGE,
+            "Need at least 2 distinct sessions for screen/holdout split.",
+        )
 
-    ordered = sorted(by_session, key=lambda sid: hashlib.sha256(f"{seed}:{sid}".encode("utf-8")).hexdigest())
+    ordered = sorted(
+        by_session,
+        key=lambda sid: hashlib.sha256(f"{seed}:{sid}".encode("utf-8")).hexdigest(),
+    )
     n_holdout = max(1, min(len(ordered) - 1, round(len(ordered) * holdout_fraction)))
     holdout = [rec for sid in ordered[:n_holdout] for rec in by_session[sid]]
     screen = [rec for sid in ordered[n_holdout:] for rec in by_session[sid]]
@@ -361,12 +631,14 @@ def split_screen_holdout(
         s_path = str(write_checkpoints_jsonl(base / "screen.jsonl", screen))
         h_path = str(write_checkpoints_jsonl(base / "holdout.jsonl", holdout))
     return SplitResult(
-        screen=screen, holdout=holdout,
+        screen=screen,
+        holdout=holdout,
         screen_sessions=sorted({r.session_id for r in screen}),
         holdout_sessions=sorted({r.session_id for r in holdout}),
         screen_partition_sha256=canonical_partition_sha256(screen),
         holdout_partition_sha256=canonical_partition_sha256(holdout),
-        screen_path=s_path, holdout_path=h_path,
+        screen_path=s_path,
+        holdout_path=h_path,
     )
 
 
@@ -382,12 +654,19 @@ def export_skills_eval(
     """Export 2-arm ``baseline/`` vs ``winner/`` fixtures + ``cases.json`` for ``agent-strace skills eval``."""
     src_root = Path(repo_root).resolve()
     if not src_root.is_dir():
-        raise AgentHarnessError.from_code(ErrorCode.IMPORT_ERROR, f"repo_root not found: {src_root}")
+        raise AgentHarnessError.from_code(
+            ErrorCode.IMPORT_ERROR, f"repo_root not found: {src_root}"
+        )
     if not checkpoints:
-        raise AgentHarnessError.from_code(ErrorCode.IMPORT_ERROR, "checkpoints must be non-empty for skills eval export.")
+        raise AgentHarnessError.from_code(
+            ErrorCode.IMPORT_ERROR,
+            "checkpoints must be non-empty for skills eval export.",
+        )
     if isinstance(candidate_patch, Path):
         if not candidate_patch.is_file():
-            raise AgentHarnessError.from_code(ErrorCode.IMPORT_ERROR, f"Patch file not found: {candidate_patch}")
+            raise AgentHarnessError.from_code(
+                ErrorCode.IMPORT_ERROR, f"Patch file not found: {candidate_patch}"
+            )
         patch_text = candidate_patch.read_text(encoding="utf-8")
     else:
         patch_text = candidate_patch
@@ -395,10 +674,19 @@ def export_skills_eval(
     if patch_text.strip():
         headers = _DIFF_HEADER_RE.findall(patch_text)
         if not headers:
-            raise AgentHarnessError.from_code(ErrorCode.IMPORT_ERROR, "Invalid candidate.patch: missing diff --git headers.")
+            raise AgentHarnessError.from_code(
+                ErrorCode.IMPORT_ERROR,
+                "Invalid candidate.patch: missing diff --git headers.",
+            )
         for old_p, new_p in headers:
-            if any(PurePosixPath(p).is_absolute() or ".." in PurePosixPath(p).parts for p in (old_p, new_p)):
-                raise AgentHarnessError.from_code(ErrorCode.IMPORT_ERROR, f"Unsafe path in candidate.patch: {old_p!r}.")
+            if any(
+                PurePosixPath(p).is_absolute() or ".." in PurePosixPath(p).parts
+                for p in (old_p, new_p)
+            ):
+                raise AgentHarnessError.from_code(
+                    ErrorCode.IMPORT_ERROR,
+                    f"Unsafe path in candidate.patch: {old_p!r}.",
+                )
 
     dest = Path(out_dir).resolve()
     skip_root = dest
@@ -412,7 +700,11 @@ def export_skills_eval(
 
     def _ignore(cur_dir: str, names: list[str]) -> list[str]:
         cur = Path(cur_dir).resolve()
-        return [n for n in names if n in _SKIP_COPY_DIRS or (cur / n).resolve() in (dest, skip_root)]
+        return [
+            n
+            for n in names
+            if n in _SKIP_COPY_DIRS or (cur / n).resolve() in (dest, skip_root)
+        ]
 
     for target in (baseline_dir, winner_dir):
         if target.exists():
@@ -422,40 +714,67 @@ def export_skills_eval(
     if patch_text.strip():
         env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(dest)}
         for cmd in (["git", "apply", "--check", "-"], ["git", "apply", "-"]):
-            proc = subprocess.run(cmd, input=patch_text, cwd=winner_dir, env=env, capture_output=True, text=True)
+            proc = subprocess.run(
+                cmd,
+                input=patch_text,
+                cwd=winner_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
             if proc.returncode != 0:
                 shutil.rmtree(winner_dir, ignore_errors=True)
-                raise AgentHarnessError.from_code(ErrorCode.IMPORT_ERROR, f"candidate.patch failed {' '.join(cmd[:3])}: {proc.stderr.strip()}")
+                raise AgentHarnessError.from_code(
+                    ErrorCode.IMPORT_ERROR,
+                    f"candidate.patch failed {' '.join(cmd[:3])}: {proc.stderr.strip()}",
+                )
 
     cases = []
     for ckpt in checkpoints:
-        user_msgs = [_text(m.get("content")) for m in ckpt.messages if m.get("role") == "user"]
+        user_msgs = [
+            _text(m.get("content")) for m in ckpt.messages if m.get("role") == "user"
+        ]
         exp_skill = ckpt.expected_skill or skill_name
-        cases.append({
-            "eval_id": ckpt.checkpoint_id,
-            "session_id": ckpt.session_id,
-            "slice_id": ckpt.slice_id,
-            "prompt": user_msgs[-1] if user_msgs else _text(ckpt.messages[-1].get("content")),
-            "should_trigger": ckpt.should_trigger_skill if ckpt.should_trigger_skill is not None else bool(exp_skill),
-            "expected": {
-                "skill_name": exp_skill,
-                "expected_tools": list(ckpt.expected_tools),
-                "allowed_tools": list(ckpt.allowed_tools),
-                "forbidden_tools": list(ckpt.forbidden_tools),
-            },
-        })
+        cases.append(
+            {
+                "eval_id": ckpt.checkpoint_id,
+                "session_id": ckpt.session_id,
+                "slice_id": ckpt.slice_id,
+                "prompt": (
+                    user_msgs[-1]
+                    if user_msgs
+                    else _text(ckpt.messages[-1].get("content"))
+                ),
+                "should_trigger": (
+                    ckpt.should_trigger_skill
+                    if ckpt.should_trigger_skill is not None
+                    else bool(exp_skill)
+                ),
+                "expected": {
+                    "skill_name": exp_skill,
+                    "expected_tools": list(ckpt.expected_tools),
+                    "allowed_tools": list(ckpt.allowed_tools),
+                    "forbidden_tools": list(ckpt.forbidden_tools),
+                },
+            }
+        )
 
     patch_sha = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()
     manifest: dict[str, Any] = {
         "schema_version": "1.0.0",
         "skill_name": skill_name,
-        "arms": {"baseline": {"fixture_dir": "baseline"}, "winner": {"fixture_dir": "winner"}},
+        "arms": {
+            "baseline": {"fixture_dir": "baseline"},
+            "winner": {"fixture_dir": "winner"},
+        },
         "candidate_patch_sha256": patch_sha,
         "cases": cases,
         "metadata": dict(metadata) if metadata else {},
     }
     cases_path = dest / "cases.json"
-    cases_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    cases_path.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     return {
         "cases_path": str(cases_path),
         "baseline_dir": str(baseline_dir),
@@ -466,7 +785,13 @@ def export_skills_eval(
 
 
 __all__ = [
-    "ImportReport", "SplitResult", "import_agent_traces", "import_jsonl_transcripts",
-    "import_sessions", "write_checkpoints_jsonl", "load_checkpoints_jsonl",
-    "split_screen_holdout", "export_skills_eval",
+    "ImportReport",
+    "SplitResult",
+    "import_agent_traces",
+    "import_jsonl_transcripts",
+    "import_sessions",
+    "write_checkpoints_jsonl",
+    "load_checkpoints_jsonl",
+    "split_screen_holdout",
+    "export_skills_eval",
 ]

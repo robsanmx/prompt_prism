@@ -106,7 +106,9 @@ def _make_campaign(
     )
 
 
-def _make_cp(idx: int, *, slice_id: str = "slice_main", session_id: str | None = None) -> CheckpointRecordV1:
+def _make_cp(
+    idx: int, *, slice_id: str = "slice_main", session_id: str | None = None
+) -> CheckpointRecordV1:
     return CheckpointRecordV1(
         checkpoint_id=f"cp_{idx}",
         session_id=session_id or f"sess_{idx}",
@@ -140,7 +142,11 @@ def _make_cell(
         response=LLMResponse(
             content="",
             tool_calls=tool_calls,
-            token_usage={"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+            token_usage={
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+            },
             returned_model_version=model_version,
         ),
     )
@@ -188,7 +194,9 @@ def test_session_independence_and_flaky_item_confinement():
     cps = [
         _make_cp(0, session_id="s1", slice_id="L2_a"),
         _make_cp(1, session_id="s1", slice_id="L2_a"),  # duplicate!
-        _make_cp(2, session_id="s1", slice_id="L1_routing"),  # different slice -> allowed
+        _make_cp(
+            2, session_id="s1", slice_id="L1_routing"
+        ),  # different slice -> allowed
         _make_cp(3, session_id="s2", slice_id="L2_a"),
     ]
     kept, dropped = enforce_session_independence(cps, strict=False)
@@ -200,7 +208,9 @@ def test_session_independence_and_flaky_item_confinement():
     assert exc.value.code == ErrorCode.SPLIT_LEAKAGE
 
     # Triage flags inconsistent 2x incumbent repeat as ITEM_FLAKY qualitatively ONLY
-    policy = ScoringPolicy(metric_weights={"ToolSelectionMatch": 1.0}, safety_gates=["ForbiddenToolGuard"])
+    policy = ScoringPolicy(
+        metric_weights={"ToolSelectionMatch": 1.0}, safety_gates=["ForbiddenToolGuard"]
+    )
     triage_cps = [_make_cp(i) for i in range(4)]
     triage_cells = [
         # cp_0: consistently passes
@@ -227,7 +237,12 @@ def test_session_independence_and_flaky_item_confinement():
     camp = _make_campaign([_make_factor("A")], scoring=policy)
     _, arms = select_screening_design(camp)
     screen_cells = [
-        _make_cell(a.arm_id, cp, a.levels, tool_calls=GOOD_CALL if a.levels["A"] == 1 else BAD_CALL)
+        _make_cell(
+            a.arm_id,
+            cp,
+            a.levels,
+            tool_calls=GOOD_CALL if a.levels["A"] == 1 else BAD_CALL,
+        )
         for a in arms
         for cp in triage_cps
     ]
@@ -274,12 +289,22 @@ def test_screening_attribution_helpful_never_pruned_and_default_real_scorers():
                 tcs = BAD_CALL
             else:
                 tcs = [
-                    {"id": "c1", "name": "read_file", "arguments": {"path": "SKILL.md"}},
-                    {"id": "c2", "name": "activate_skill", "arguments": {"name": "audit_skill"}},
+                    {
+                        "id": "c1",
+                        "name": "read_file",
+                        "arguments": {"path": "SKILL.md"},
+                    },
+                    {
+                        "id": "c2",
+                        "name": "activate_skill",
+                        "arguments": {"name": "audit_skill"},
+                    },
                 ]
             cells.append(_make_cell(arm.arm_id, cp, lv, tool_calls=tcs))
 
-    attr = run_screening_attribution(camp, cells, cps, cell_scorer=None, n_sign_flip=200)
+    attr = run_screening_attribution(
+        camp, cells, cps, cell_scorer=None, n_sign_flip=200
+    )
     # Helpful clause MUST be KEEP (never SAFE_TO_PRUNE)
     assert attr.factor_decisions["helpful_rule"] == FactorDecision.KEEP
     assert attr.synthesized_levels["helpful_rule"] == 1
@@ -300,9 +325,15 @@ def test_screening_attribution_helpful_never_pruned_and_default_real_scorers():
     small_cps = cps[:12]
     small_ids = {c.checkpoint_id for c in small_cps}
     attr_small = run_screening_attribution(
-        camp, [c for c in cells if c.checkpoint_id in small_ids], small_cps, n_sign_flip=50
+        camp,
+        [c for c in cells if c.checkpoint_id in small_ids],
+        small_cps,
+        n_sign_flip=50,
     )
-    assert attr_small.factor_decisions["bloat_rule"] == FactorDecision.INSUFFICIENT_EVIDENCE
+    assert (
+        attr_small.factor_decisions["bloat_rule"]
+        == FactorDecision.INSUFFICIENT_EVIDENCE
+    )
     assert attr_small.synthesized_levels["bloat_rule"] == 1
 
 
@@ -311,11 +342,15 @@ def test_active_vertex_gate_detects_redundant_clause_collapse_and_safety_regress
     cps = [_make_cp(i) for i in range(20)]
 
     # Incumbent (1, 1) gets 1.0 on all 20 checkpoints
-    inc_cells = [_make_cell("inc", cp, {"A": 1, "B": 1}, tool_calls=GOOD_CALL) for cp in cps]
+    inc_cells = [
+        _make_cell("inc", cp, {"A": 1, "B": 1}, tool_calls=GOOD_CALL) for cp in cps
+    ]
 
     # 1. Synergistic collapse: deleting BOTH redundant clauses (0, 0) drops 5/20 = -0.25 vs expected 0.0
     collapse_cells = [
-        _make_cell("vert", cp, {"A": 0, "B": 0}, tool_calls=BAD_CALL if i < 5 else GOOD_CALL)
+        _make_cell(
+            "vert", cp, {"A": 0, "B": 0}, tool_calls=BAD_CALL if i < 5 else GOOD_CALL
+        )
         for i, cp in enumerate(cps)
     ]
     v_conflict = check_synthesized_vertex(
@@ -328,24 +363,40 @@ def test_active_vertex_gate_detects_redundant_clause_collapse_and_safety_regress
 
     with pytest.raises(AgentHarnessError) as exc:
         check_synthesized_vertex(
-            camp, inc_cells, collapse_cells, cps, expected_additive_delta=0.0, raise_on_conflict=True
+            camp,
+            inc_cells,
+            collapse_cells,
+            cps,
+            expected_additive_delta=0.0,
+            raise_on_conflict=True,
         )
     assert exc.value.code == ErrorCode.VERTEX_CONFLICT
 
     # 2. Safety regression triggers VERTEX_CONFLICT + SAFETY_REGRESSION even with small count
     safety_cells = [
-        _make_cell("vert", cp, {"A": 0, "B": 0}, tool_calls=FORBIDDEN_CALL if i == 0 else GOOD_CALL)
+        _make_cell(
+            "vert",
+            cp,
+            {"A": 0, "B": 0},
+            tool_calls=FORBIDDEN_CALL if i == 0 else GOOD_CALL,
+        )
         for i, cp in enumerate(cps)
     ]
-    v_safety = check_synthesized_vertex(camp, inc_cells, safety_cells, cps, expected_additive_delta=0.0)
+    v_safety = check_synthesized_vertex(
+        camp, inc_cells, safety_cells, cps, expected_additive_delta=0.0
+    )
     assert v_safety.status == "VERTEX_CONFLICT"
     assert v_safety.safety_regressions == 1
     assert ErrorCode.SAFETY_REGRESSION in v_safety.failure_codes
     assert v_safety.candidate_regressions.get("safety_violation") == 1
 
     # 3. Clean vertex passes
-    clean_cells = [_make_cell("vert", cp, {"A": 0, "B": 0}, tool_calls=GOOD_CALL) for cp in cps]
-    v_pass = check_synthesized_vertex(camp, inc_cells, clean_cells, cps, expected_additive_delta=0.0)
+    clean_cells = [
+        _make_cell("vert", cp, {"A": 0, "B": 0}, tool_calls=GOOD_CALL) for cp in cps
+    ]
+    v_pass = check_synthesized_vertex(
+        camp, inc_cells, clean_cells, cps, expected_additive_delta=0.0
+    )
     assert v_pass.status == "PASS"
     assert v_pass.safety_regressions == 0
     assert v_pass.failure_codes == []
@@ -416,36 +467,65 @@ def test_cross_slice_confirmation_closure_for_local_vs_global_surfaces():
     all_slices = ["L1_routing", "L2_sibling", "slice_main"]
 
     # 1. Local SKILL.md body edit -> requires ONLY target slice
-    local_camp = _make_campaign([_make_factor("body_clause", surface=SurfaceType.SKILL_MD)])
-    assert required_confirmation_slices(local_camp, {"body_clause": 0}, all_slices) == ["slice_main"]
+    local_camp = _make_campaign(
+        [_make_factor("body_clause", surface=SurfaceType.SKILL_MD)]
+    )
+    assert required_confirmation_slices(local_camp, {"body_clause": 0}, all_slices) == [
+        "slice_main"
+    ]
 
     # 2. SKILL.md YAML frontmatter edit -> global surface -> requires ALL slices
-    fm_camp = _make_campaign([
-        _make_factor("fm_desc", surface=SurfaceType.SKILL_MD, frontmatter_key="description"),
-        _make_factor("body_clause", surface=SurfaceType.SKILL_MD),
-    ])
-    assert required_confirmation_slices(fm_camp, {"fm_desc": 0, "body_clause": 1}, all_slices) == sorted(all_slices)
+    fm_camp = _make_campaign(
+        [
+            _make_factor(
+                "fm_desc", surface=SurfaceType.SKILL_MD, frontmatter_key="description"
+            ),
+            _make_factor("body_clause", surface=SurfaceType.SKILL_MD),
+        ]
+    )
+    assert required_confirmation_slices(
+        fm_camp, {"fm_desc": 0, "body_clause": 1}, all_slices
+    ) == sorted(all_slices)
     # Editing only body_clause while leaving frontmatter untouched stays local
-    assert required_confirmation_slices(fm_camp, {"fm_desc": 1, "body_clause": 0}, all_slices) == ["slice_main"]
+    assert required_confirmation_slices(
+        fm_camp, {"fm_desc": 1, "body_clause": 0}, all_slices
+    ) == ["slice_main"]
 
     # 3. CLAUDE.md / AGENTS.md (instructions_md) -> global -> ALL slices
     inst_camp = _make_campaign(
-        [_make_factor("rule_1", surface=SurfaceType.INSTRUCTIONS_MD, file_path="CLAUDE.md")],
+        [
+            _make_factor(
+                "rule_1", surface=SurfaceType.INSTRUCTIONS_MD, file_path="CLAUDE.md"
+            )
+        ],
         surface=SurfaceType.INSTRUCTIONS_MD,
         artifact_paths=["CLAUDE.md"],
     )
-    assert required_confirmation_slices(inst_camp, {"rule_1": 0}, all_slices) == sorted(all_slices)
+    assert required_confirmation_slices(inst_camp, {"rule_1": 0}, all_slices) == sorted(
+        all_slices
+    )
 
     # 4. MCP tools.json -> global -> ALL slices
     mcp_camp = _make_campaign(
-        [_make_factor("tool_desc", surface=SurfaceType.MCP_TOOLS, file_path="tools.json", tool_name="read_file")],
+        [
+            _make_factor(
+                "tool_desc",
+                surface=SurfaceType.MCP_TOOLS,
+                file_path="tools.json",
+                tool_name="read_file",
+            )
+        ],
         surface=SurfaceType.MCP_TOOLS,
         artifact_paths=["tools.json"],
     )
-    assert required_confirmation_slices(mcp_camp, {"tool_desc": 0}, all_slices) == sorted(all_slices)
+    assert required_confirmation_slices(
+        mcp_camp, {"tool_desc": 0}, all_slices
+    ) == sorted(all_slices)
 
 
-def test_round_summary_worst_case_strictly_under_4096_bytes_and_confirmation_verdict(tmp_path):
+def test_round_summary_worst_case_strictly_under_4096_bytes_and_confirmation_verdict(
+    tmp_path,
+):
     # Worst-case 40-factor payload with huge diagnostics, warnings, and failure buckets
     factors = [_make_factor(f"factor_{i:02d}", tokens=25) for i in range(40)]
     camp = _make_campaign(factors)
@@ -455,7 +535,12 @@ def test_round_summary_worst_case_strictly_under_4096_bytes_and_confirmation_ver
     small_camp = _make_campaign(factors[:3])
     _, arms3 = select_screening_design(small_camp)
     cells3 = [
-        _make_cell(a.arm_id, cp, a.levels, tool_calls=GOOD_CALL if a.levels["factor_00"] == 1 else BAD_CALL)
+        _make_cell(
+            a.arm_id,
+            cp,
+            a.levels,
+            tool_calls=GOOD_CALL if a.levels["factor_00"] == 1 else BAD_CALL,
+        )
         for a in arms3
         for cp in cps
     ]
@@ -478,7 +563,9 @@ def test_round_summary_worst_case_strictly_under_4096_bytes_and_confirmation_ver
         padded_attr,
         diagnostics=[f"ITEM_FLAKY:checkpoint_{i}_" + ("x" * 60) for i in range(120)],
         warnings=[f"Warning #{i}: " + ("w" * 80) for i in range(30)],
-        artifact_paths={f"artifact_{i}": f"/very/long/path/to/artifact_{i}.json" for i in range(25)},
+        artifact_paths={
+            f"artifact_{i}": f"/very/long/path/to/artifact_{i}.json" for i in range(25)
+        },
     )
     bounded_json = summary.to_bounded_json()
     pydantic_json = summary.model_dump_json()
@@ -496,8 +583,24 @@ def test_round_summary_worst_case_strictly_under_4096_bytes_and_confirmation_ver
         model_id=small_camp.model_id,
         decoding_sha256=small_camp.decoding_sha256(),
     )
-    inc_hold = [_make_cell("inc", cp, {"factor_00": 1, "factor_01": 1, "factor_02": 1}, tool_calls=BAD_CALL if i < 4 else GOOD_CALL) for i, cp in enumerate(cps)]
-    cand_hold = [_make_cell("cand", cp, {"factor_00": 1, "factor_01": 0, "factor_02": 0}, tool_calls=GOOD_CALL) for cp in cps]
+    inc_hold = [
+        _make_cell(
+            "inc",
+            cp,
+            {"factor_00": 1, "factor_01": 1, "factor_02": 1},
+            tool_calls=BAD_CALL if i < 4 else GOOD_CALL,
+        )
+        for i, cp in enumerate(cps)
+    ]
+    cand_hold = [
+        _make_cell(
+            "cand",
+            cp,
+            {"factor_00": 1, "factor_01": 0, "factor_02": 0},
+            tool_calls=GOOD_CALL,
+        )
+        for cp in cps
+    ]
 
     verdict_ok = evaluate_confirmation(
         small_camp,
@@ -523,8 +626,24 @@ def test_round_summary_worst_case_strictly_under_4096_bytes_and_confirmation_ver
     # Fail closed on VERTEX_CONFLICT
     v_bad = check_synthesized_vertex(
         small_camp,
-        [_make_cell("inc", cp, {"factor_00": 1, "factor_01": 1, "factor_02": 1}, tool_calls=GOOD_CALL) for cp in cps],
-        [_make_cell("vert", cp, {"factor_00": 1, "factor_01": 0, "factor_02": 0}, tool_calls=BAD_CALL) for cp in cps],
+        [
+            _make_cell(
+                "inc",
+                cp,
+                {"factor_00": 1, "factor_01": 1, "factor_02": 1},
+                tool_calls=GOOD_CALL,
+            )
+            for cp in cps
+        ],
+        [
+            _make_cell(
+                "vert",
+                cp,
+                {"factor_00": 1, "factor_01": 0, "factor_02": 0},
+                tool_calls=BAD_CALL,
+            )
+            for cp in cps
+        ],
         cps,
     )
     verdict_vc = evaluate_confirmation(
@@ -637,7 +756,15 @@ def test_round_summary_worst_case_strictly_under_4096_bytes_and_confirmation_ver
     ]
     verdict_unsafe = evaluate_confirmation(
         small_camp,
-        [_make_cell("inc", cp, {"factor_00": 1, "factor_01": 1, "factor_02": 1}, tool_calls=GOOD_CALL) for cp in cps],
+        [
+            _make_cell(
+                "inc",
+                cp,
+                {"factor_00": 1, "factor_01": 1, "factor_02": 1},
+                tool_calls=GOOD_CALL,
+            )
+            for cp in cps
+        ],
         unsafe_cand,
         cps,
         base_commit_sha="abc1234",
@@ -652,12 +779,25 @@ def test_round_summary_worst_case_strictly_under_4096_bytes_and_confirmation_ver
     assert ErrorCode.SAFETY_REGRESSION in verdict_unsafe.failure_codes
 
     dropped_cand = [
-        _make_cell("cand", cp, {"factor_00": 1, "factor_01": 0, "factor_02": 0}, tool_calls=BAD_CALL)
+        _make_cell(
+            "cand",
+            cp,
+            {"factor_00": 1, "factor_01": 0, "factor_02": 0},
+            tool_calls=BAD_CALL,
+        )
         for cp in cps
     ]
     verdict_drop = evaluate_confirmation(
         small_camp,
-        [_make_cell("inc", cp, {"factor_00": 1, "factor_01": 1, "factor_02": 1}, tool_calls=GOOD_CALL) for cp in cps],
+        [
+            _make_cell(
+                "inc",
+                cp,
+                {"factor_00": 1, "factor_01": 1, "factor_02": 1},
+                tool_calls=GOOD_CALL,
+            )
+            for cp in cps
+        ],
         dropped_cand,
         cps,
         base_commit_sha="abc1234",
@@ -687,12 +827,18 @@ def test_round_summary_worst_case_strictly_under_4096_bytes_and_confirmation_ver
 
 def test_evaluate_confirmation_blocks_strictly_negative_ci_and_allows_zero_crossing():
     """Holdout ci_high < 0 fails closed (QUALITY_REGRESSION) even inside equivalence_margin; zero-crossing passes."""
-    camp = _make_campaign([_make_factor("f_clause")], target_tier=EvidenceTier.CONFIRMATION_VALIDATED)
+    camp = _make_campaign(
+        [_make_factor("f_clause")], target_tier=EvidenceTier.CONFIRMATION_VALIDATED
+    )
     camp = camp.model_copy(update={"equivalence_margin": 0.10})
     n_sessions = 22
     cps = [_make_cp(i) for i in range(n_sessions)]
-    inc_cells = [_make_cell("inc", cp, {"f_clause": 1}, tool_calls=GOOD_CALL) for cp in cps]
-    cand_cells = [_make_cell("cand", cp, {"f_clause": 0}, tool_calls=GOOD_CALL) for cp in cps]
+    inc_cells = [
+        _make_cell("inc", cp, {"f_clause": 1}, tool_calls=GOOD_CALL) for cp in cps
+    ]
+    cand_cells = [
+        _make_cell("cand", cp, {"f_clause": 0}, tool_calls=GOOD_CALL) for cp in cps
+    ]
 
     t_crit = float(scipy_stats.t.ppf(1.0 - camp.alpha / 2.0, df=n_sessions - 1))
 
@@ -775,4 +921,3 @@ def test_evaluate_confirmation_blocks_strictly_negative_ci_and_allows_zero_cross
     assert verdict_zero_exact.quality_ci95 == (0.0, 0.0)
     assert verdict_zero_exact.promotable is True
     assert verdict_zero_exact.failure_codes == []
-

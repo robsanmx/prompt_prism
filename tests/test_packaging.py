@@ -287,7 +287,9 @@ def test_agent_subpackage_packaged_and_lazy_exports():
         "importers.py",
     )
     for fname in expected_submodules:
-        assert (REPO_ROOT / "prompt_prism" / "agent" / fname).is_file(), f"Missing {fname}"
+        assert (
+            REPO_ROOT / "prompt_prism" / "agent" / fname
+        ).is_file(), f"Missing {fname}"
 
     manifest_text = (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8")
     assert "recursive-include prompt_prism *.py" in manifest_text

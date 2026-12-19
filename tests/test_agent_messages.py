@@ -22,7 +22,6 @@ from prompt_prism.runner.client import LiteLLMClient
 from prompt_prism.runner.runner import ExperimentRunner
 from prompt_prism.template.composer import PromptComposer, PromptTemplate
 
-
 SAMPLE_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
@@ -75,21 +74,28 @@ def test_llm_response_backward_compat_and_model_version_metadata_sync():
     # 2. Pure tool-call response accepts default/None content
     tc_only = LLMResponse(
         content=None,  # type: ignore[arg-type]
-        tool_calls=[{"id": "call_1", "name": "read_file", "arguments": {"path": "a.py"}}],
+        tool_calls=[
+            {"id": "call_1", "name": "read_file", "arguments": {"path": "a.py"}}
+        ],
     )
     assert tc_only.content == ""
     assert tc_only.has_tool_calls is True
     assert tc_only.tool_calls[0]["name"] == "read_file"
 
     # 3. returned_model_version -> metadata sync
-    r1 = LLMResponse(content="ok", returned_model_version="  claude-sonnet-4-6-20260219  ")
+    r1 = LLMResponse(
+        content="ok", returned_model_version="  claude-sonnet-4-6-20260219  "
+    )
     assert r1.returned_model_version == "claude-sonnet-4-6-20260219"
     assert r1.metadata["returned_model_version"] == "claude-sonnet-4-6-20260219"
 
     # 4. metadata["returned_model_version"] -> returned_model_version sync
     r2 = LLMResponse(
         content="ok",
-        metadata={"returned_model_version": "gemini-2.5-flash-001", "finish_reason": "stop"},
+        metadata={
+            "returned_model_version": "gemini-2.5-flash-001",
+            "finish_reason": "stop",
+        },
     )
     assert r2.returned_model_version == "gemini-2.5-flash-001"
     assert r2.metadata["returned_model_version"] == "gemini-2.5-flash-001"
@@ -134,12 +140,18 @@ def test_agent_chat_template_multiturn_messages_and_static_materialization():
                 {
                     "id": "toolu_01A",
                     "type": "function",
-                    "function": {"name": "read_file", "arguments": '{"path": "SKILL.md"}'},
+                    "function": {
+                        "name": "read_file",
+                        "arguments": '{"path": "SKILL.md"}',
+                    },
                 },
                 {
                     "id": "toolu_01B",
                     "type": "function",
-                    "function": {"name": "read_file", "arguments": '{"path": "README.md"}'},
+                    "function": {
+                        "name": "read_file",
+                        "arguments": '{"path": "README.md"}',
+                    },
                 },
             ],
         },
@@ -395,7 +407,9 @@ def test_litellm_client_gemini_parallel_tool_calls_cache_tokens_and_model_versio
     def _fake_gemini_native(**kwargs):
         return {
             "model": "gemini/gemini-2.5-pro",
-            "provider_specific_fields": {"modelVersion": "gemini-2.5-pro-preview-06-05"},
+            "provider_specific_fields": {
+                "modelVersion": "gemini-2.5-pro-preview-06-05"
+            },
             "candidates": [
                 {
                     "content": {
@@ -471,7 +485,11 @@ def test_litellm_client_unparseable_and_edge_case_tool_arguments(monkeypatch):
                     },
                 }
             ],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 25, "total_tokens": 125},
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 25,
+                "total_tokens": 125,
+            },
         }
 
     _install_fake_litellm(monkeypatch, _fake_bad_args)
@@ -502,7 +520,10 @@ def test_response_cache_tools_canonical_keying_and_lossless_roundtrip(tmp_path):
                 {
                     "id": "call_prev",
                     "type": "function",
-                    "function": {"name": "read_file", "arguments": '{"path": "SKILL.md"}'},
+                    "function": {
+                        "name": "read_file",
+                        "arguments": '{"path": "SKILL.md"}',
+                    },
                 }
             ],
         },
@@ -851,7 +872,9 @@ def test_multiturn_agent_runner_trial_prompt_and_dataframe_token_columns(
         }
     ]
 
-    with ResponseCache(db_path=tmp_path / "anthropic_e2e.db", raise_on_error=True) as cache:
+    with ResponseCache(
+        db_path=tmp_path / "anthropic_e2e.db", raise_on_error=True
+    ) as cache:
         runner = ExperimentRunner(
             composer=PromptComposer(tmpl, fset),
             client=client,
@@ -976,7 +999,11 @@ def test_litellm_client_gemini_thought_signature_unsupported_params_and_status_c
                     },
                 }
             ],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 12, "total_tokens": 112},
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 12,
+                "total_tokens": 112,
+            },
         }
 
     fake_mod = _install_fake_litellm(monkeypatch, _fake_completion)
@@ -992,7 +1019,10 @@ def test_litellm_client_gemini_thought_signature_unsupported_params_and_status_c
                 {
                     "id": "call_unsigned",
                     "type": "function",
-                    "function": {"name": "activate_skill", "arguments": '{"name": "demo"}'},
+                    "function": {
+                        "name": "activate_skill",
+                        "arguments": '{"name": "demo"}',
+                    },
                 },
                 {
                     "id": "call_signed__thought__YWJj",
@@ -1028,7 +1058,9 @@ def test_litellm_client_gemini_thought_signature_unsupported_params_and_status_c
     assert anth_resp.error is None
     assert len(seen_calls) == 1
     assert "temperature" not in seen_calls[0]
-    assert "provider_specific_fields" not in seen_calls[0]["messages"][2]["tool_calls"][0]
+    assert (
+        "provider_specific_fields" not in seen_calls[0]["messages"][2]["tool_calls"][0]
+    )
 
     # 3. Provider HTTP exceptions preserve integer status_code in LLMResponse.metadata
     class AuthError(Exception):
@@ -1041,5 +1073,3 @@ def test_litellm_client_gemini_thought_signature_unsupported_params_and_status_c
     err_resp = LiteLLMClient("anthropic/claude-haiku-4-5-20251001").generate("hi")
     assert err_resp.error == "invalid x-api-key"
     assert err_resp.metadata["status_code"] == 401
-
-
