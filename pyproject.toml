@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "prompt-prism"
-version = "2.1.0"
-description = "Prompt diagnostics, clause attribution, safe prompt pruning, and CI/CD release gating for LLMs."
+version = "2.2.0"
+description = "Prompt diagnostics, clause attribution, safe prompt pruning, and agent context-rot auditing (SKILL.md, CLAUDE.md, MCP tools) for LLMs."
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [
@@ -14,7 +14,7 @@ authors = [
 maintainers = [
     { name = "Roberto Sanchez" },
 ]
-keywords = ["prompt-engineering", "prompt-diagnostics", "token-pruning", "design-of-experiments", "doe", "fractional-factorial", "stability-certification", "llm-evals"]
+keywords = ["prompt-engineering", "prompt-diagnostics", "token-pruning", "design-of-experiments", "doe", "fractional-factorial", "stability-certification", "llm-evals", "agent-skills", "context-rot", "mcp-tools"]
 license = "MIT"
 license-files = ["LICENSE"]
 classifiers = [

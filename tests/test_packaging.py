@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import importlib.metadata
+import os
 import re
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from typing import Dict, List
 
+import setuptools
 import yaml
 
 import prompt_prism
@@ -32,10 +36,10 @@ def _parse_req_map(specs: List[str]) -> Dict[str, str]:
     return result
 
 
-def test_version_matches_pyproject_2_1_0():
+def test_version_matches_pyproject_2_2_0():
     pyproject = _load_pyproject()
     declared = pyproject["project"]["version"]
-    assert declared == "2.1.0"
+    assert declared == "2.2.0"
     assert prompt_prism.__version__ == declared
     assert leaf_version == declared
 
@@ -54,7 +58,7 @@ def test_resolve_version_prefers_pyproject_over_stale_metadata(monkeypatch):
     )
     monkeypatch.setattr(importlib.metadata, "version", lambda _name: "2.0.0")
 
-    assert version_mod._resolve_version() == "2.1.0"
+    assert version_mod._resolve_version() == "2.2.0"
 
 
 def test_resolve_version_falls_back_to_installed_metadata_without_pyproject(
@@ -246,6 +250,65 @@ def test_ci_and_publish_workflows_valid_and_classifiers_match():
 
     all_build_runs = "\n".join(run for _, run, _ in step_names_and_runs)
     assert "/tmp/wheel-test" in all_build_runs
+    assert "pyflakes prompt_prism tests" in all_build_runs
+    assert "twine check" in all_build_runs
+    assert "python -m build" in all_build_runs
     assert "prism --version" in all_build_runs
     assert 'prism design --factors 5 --plan "2(5-1)V"' in all_build_runs
     assert "exp.diagnose" in all_build_runs
+    assert "prompt_prism.agent" in all_build_runs
+
+    # Trusted Publishing job configuration
+    pub_pypi = publish["jobs"]["publish-pypi"]
+    assert pub_pypi["environment"]["name"] == "pypi"
+    assert pub_pypi["permissions"]["id-token"] == "write"
+    assert any(
+        "pypa/gh-action-pypi-publish@release/v1" in s.get("uses", "")
+        for s in pub_pypi["steps"]
+    )
+
+
+def test_agent_subpackage_packaged_and_lazy_exports():
+    pyproject = _load_pyproject()
+    find_cfg = pyproject["tool"]["setuptools"]["packages"]["find"]
+    discovered = setuptools.find_packages(
+        where=str(REPO_ROOT / find_cfg["where"][0]),
+        include=find_cfg["include"],
+    )
+    assert "prompt_prism.agent" in discovered
+
+    expected_submodules = (
+        "__init__.py",
+        "errors.py",
+        "models.py",
+        "workspace.py",
+        "runner.py",
+        "stats.py",
+        "importers.py",
+    )
+    for fname in expected_submodules:
+        assert (REPO_ROOT / "prompt_prism" / "agent" / fname).is_file(), f"Missing {fname}"
+
+    manifest_text = (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8")
+    assert "recursive-include prompt_prism *.py" in manifest_text
+
+    # Import purity: importing prompt_prism.agent must not eagerly import litellm, matplotlib, statsmodels, or pandas
+    script = (
+        "import sys, prompt_prism.agent as a; "
+        "assert 'litellm' not in sys.modules; "
+        "assert 'matplotlib' not in sys.modules; "
+        "assert 'statsmodels' not in sys.modules; "
+        "assert 'pandas' not in sys.modules; "
+        "missing = [n for n in a.__all__ if not hasattr(a, n)]; "
+        "assert not missing, f'Missing lazy exports: {missing}'; "
+        "assert 'litellm' not in sys.modules and 'matplotlib' not in sys.modules"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(REPO_ROOT),
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

@@ -30,8 +30,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install build tooling
-        run: python -m pip install --upgrade pip build twine
+      - name: Install build tooling and linter
+        run: python -m pip install --upgrade pip build twine pyflakes
+
+      - name: Lint package and tests with pyflakes
+        run: pyflakes prompt_prism tests
 
       - name: Build distribution archives
         run: python -m build
@@ -88,6 +91,13 @@ jobs:
               )
           assert "matplotlib" not in sys.modules and "statsmodels" not in sys.modules
 
+          import prompt_prism.agent as agent_pkg
+          for submod in ("models", "errors", "workspace", "runner", "stats", "importers"):
+              mod = importlib.import_module(f"prompt_prism.agent.{submod}")
+              assert str(pathlib.Path(mod.__file__).resolve()).startswith("/tmp/wheel-test")
+          assert "litellm" not in sys.modules and "matplotlib" not in sys.modules
+          assert hasattr(agent_pkg, "CampaignSpecV1") and hasattr(agent_pkg, "export_skills_eval")
+
           factors = [
               Factor(id="A", name="System Role", levels=["", "Be concise."]),
               Factor(id="B", name="Format Rule", levels=["", "Answer YES."]),
@@ -136,6 +146,13 @@ jobs:
             "$REPO_ROOT/tests/test_testgen_cli.py" \
             "$REPO_ROOT/tests/test_schema_migration.py" \
             "$REPO_ROOT/tests/test_packaging.py" \
+            "$REPO_ROOT/tests/test_agent_messages.py" \
+            "$REPO_ROOT/tests/test_agent_metrics.py" \
+            "$REPO_ROOT/tests/test_agent_models.py" \
+            "$REPO_ROOT/tests/test_agent_workspace.py" \
+            "$REPO_ROOT/tests/test_agent_runner.py" \
+            "$REPO_ROOT/tests/test_agent_stats.py" \
+            "$REPO_ROOT/tests/test_agent_importers.py" \
             -k "not test_to_dataframe_surfaces_metadata and not test_existing_strategies_remain_backward_compatible_and_default_to_predicted and not test_evidence_states_distinguish_predicted_confirmation_validated_and_stability_certified and not test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix" \
             -v
 

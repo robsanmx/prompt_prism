@@ -373,7 +373,7 @@ def test_version_module_and_lazy_evaluation_imports():
     from prompt_prism import __version__ as root_version
     from prompt_prism._version import __version__ as leaf_version
 
-    assert root_version == leaf_version == "2.1.0"
+    assert root_version == leaf_version == "2.2.0"
 
     script = (
         "import sys, prompt_prism, prompt_prism.evaluation; "

@@ -253,7 +253,7 @@ def test_cli_version_reports_2_0():
     )
     assert res.returncode == 0
     assert __version__ in res.stdout
-    assert "2.1.0" in res.stdout
+    assert "2.2.0" in res.stdout
 
 
 def test_cli_diagnose_calibrated_attribution_and_token_pruning(tmp_path):

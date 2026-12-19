@@ -1,15 +1,88 @@
-"""Agent-native context-rot auditing contracts and error model for ``prompt_prism``."""
+"""Agent-native context-rot auditing subsystem for ``prompt_prism``."""
 
 from __future__ import annotations
 
+import importlib
+from typing import Any
+
 from .errors import ERROR_EXIT_CODES, AgentHarnessError, ErrorCode, ExitCode, exit_code_for
 from .models import (
-    BUILTIN_AGENT_METRICS, DEFAULT_SCHEMA_VERSION, MAX_ROUND_SUMMARY_BYTES, SCHEMA_MAJOR,
-    TIER1_MIN_SESSIONS, TIER2_MIN_SESSIONS, AgentMetricName, CampaignSpecV1, CheckpointRecordV1,
-    EvidenceTier, FactorDecision, FactorSpec, FactorSummary, HoldoutLease, ImmutableSpan,
-    RoundSummaryV1, ScoringPolicy, SurfaceType, VerdictV1, canonical_bundle_sha256,
-    canonical_partition_sha256, cert_min_n_zero_flip, classify_attainable_tier,
+    BUILTIN_AGENT_METRICS,
+    DEFAULT_SCHEMA_VERSION,
+    MAX_ROUND_SUMMARY_BYTES,
+    SCHEMA_MAJOR,
+    TIER1_MIN_SESSIONS,
+    TIER2_MIN_SESSIONS,
+    AgentMetricName,
+    CampaignSpecV1,
+    CheckpointRecordV1,
+    EvidenceTier,
+    FactorDecision,
+    FactorSpec,
+    FactorSummary,
+    HoldoutLease,
+    ImmutableSpan,
+    RoundSummaryV1,
+    ScoringPolicy,
+    SurfaceType,
+    VerdictV1,
+    canonical_bundle_sha256,
+    canonical_partition_sha256,
+    cert_min_n_zero_flip,
+    classify_attainable_tier,
 )
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    # workspace.py
+    "auto_slice_campaign": (".workspace", "auto_slice_campaign"),
+    "validate_locklist": (".workspace", "validate_locklist"),
+    "splice_campaign": (".workspace", "splice_campaign"),
+    "build_arm_payload": (".workspace", "build_arm_payload"),
+    "emit_unified_diff": (".workspace", "emit_unified_diff"),
+    # runner.py
+    "ArmPayloadBuilder": (".runner", "ArmPayloadBuilder"),
+    "DEFAULT_MODEL_PRICING_PER_1M": (".runner", "DEFAULT_MODEL_PRICING_PER_1M"),
+    "FALLBACK_PRICING_PER_1M": (".runner", "FALLBACK_PRICING_PER_1M"),
+    "TAIL_RETRY_MAX_FRACTION": (".runner", "TAIL_RETRY_MAX_FRACTION"),
+    "env_id_incumbent_triage": (".runner", "env_id_incumbent_triage"),
+    "env_id_screen_control": (".runner", "env_id_screen_control"),
+    "env_id_holdout": (".runner", "env_id_holdout"),
+    "build_cache_params": (".runner", "build_cache_params"),
+    "open_replay_cache": (".runner", "open_replay_cache"),
+    "ReplayArm": (".runner", "ReplayArm"),
+    "CostEstimate": (".runner", "CostEstimate"),
+    "ReplayCellResult": (".runner", "ReplayCellResult"),
+    "ReplayRunResult": (".runner", "ReplayRunResult"),
+    "filter_eligible_checkpoints": (".runner", "filter_eligible_checkpoints"),
+    "estimate_run_cost": (".runner", "estimate_run_cost"),
+    "run_replay_matrix": (".runner", "run_replay_matrix"),
+    # stats.py
+    "CellScorer": (".stats", "CellScorer"),
+    "TriageDiagnostics": (".stats", "TriageDiagnostics"),
+    "ScreeningAttributionResult": (".stats", "ScreeningAttributionResult"),
+    "VertexCheckResult": (".stats", "VertexCheckResult"),
+    "select_screening_design": (".stats", "select_screening_design"),
+    "enforce_session_independence": (".stats", "enforce_session_independence"),
+    "score_cell": (".stats", "score_cell"),
+    "triage_incumbent_flakiness": (".stats", "triage_incumbent_flakiness"),
+    "run_screening_attribution": (".stats", "run_screening_attribution"),
+    "check_synthesized_vertex": (".stats", "check_synthesized_vertex"),
+    "HoldoutLeaseStore": (".stats", "HoldoutLeaseStore"),
+    "acquire_holdout_lease": (".stats", "acquire_holdout_lease"),
+    "required_confirmation_slices": (".stats", "required_confirmation_slices"),
+    "build_round_summary": (".stats", "build_round_summary"),
+    "evaluate_confirmation": (".stats", "evaluate_confirmation"),
+    # importers.py
+    "ImportReport": (".importers", "ImportReport"),
+    "SplitResult": (".importers", "SplitResult"),
+    "import_agent_traces": (".importers", "import_agent_traces"),
+    "import_jsonl_transcripts": (".importers", "import_jsonl_transcripts"),
+    "import_sessions": (".importers", "import_sessions"),
+    "write_checkpoints_jsonl": (".importers", "write_checkpoints_jsonl"),
+    "load_checkpoints_jsonl": (".importers", "load_checkpoints_jsonl"),
+    "split_screen_holdout": (".importers", "split_screen_holdout"),
+    "export_skills_eval": (".importers", "export_skills_eval"),
+}
 
 __all__ = [
     "ExitCode", "ErrorCode", "ERROR_EXIT_CODES", "exit_code_for", "AgentHarnessError",
@@ -20,4 +93,18 @@ __all__ = [
     "canonical_bundle_sha256", "canonical_partition_sha256",
     "ScoringPolicy", "ImmutableSpan", "FactorSpec", "CampaignSpecV1",
     "CheckpointRecordV1", "FactorSummary", "RoundSummaryV1", "HoldoutLease", "VerdictV1",
+    *_LAZY_EXPORTS.keys(),
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        value = getattr(importlib.import_module(module_name, __name__), attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
