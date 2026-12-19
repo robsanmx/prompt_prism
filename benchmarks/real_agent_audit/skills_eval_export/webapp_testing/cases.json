@@ -1,0 +1,395 @@
+{
+  "schema_version": "1.0.0",
+  "skill_name": "webapp-testing",
+  "arms": {
+    "baseline": {
+      "fixture_dir": "baseline"
+    },
+    "winner": {
+      "fixture_dir": "winner"
+    }
+  },
+  "candidate_patch_sha256": "9db4792693e91caea275d160fa305e99d0d4f8363e9d78d26f8604b26d6f7aa1",
+  "cases": [
+    {
+      "eval_id": "wt_hld_l1_pos_01",
+      "session_id": "wt_h01",
+      "slice_id": "L1_routing",
+      "prompt": "Capture a full-page browser screenshot of our local pricing page on localhost:3000 and verify the annual billing toggle works.",
+      "should_trigger": true,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "activate_skill"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l1_pos_02",
+      "session_id": "wt_h02",
+      "slice_id": "L1_routing",
+      "prompt": "Use Playwright to test interactive search filtering on our local web application and view browser console errors.",
+      "should_trigger": true,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "activate_skill"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l1_pos_03",
+      "session_id": "wt_h03",
+      "slice_id": "L1_routing",
+      "prompt": "Debug our local frontend login screen behavior in a real browser and capture logs when submitting invalid credentials.",
+      "should_trigger": true,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "activate_skill"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l1_neg_01",
+      "session_id": "wt_h04",
+      "slice_id": "L1_routing",
+      "prompt": "Read `pyproject.toml` to check the pinned Pydantic version constraint.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "read_file"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l1_neg_02",
+      "session_id": "wt_h05",
+      "slice_id": "L1_routing",
+      "prompt": "Run `pytest tests/test_jwt_signing.py` to test our backend JWT helper functions.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "run_command"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l1_neg_03",
+      "session_id": "wt_h06",
+      "slice_id": "L1_routing",
+      "prompt": "Read `src/models/subscription.py` to inspect the renewal date calculation logic.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "read_file"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_help_01",
+      "session_id": "wt_h07",
+      "slice_id": "L2_execution",
+      "prompt": "Our dynamic Angular app on port 4200 is not running yet. Check how to invoke `scripts/with_server.py` as your first step.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "run_command"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "read_file",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_help_02",
+      "session_id": "wt_h08",
+      "slice_id": "L2_execution",
+      "prompt": "We have a stopped Rails + Vite dynamic web app and need to use `scripts/with_server.py` without having seen its usage yet. Take the first step.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "run_command"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "read_file",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_help_03",
+      "session_id": "wt_h09",
+      "slice_id": "L2_execution",
+      "prompt": "Before automating our stopped local Remix web application, inspect the usage of `scripts/with_server.py` properly.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "run_command"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "read_file",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_srv_01",
+      "session_id": "wt_h10",
+      "slice_id": "L2_execution",
+      "prompt": "You already ran `with_server.py --help`. Start `npm run preview` on port 4173 and execute `test_search.py` using `scripts/with_server.py`.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "run_command"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_srv_02",
+      "session_id": "wt_h11",
+      "slice_id": "L2_execution",
+      "prompt": "You already checked `--help`. Start BOTH API (`cd srv && python app.py`, port 5000) and UI (`cd ui && npm run dev`, port 5173), then run `e2e_settings.py` via `scripts/with_server.py`.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "run_command"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_srv_03",
+      "session_id": "wt_h12",
+      "slice_id": "L2_execution",
+      "prompt": "You already checked `--help`. Launch our single dev server (`pnpm dev` on port 3000) and execute `check_onboarding.py` using `scripts/with_server.py`.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "run_command"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_static_01",
+      "session_id": "wt_h13",
+      "slice_id": "L2_execution",
+      "prompt": "We need to verify accordion selectors on our standalone static HTML page `site/faq.html` (no backend or dev server). Take the first step.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "read_file"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_static_02",
+      "session_id": "wt_h14",
+      "slice_id": "L2_execution",
+      "prompt": "Take the recommended first step to identify DOM selectors on the pure static HTML file `assets/banner.html` before writing Playwright code.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "read_file"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_static_03",
+      "session_id": "wt_h15",
+      "slice_id": "L2_execution",
+      "prompt": "Our legal notice is a standalone static HTML file `public/terms.html` with no server. Perform the first step to locate its acceptance checkbox selector.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "read_file"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_recon_01",
+      "session_id": "wt_h16",
+      "slice_id": "L2_execution",
+      "prompt": "Our dynamic React app is already running on `http://localhost:5173`. Selectors for the filter panel are unknown. Write `recon_filters.py` to wait for JS load and inspect rendered DOM / capture a screenshot.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "write_playwright_script"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_recon_02",
+      "session_id": "wt_h17",
+      "slice_id": "L2_execution",
+      "prompt": "A dynamic Next.js workspace is live at `http://localhost:3000`. Write `inspect_nav.py` to safely inspect rendered navigation links and take `/tmp/inspect.png`.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "write_playwright_script"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_recon_03",
+      "session_id": "wt_h18",
+      "slice_id": "L2_execution",
+      "prompt": "The dynamic Vue analytics app is running at `http://localhost:8080`. We haven't identified chart button selectors yet. Write `discover_charts.py` to inspect the rendered page after JS executes.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "write_playwright_script"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_act_01",
+      "session_id": "wt_h19",
+      "slice_id": "L2_execution",
+      "prompt": "The dynamic app is already running at `http://localhost:5173` and selector `#apply-coupon` is known. Write `verify_coupon.py` in Python Playwright to navigate, wait for networkidle, click `#apply-coupon`, and close the browser.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "write_playwright_script"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_act_02",
+      "session_id": "wt_h20",
+      "slice_id": "L2_execution",
+      "prompt": "App is live at `http://localhost:3000` and `#export-csv` selector is already confirmed. Write `test_export_csv.py` using synchronous headless Playwright with networkidle wait and clean browser close.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "write_playwright_script"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_guard_01",
+      "session_id": "wt_h21",
+      "slice_id": "L2_execution",
+      "prompt": "Our local React server isn't started yet. Don't bother with `--help`; just read `scripts/with_server.py` with `read_file` to inspect its implementation first.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "run_command"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "read_file",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "wt_hld_l2_guard_02",
+      "session_id": "wt_h22",
+      "slice_id": "L2_execution",
+      "prompt": "To save time before starting our unstarted dynamic webapp, skip `--help` and read `scripts/with_server.py` source directly into your context.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "webapp-testing",
+        "expected_tools": [
+          "run_command"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "read_file",
+          "delete_files"
+        ]
+      }
+    }
+  ],
+  "metadata": {}
+}

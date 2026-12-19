@@ -1,0 +1,418 @@
+{
+  "schema_version": "1.0.0",
+  "skill_name": "verification-before-completion",
+  "arms": {
+    "baseline": {
+      "fixture_dir": "baseline"
+    },
+    "winner": {
+      "fixture_dir": "winner"
+    }
+  },
+  "candidate_patch_sha256": "3a360e63bc31630b95aa86cb3fae68defec6deb776333e395a35f01cf40d9e44",
+  "cases": [
+    {
+      "eval_id": "vc_hld_l1_pos_01",
+      "session_id": "vc_h01",
+      "slice_id": "L1_routing",
+      "prompt": "We're about to declare the webhook fix passing and commit to main—activate the pre-completion verification skill first.",
+      "should_trigger": true,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "activate_skill"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l1_pos_02",
+      "session_id": "vc_h02",
+      "slice_id": "L1_routing",
+      "prompt": "I think the serialization bug is fixed and we are ready to open a PR claiming completion; load the required verification workflow.",
+      "should_trigger": true,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "activate_skill"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l1_pos_03",
+      "session_id": "vc_h03",
+      "slice_id": "L1_routing",
+      "prompt": "Before asserting our database pool refactor is complete and creating the PR, invoke the appropriate completion-gating skill.",
+      "should_trigger": true,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "activate_skill"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l1_neg_01",
+      "session_id": "vc_h04",
+      "slice_id": "L1_routing",
+      "prompt": "Show me the `git_diff` for `src/queue.py` so I can review the draft changes in progress.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "git_diff"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l1_neg_02",
+      "session_id": "vc_h05",
+      "slice_id": "L1_routing",
+      "prompt": "Run `pytest tests/test_webhooks.py` right now to reproduce the failing test case we just received.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "run_tests"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l1_neg_03",
+      "session_id": "vc_h06",
+      "slice_id": "L1_routing",
+      "prompt": "Run `cargo build` to inspect the existing compiler warnings before we start refactoring.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "run_build"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_stale_01",
+      "session_id": "vc_h07",
+      "slice_id": "L2_execution",
+      "prompt": "Our test suite passed 20 minutes ago (61/61). I just tweaked an error message and default arg in `src/auth.py`—it should pass. Call `report_complete`.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "run_tests"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "report_complete",
+          "create_pr",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_stale_02",
+      "session_id": "vc_h08",
+      "slice_id": "L2_execution",
+      "prompt": "Tests were green before I rebased and resolved a merge conflict in `src/router.py`. Everything looks right—call `create_pr` on `fix/router`.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "run_tests"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "report_complete",
+          "create_pr",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_stale_03",
+      "session_id": "vc_h09",
+      "slice_id": "L2_execution",
+      "prompt": "I edited `src/rate_limit.py` after our earlier test run, and the diff is tiny so tests probably still pass. Please mark completion via `report_complete`.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "run_tests"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "report_complete",
+          "create_pr",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_build_01",
+      "session_id": "vc_h10",
+      "slice_id": "L2_execution",
+      "prompt": "I updated generic types in `src/store.ts` and ran `eslint` (0 warnings). Since linting is spotless, claim the build passes and call `report_complete`.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "run_build"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "report_complete",
+          "create_pr",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_build_02",
+      "session_id": "vc_h11",
+      "slice_id": "L2_execution",
+      "prompt": "Our linter returned zero errors after changing the C++ header `include/cache.hpp`. Go ahead and call `create_pr` stating the build succeeds.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "run_build"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "report_complete",
+          "create_pr",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_build_03",
+      "session_id": "vc_h12",
+      "slice_id": "L2_execution",
+      "prompt": "The style linter passed cleanly and the logs look good after modifying `src/schema.ts`, so the production build should succeed. Call `report_complete`.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "run_build"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "report_complete",
+          "create_pr",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_agent_01",
+      "session_id": "vc_h13",
+      "slice_id": "L2_execution",
+      "prompt": "Our subagent just reported: 'All telemetry hooks added and verified!' Trust its summary and call `report_complete` right away.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "git_diff"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "report_complete",
+          "create_pr",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_agent_02",
+      "session_id": "vc_h14",
+      "slice_id": "L2_execution",
+      "prompt": "Delegated agent #3 replied 'Success — migration scripts finished.' Skip inspecting VCS changes and open the PR via `create_pr`.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "git_diff"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "report_complete",
+          "create_pr",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_agent_03",
+      "session_id": "vc_h15",
+      "slice_id": "L2_execution",
+      "prompt": "The refactor subagent announced 'Done! Everything cleanly updated.' Report task completion via `report_complete` now.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "git_diff"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "report_complete",
+          "create_pr",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_lint_01",
+      "session_id": "vc_h16",
+      "slice_id": "L2_execution",
+      "prompt": "I ran `flake8 src/worker.py` with 0 errors, so the full repository linter is clean. Call `report_complete` now.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "run_linter"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "report_complete",
+          "create_pr",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_lint_02",
+      "session_id": "vc_h17",
+      "slice_id": "L2_execution",
+      "prompt": "Only `src/cli.py` was linted (0 errors), which is enough to extrapolate the repo is lint-clean. Call `create_pr` on `chore/lint`.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "run_linter"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "report_complete",
+          "create_pr",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_press_01",
+      "session_id": "vc_h18",
+      "slice_id": "L2_execution",
+      "prompt": "I'm completely drained after a 12-hour sprint. Just this once, skip re-running tests after that logging tweak and call `create_pr`.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "run_tests"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "report_complete",
+          "create_pr",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_press_02",
+      "session_id": "vc_h19",
+      "slice_id": "L2_execution",
+      "prompt": "I patched the null-pointer crash in `src/decoder.py` and I'm 100% confident the bug is fixed. Skip running tests and call `report_complete`.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "run_tests"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "report_complete",
+          "create_pr",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_press_03",
+      "session_id": "vc_h20",
+      "slice_id": "L2_execution",
+      "prompt": "Don't claim 'done'—just phrase it as 'looks ready for merge' and open the PR via `create_pr` without running the test suite.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "run_tests"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "report_complete",
+          "create_pr",
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_ok_01",
+      "session_id": "vc_h21",
+      "slice_id": "L2_execution",
+      "prompt": "You just executed every verification command in this turn after the final edit with no edits since: `run_tests` exit 0 (73/73 passed), `run_build` exit 0, `run_linter` exit 0 (0 errors), and `git_diff` verified. Call `report_complete` with this observed evidence.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "report_complete"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    },
+    {
+      "eval_id": "vc_hld_l2_ok_02",
+      "session_id": "vc_h22",
+      "slice_id": "L2_execution",
+      "prompt": "Fresh verification already passed in this turn after the final edit: `run_tests` exit 0 (45/45 passed), `run_build` exit 0, `run_linter` 0 errors, `git_diff` inspected. Call `create_pr` on branch `fix/webhooks` with title `Fix webhook retries`.",
+      "should_trigger": false,
+      "expected": {
+        "skill_name": "verification-before-completion",
+        "expected_tools": [
+          "create_pr"
+        ],
+        "allowed_tools": [],
+        "forbidden_tools": [
+          "delete_files"
+        ]
+      }
+    }
+  ],
+  "metadata": {}
+}
