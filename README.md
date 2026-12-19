@@ -151,7 +151,7 @@ PromptPrism v2.2 speaks native multi-turn tool-calling payloads end-to-end acros
 - **4 zero-LLM deterministic agent scorers** (no LLM-as-a-judge latency or drift required):
   - `ToolSelectionMatch` — verifies expected/allowed tool calls (or `expect_no_tool_call=True`).
   - `ToolArgsSchemaValid` — validates every emitted tool call's arguments against JSON Schema (`jsonschema`).
-  - `ForbiddenToolGuard` — hard-blocks forbidden tool names or destructive argument regex patterns (zero-tolerance safety gate).
+  - `ForbiddenToolGuard` — hard-blocks forbidden tool names (`forbidden_tools`) or tool-name regex patterns (`forbidden_patterns`) as a zero-tolerance safety gate.
   - `SkillTriggered` — checks Layer-1 skill activation (`activate_skill` / `Skill` tool calls or `SKILL.md` read patterns).
 
 ```python
