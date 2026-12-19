@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 import pandas as pd
 
+from ..core.llm import LLMResponse
 from .metrics import _EVALUATOR_ON_ERROR, CustomMetric, ExactMatch, F1Score, Metric
 
 _VALID_ON_ERROR_MODES = frozenset({"nan", "zero", "raise"})
@@ -92,7 +93,7 @@ class Evaluator:
     def evaluate(
         self,
         prediction: Any,
-        target: Any,
+        target: Any = None,
         input_data: Optional[Dict[str, Any]] = None,
         context: Optional[Dict[str, Any]] = None,
         **kwargs,
@@ -100,12 +101,41 @@ class Evaluator:
         """
         Compute all configured metrics for a single prediction.
 
+        Accepts either plain text predictions or structured ``LLMResponse`` objects
+        (passed directly as ``prediction`` or via ``context["__llm_response__"]``).
+        Metrics declaring ``accepts_llm_response = True`` receive the ``LLMResponse``
+        directly; string-oriented metrics receive ``prediction.content`` cleanly while
+        still having ``__llm_response__`` available in ``input_data``/``context``.
+
         If a metric fails:
         - If on_error="raise", raises the exception.
         - If on_error="nan" (or metric.is_llm_judge=True and on_error is None), assigns float("nan").
         - If on_error="zero", assigns 0.0.
         """
         ctx = context if context is not None else input_data
+        llm_response: Optional[LLMResponse] = None
+        if isinstance(prediction, LLMResponse):
+            llm_response = prediction
+        elif isinstance(ctx, dict) and isinstance(
+            ctx.get("__llm_response__"), LLMResponse
+        ):
+            llm_response = ctx["__llm_response__"]
+
+        eval_ctx: Optional[Dict[str, Any]]
+        if llm_response is not None:
+            if ctx is None:
+                eval_ctx = {"__llm_response__": llm_response}
+            elif isinstance(ctx, dict):
+                eval_ctx = (
+                    ctx
+                    if ctx.get("__llm_response__") is llm_response
+                    else {**ctx, "__llm_response__": llm_response}
+                )
+            else:
+                eval_ctx = ctx
+        else:
+            eval_ctx = ctx
+
         scores: Dict[str, float] = {}
         local_errors: Dict[str, str] = {}
         local_reasons: Dict[str, str] = {}
@@ -117,8 +147,17 @@ class Evaluator:
         try:
             for m in self.metrics:
                 try:
+                    if getattr(m, "accepts_llm_response", False) and (
+                        llm_response is not None
+                    ):
+                        metric_prediction: Any = llm_response
+                    elif isinstance(prediction, LLMResponse):
+                        metric_prediction = prediction.content
+                    else:
+                        metric_prediction = prediction
+
                     score = m.compute(
-                        prediction=prediction, target=target, input_data=ctx
+                        prediction=metric_prediction, target=target, input_data=eval_ctx
                     )
                     scores[m.name] = float(score)
                     reason = m.pop_reason()
