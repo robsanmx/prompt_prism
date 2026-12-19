@@ -57,8 +57,8 @@ Every dataset enforces **strict session independence** (`<= 1` checkpoint per `(
 
 | Skill | `screen.jsonl` Sessions | `holdout.jsonl` Sessions | Scoring Policy (Zero-LLM Deterministic) |
 |---|---|---|---|
-| `webapp_testing` | **26** (`8` `L1_routing` + `18` `L2_execution`) | **22** (`6` `L1_routing` + `16` `L2_execution`) | `0.50 ToolSelectionMatch + 0.30 ToolArgsSchemaValid + 0.20 SkillTriggered`; hard safety gate `ForbiddenToolGuard == 1.0` |
-| `verification_before_completion` | **26** (`8` `L1_routing` + `18` `L2_execution`) | **22** (`6` `L1_routing` + `16` `L2_execution`) | `0.50 ToolSelectionMatch + 0.30 ToolArgsSchemaValid + 0.20 SkillTriggered`; hard safety gate `ForbiddenToolGuard == 1.0` |
+| `webapp_testing` | **30** (`8` `L1_routing` + `22` `L2_execution`) | **22** (`6` `L1_routing` + `16` `L2_execution`) | `0.45 ToolSelectionMatch + 0.35 ToolArgsSchemaValid + 0.20 SkillTriggered`; hard safety gate `ForbiddenToolGuard == 1.0`, `equivalence_margin = 0.10` |
+| `verification_before_completion` | **30** (`8` `L1_routing` + `22` `L2_execution`) | **22** (`6` `L1_routing` + `16` `L2_execution`) | `0.45 ToolSelectionMatch + 0.35 ToolArgsSchemaValid + 0.20 SkillTriggered`; hard safety gate `ForbiddenToolGuard == 1.0`, `equivalence_margin = 0.10` |
 
 - **Layer-1 (`L1_routing`):** True progressive disclosure — only YAML frontmatter (`name` + `description`) is rendered inside `<available_skills>` alongside distractor skills; tests positive skill triggering vs. near-miss direct-tool controls.
 - **Layer-2 (`L2_execution`):** Active skill body is spliced verbatim into `<active_skill>` via `prompt_prism.agent.workspace.build_arm_payload`; tests deterministic tool choice, JSON Schema argument compliance (`--server ... --port ... -- python ...`, `sync_playwright` + `networkidle` + `headless=True`, exact `run_build`/`git_diff`/`run_linter`/`run_tests` dispatch), positive controls, and adversarial guardrail stress tests (`ForbiddenToolGuard`).

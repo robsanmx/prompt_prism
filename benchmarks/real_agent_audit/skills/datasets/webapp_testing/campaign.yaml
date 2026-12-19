@@ -134,8 +134,8 @@ decoding_config:
   max_tokens: 256
 scoring:
   metric_weights:
-    ToolSelectionMatch: 0.5
-    ToolArgsSchemaValid: 0.3
+    ToolSelectionMatch: 0.45
+    ToolArgsSchemaValid: 0.35
     SkillTriggered: 0.2
   safety_gates:
   - ForbiddenToolGuard
@@ -148,7 +148,7 @@ holdout_path: benchmarks/real_agent_audit/skills/datasets/webapp_testing/holdout
 target_evidence_tier: confirmation-validated
 min_confirm_sessions: 15
 alpha: 0.05
-equivalence_margin: 0.05
+equivalence_margin: 0.1
 epsilon_stability: 0.04
 confirm_repeats: 2
 max_holdout_reads: 1

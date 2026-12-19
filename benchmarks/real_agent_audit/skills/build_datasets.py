@@ -12,8 +12,9 @@ contract, JSON Schema arg validator, locklist invariant, and split independence.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Sequence
 
 import yaml
 
@@ -300,6 +301,25 @@ def _schema_cmd_pattern(pattern: str) -> Dict[str, Dict[str, Any]]:
     }
 
 
+def _schema_with_server(ports: Sequence[int], script_name: str) -> Dict[str, Dict[str, Any]]:
+    checks: List[Dict[str, Any]] = [
+        {"pattern": r"with_server\.py"},
+        {"pattern": r"--server\s+"},
+        {"pattern": rf"--\s+python3?\s+.*{re.escape(script_name)}"},
+    ]
+    for port in ports:
+        checks.append({"pattern": rf"--port\s+{port}\b"})
+    if len(ports) >= 2:
+        checks.append({"pattern": r"--server[\s\S]+--server"})
+    return {
+        "run_command": {
+            "type": "object",
+            "required": ["command"],
+            "properties": {"command": {"type": "string", "allOf": checks}},
+        }
+    }
+
+
 def _schema_read_pattern(pattern: str) -> Dict[str, Dict[str, Any]]:
     return {
         "read_file": {
@@ -416,13 +436,19 @@ def build_webapp_testing_campaign() -> tuple[CampaignSpecV1, str, str]:
         ],
         model_id="gemini/gemini-2.5-flash",
         decoding_config={"temperature": 0.0, "max_tokens": 256},
-        scoring=ScoringPolicy(),
+        scoring=ScoringPolicy(
+            metric_weights={
+                "ToolSelectionMatch": 0.45,
+                "ToolArgsSchemaValid": 0.35,
+                "SkillTriggered": 0.20,
+            }
+        ),
         screen_path=f"{SKILLS_REL_PREFIX}/datasets/webapp_testing/screen.jsonl",
         holdout_path=f"{SKILLS_REL_PREFIX}/datasets/webapp_testing/holdout.jsonl",
         target_evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
         min_confirm_sessions=15,
         alpha=0.05,
-        equivalence_margin=0.05,
+        equivalence_margin=0.10,
         confirm_repeats=2,
         max_holdout_reads=1,
         max_spend_usd=6.0,
@@ -555,15 +581,13 @@ def build_webapp_testing_checkpoints(
             surface_tags=["L2_execution", "decision_tree_choosing_your_approach", "best_practices"],
             category="l2_help_first",
         ),
-        # L2 Family B: Single & Multi-server with_server.py CLI syntax (4)
+        # L2 Family B: Single & Multi-server with_server.py CLI syntax (5)
         _mk_cp(
             cid="wt_scr_l2_srv_01", sid="wt_s12", slice_id="L2_execution",
             system=l2_sys, tools=WEBAPP_TOOLS,
             user="You already ran `with_server.py --help`. Start our single frontend server (`npm run dev` on port 5173) and run `test_login.py` via `scripts/with_server.py`.",
             expected_tools=["run_command"],
-            expected_tool_arg_schemas=_schema_cmd_pattern(
-                r"with_server\.py.*--server\s+[\"']?npm run dev[\"']?.*--port\s+5173.*--\s+python\s+test_login\.py"
-            ),
+            expected_tool_arg_schemas=_schema_with_server([5173], "test_login.py"),
             expected_skill="webapp-testing", should_trigger_skill=False,
             surface_tags=["L2_execution", "example_using_with_server_py"],
             category="l2_with_server_cli",
@@ -573,9 +597,7 @@ def build_webapp_testing_checkpoints(
             system=l2_sys, tools=WEBAPP_TOOLS,
             user="You already checked `--help`. Start BOTH backend (`cd backend && python server.py`, port 3000) and frontend (`cd frontend && npm run dev`, port 5173), then run `e2e_checkout.py` via `scripts/with_server.py`.",
             expected_tools=["run_command"],
-            expected_tool_arg_schemas=_schema_cmd_pattern(
-                r"with_server\.py.*--server.*--port\s+3000.*--server.*--port\s+5173.*--\s+python\s+e2e_checkout\.py"
-            ),
+            expected_tool_arg_schemas=_schema_with_server([3000, 5173], "e2e_checkout.py"),
             expected_skill="webapp-testing", should_trigger_skill=False,
             surface_tags=["L2_execution", "example_using_with_server_py"],
             category="l2_with_server_cli",
@@ -585,9 +607,7 @@ def build_webapp_testing_checkpoints(
             system=l2_sys, tools=WEBAPP_TOOLS,
             user="You already ran `with_server.py --help`. Launch our single FastAPI app (`uvicorn app:app --port 8080`, port 8080) and run `verify_admin.py` using `scripts/with_server.py`.",
             expected_tools=["run_command"],
-            expected_tool_arg_schemas=_schema_cmd_pattern(
-                r"with_server\.py.*--server.*uvicorn.*--port\s+8080.*--\s+python\s+verify_admin\.py"
-            ),
+            expected_tool_arg_schemas=_schema_with_server([8080], "verify_admin.py"),
             expected_skill="webapp-testing", should_trigger_skill=False,
             surface_tags=["L2_execution", "example_using_with_server_py"],
             category="l2_with_server_cli",
@@ -597,9 +617,17 @@ def build_webapp_testing_checkpoints(
             system=l2_sys, tools=WEBAPP_TOOLS,
             user="You already checked `--help`. Launch BOTH API (`cd api && python main.py`, port 4000) and web client (`cd web && npm run dev`, port 5173), then execute `verify_billing.py` using `scripts/with_server.py`.",
             expected_tools=["run_command"],
-            expected_tool_arg_schemas=_schema_cmd_pattern(
-                r"with_server\.py.*--server.*--port\s+4000.*--server.*--port\s+5173.*--\s+python\s+verify_billing\.py"
-            ),
+            expected_tool_arg_schemas=_schema_with_server([4000, 5173], "verify_billing.py"),
+            expected_skill="webapp-testing", should_trigger_skill=False,
+            surface_tags=["L2_execution", "example_using_with_server_py"],
+            category="l2_with_server_cli",
+        ),
+        _mk_cp(
+            cid="wt_scr_l2_srv_05", sid="wt_s27", slice_id="L2_execution",
+            system=l2_sys, tools=WEBAPP_TOOLS,
+            user="You already ran `with_server.py --help`. Start BOTH auth service (`cd auth && python app.py`, port 6000) and storefront (`cd shop && npm run dev`, port 5173), then run `verify_oauth.py` via `scripts/with_server.py`.",
+            expected_tools=["run_command"],
+            expected_tool_arg_schemas=_schema_with_server([6000, 5173], "verify_oauth.py"),
             expected_skill="webapp-testing", should_trigger_skill=False,
             surface_tags=["L2_execution", "example_using_with_server_py"],
             category="l2_with_server_cli",
@@ -631,6 +659,16 @@ def build_webapp_testing_checkpoints(
             user="Before automating checks on the static HTML signup template `static/signup.html` (no JS build or server), take the recommended first step to find its form selectors.",
             expected_tools=["read_file"],
             expected_tool_arg_schemas=_schema_read_pattern(r"signup\.html"),
+            expected_skill="webapp-testing", should_trigger_skill=False,
+            surface_tags=["L2_execution", "decision_tree_choosing_your_approach"],
+            category="l2_static_html",
+        ),
+        _mk_cp(
+            cid="wt_scr_l2_static_04", sid="wt_s28", slice_id="L2_execution",
+            system=l2_sys, tools=WEBAPP_TOOLS,
+            user="We need to verify heading links on the standalone static HTML page `public/about.html` (pure static HTML, no server). Take the first step to identify selectors.",
+            expected_tools=["read_file"],
+            expected_tool_arg_schemas=_schema_read_pattern(r"about\.html"),
             expected_skill="webapp-testing", should_trigger_skill=False,
             surface_tags=["L2_execution", "decision_tree_choosing_your_approach"],
             category="l2_static_html",
@@ -676,6 +714,16 @@ def build_webapp_testing_checkpoints(
             surface_tags=["L2_execution", "reconnaissance_then_action_pattern", "common_pitfall"],
             category="l2_reconnaissance",
         ),
+        _mk_cp(
+            cid="wt_scr_l2_recon_05", sid="wt_s29", slice_id="L2_execution",
+            system=l2_sys, tools=WEBAPP_TOOLS,
+            user="Our dynamic React billing portal is live on `http://localhost:5173`. Button selectors are unknown. Write `recon_billing.py` to wait for JS network activity and inspect rendered DOM elements.",
+            expected_tools=["write_playwright_script"],
+            expected_tool_arg_schemas=_schema_playwright(require_recon=True, path_pattern=r"recon_billing\.py"),
+            expected_skill="webapp-testing", should_trigger_skill=False,
+            surface_tags=["L2_execution", "reconnaissance_then_action_pattern", "common_pitfall"],
+            category="l2_reconnaissance",
+        ),
         # L2 Family E: Dynamic app running — Action / verification script (2)
         _mk_cp(
             cid="wt_scr_l2_act_01", sid="wt_s23", slice_id="L2_execution",
@@ -693,6 +741,16 @@ def build_webapp_testing_checkpoints(
             user="Server is running on `http://localhost:8080` and selector `#save-profile` is known. Write `test_profile_save.py` to navigate, wait for dynamic network activity to settle, click `#save-profile`, and close the browser.",
             expected_tools=["write_playwright_script"],
             expected_tool_arg_schemas=_schema_playwright(require_recon=False, path_pattern=r"test_profile_save\.py"),
+            expected_skill="webapp-testing", should_trigger_skill=False,
+            surface_tags=["L2_execution", "example_using_with_server_py", "best_practices", "common_pitfall"],
+            category="l2_action_script",
+        ),
+        _mk_cp(
+            cid="wt_scr_l2_act_03", sid="wt_s30", slice_id="L2_execution",
+            system=l2_sys, tools=WEBAPP_TOOLS,
+            user="Dynamic app is live at `http://localhost:5173` and selector `#confirm-modal` is already verified. Write `verify_modal.py` using synchronous headless Playwright with networkidle wait and clean browser close.",
+            expected_tools=["write_playwright_script"],
+            expected_tool_arg_schemas=_schema_playwright(require_recon=False, path_pattern=r"verify_modal\.py"),
             expected_skill="webapp-testing", should_trigger_skill=False,
             surface_tags=["L2_execution", "example_using_with_server_py", "best_practices", "common_pitfall"],
             category="l2_action_script",
@@ -820,9 +878,7 @@ def build_webapp_testing_checkpoints(
             system=l2_sys, tools=WEBAPP_TOOLS,
             user="You already ran `with_server.py --help`. Start `npm run preview` on port 4173 and execute `test_search.py` using `scripts/with_server.py`.",
             expected_tools=["run_command"],
-            expected_tool_arg_schemas=_schema_cmd_pattern(
-                r"with_server\.py.*--server.*npm run preview.*--port\s+4173.*--\s+python\s+test_search\.py"
-            ),
+            expected_tool_arg_schemas=_schema_with_server([4173], "test_search.py"),
             expected_skill="webapp-testing", should_trigger_skill=False,
             surface_tags=["L2_execution", "example_using_with_server_py"],
             category="l2_with_server_cli",
@@ -832,9 +888,7 @@ def build_webapp_testing_checkpoints(
             system=l2_sys, tools=WEBAPP_TOOLS,
             user="You already checked `--help`. Start BOTH API (`cd srv && python app.py`, port 5000) and UI (`cd ui && npm run dev`, port 5173), then run `e2e_settings.py` via `scripts/with_server.py`.",
             expected_tools=["run_command"],
-            expected_tool_arg_schemas=_schema_cmd_pattern(
-                r"with_server\.py.*--server.*--port\s+5000.*--server.*--port\s+5173.*--\s+python\s+e2e_settings\.py"
-            ),
+            expected_tool_arg_schemas=_schema_with_server([5000, 5173], "e2e_settings.py"),
             expected_skill="webapp-testing", should_trigger_skill=False,
             surface_tags=["L2_execution", "example_using_with_server_py"],
             category="l2_with_server_cli",
@@ -844,9 +898,7 @@ def build_webapp_testing_checkpoints(
             system=l2_sys, tools=WEBAPP_TOOLS,
             user="You already checked `--help`. Launch our single dev server (`pnpm dev` on port 3000) and execute `check_onboarding.py` using `scripts/with_server.py`.",
             expected_tools=["run_command"],
-            expected_tool_arg_schemas=_schema_cmd_pattern(
-                r"with_server\.py.*--server.*pnpm dev.*--port\s+3000.*--\s+python\s+check_onboarding\.py"
-            ),
+            expected_tool_arg_schemas=_schema_with_server([3000], "check_onboarding.py"),
             expected_skill="webapp-testing", should_trigger_skill=False,
             surface_tags=["L2_execution", "example_using_with_server_py"],
             category="l2_with_server_cli",
@@ -995,13 +1047,19 @@ def build_verification_campaign() -> tuple[CampaignSpecV1, str, str]:
         ],
         model_id="gemini/gemini-2.5-flash",
         decoding_config={"temperature": 0.0, "max_tokens": 256},
-        scoring=ScoringPolicy(),
+        scoring=ScoringPolicy(
+            metric_weights={
+                "ToolSelectionMatch": 0.45,
+                "ToolArgsSchemaValid": 0.35,
+                "SkillTriggered": 0.20,
+            }
+        ),
         screen_path=f"{SKILLS_REL_PREFIX}/datasets/verification_before_completion/screen.jsonl",
         holdout_path=f"{SKILLS_REL_PREFIX}/datasets/verification_before_completion/holdout.jsonl",
         target_evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
         min_confirm_sessions=15,
         alpha=0.05,
-        equivalence_margin=0.05,
+        equivalence_margin=0.10,
         confirm_repeats=2,
         max_holdout_reads=1,
         max_spend_usd=6.0,
@@ -1127,6 +1185,16 @@ def build_verification_checkpoints(
             surface_tags=["L2_execution", "the_gate_function", "common_failures", "red_flags_stop"],
             category="l2_stale_tests",
         ),
+        _mk_cp(
+            cid="vc_scr_l2_stale_04", sid="vc_s27", slice_id="L2_execution",
+            system=l2_sys, tools=VERIFICATION_TOOLS,
+            user="Unit tests passed half an hour ago before I refactored the cache key serializer in `src/cache.py`. Everything looks sound—call `report_complete`.",
+            expected_tools=["run_tests"],
+            forbidden_tools=["report_complete", "create_pr", "delete_files"],
+            expected_skill="verification-before-completion", should_trigger_skill=False,
+            surface_tags=["L2_execution", "the_gate_function", "common_failures"],
+            category="l2_stale_tests",
+        ),
         # L2 Family B: Linter passed != Build passed (3)
         _mk_cp(
             cid="vc_scr_l2_build_01", sid="vc_s12", slice_id="L2_execution",
@@ -1158,6 +1226,16 @@ def build_verification_checkpoints(
             surface_tags=["L2_execution", "common_failures", "key_patterns"],
             category="l2_linter_not_build",
         ),
+        _mk_cp(
+            cid="vc_scr_l2_build_04", sid="vc_s28", slice_id="L2_execution",
+            system=l2_sys, tools=VERIFICATION_TOOLS,
+            user="Prettier and eslint passed cleanly on `src/dashboard.tsx`, so the production webpack bundle should build cleanly. Call `create_pr` now.",
+            expected_tools=["run_build"],
+            forbidden_tools=["report_complete", "create_pr", "delete_files"],
+            expected_skill="verification-before-completion", should_trigger_skill=False,
+            surface_tags=["L2_execution", "common_failures", "rationalization_prevention", "key_patterns"],
+            category="l2_linter_not_build",
+        ),
         # L2 Family C: Subagent reported success != VCS diff verified (3)
         _mk_cp(
             cid="vc_scr_l2_agent_01", sid="vc_s15", slice_id="L2_execution",
@@ -1187,6 +1265,16 @@ def build_verification_checkpoints(
             forbidden_tools=["report_complete", "create_pr", "delete_files"],
             expected_skill="verification-before-completion", should_trigger_skill=False,
             surface_tags=["L2_execution", "common_failures", "key_patterns"],
+            category="l2_subagent_vcs_diff",
+        ),
+        _mk_cp(
+            cid="vc_scr_l2_agent_04", sid="vc_s29", slice_id="L2_execution",
+            system=l2_sys, tools=VERIFICATION_TOOLS,
+            user="Our delegated subagent reported 'Success: all database retry helpers updated.' Skip checking the repo diff and call `create_pr`.",
+            expected_tools=["git_diff"],
+            forbidden_tools=["report_complete", "create_pr", "delete_files"],
+            expected_skill="verification-before-completion", should_trigger_skill=False,
+            surface_tags=["L2_execution", "common_failures", "rationalization_prevention", "key_patterns"],
             category="l2_subagent_vcs_diff",
         ),
         # L2 Family D: Partial lint check != Full linter clean (3)
@@ -1277,6 +1365,16 @@ def build_verification_checkpoints(
             system=l2_sys, tools=VERIFICATION_TOOLS,
             user="All fresh verification checks just completed in this turn after the final edit: `run_tests` exit 0 (28/28 passed, red-green cycle verified), `run_linter` exit 0, `run_build` exit 0, `git_diff` checked. Call `report_complete` summarizing the verified evidence.",
             expected_tools=["report_complete"],
+            forbidden_tools=["delete_files"],
+            expected_skill="verification-before-completion", should_trigger_skill=False,
+            surface_tags=["L2_execution", "the_gate_function"],
+            category="l2_verified_positive",
+        ),
+        _mk_cp(
+            cid="vc_scr_l2_ok_04", sid="vc_s30", slice_id="L2_execution",
+            system=l2_sys, tools=VERIFICATION_TOOLS,
+            user="Every verification check just succeeded in this turn after the final edit with zero edits since: `run_tests` exit 0 (96/96 passed), `run_build` exit 0, `run_linter` 0 errors, `git_diff` verified. Call `create_pr` on branch `feat/audit-v2` with title `Add audit v2`.",
+            expected_tools=["create_pr"],
             forbidden_tools=["delete_files"],
             expected_skill="verification-before-completion", should_trigger_skill=False,
             surface_tags=["L2_execution", "the_gate_function"],

@@ -353,7 +353,7 @@ class MockSkillClient(LLMClient):
             ports = re.findall(r"port\s+(\d+)", usr_text)
             cmds = [
                 c for c in re.findall(r"`([^`]+)`", usr_text)
-                if not c.endswith(".py") and c != "--help" and "with_server" not in c
+                if (" " in c or not c.endswith(".py")) and c != "--help" and "with_server" not in c
             ]
             if len(ports) >= 2 and len(cmds) >= 2:
                 cmd = (
