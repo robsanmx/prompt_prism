@@ -1,0 +1,24 @@
+{
+  "name": "prompt-prism-plugins",
+  "version": "2.2.0",
+  "description": "Official PromptPrism coding-agent plugin catalog for auditing SKILL.md, CLAUDE.md/AGENTS.md, and MCP tool suites.",
+  "owner": {
+    "name": "Roberto Sanchez",
+    "url": "https://github.com/robsanmx"
+  },
+  "plugins": [
+    {
+      "name": "prompt-prism",
+      "version": "2.2.0",
+      "description": "Out-of-band clause attribution, safe bloat pruning, .agent-traces/ import, and offline CI promotion gating for coding-agent skills, instructions, and MCP tools.",
+      "source": "./",
+      "category": "development",
+      "homepage": "https://github.com/robsanmx/prompt_prism",
+      "repository": "https://github.com/robsanmx/prompt_prism",
+      "license": "MIT",
+      "skills": [
+        "./skills/prompt-prism"
+      ]
+    }
+  ]
+}

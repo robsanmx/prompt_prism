@@ -1,0 +1,22 @@
+{
+  "name": "prompt-prism",
+  "version": "2.2.0",
+  "description": "Out-of-band agent context-rot auditing for SKILL.md, CLAUDE.md/AGENTS.md, and MCP tools.json with orthogonal screening, <= 4 KB context-firewall summaries, and hash-bound Git diffs.",
+  "author": {
+    "name": "Roberto Sanchez"
+  },
+  "homepage": "https://github.com/robsanmx/prompt_prism",
+  "repository": "https://github.com/robsanmx/prompt_prism",
+  "license": "MIT",
+  "keywords": [
+    "prompt-prism",
+    "agent-skills",
+    "context-rot",
+    "mcp-tools",
+    "prompt-pruning",
+    "doe"
+  ],
+  "skills": [
+    "./skills/prompt-prism"
+  ]
+}
