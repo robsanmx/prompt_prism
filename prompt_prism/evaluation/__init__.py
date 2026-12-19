@@ -9,11 +9,15 @@ from .metrics import (
     CustomMetric,
     ExactMatch,
     F1Score,
+    ForbiddenToolGuard,
     JSONValidation,
     KeyValuesExtractionOverlap,
     LevenshteinSimilarity,
     Metric,
     RegexMatch,
+    SkillTriggered,
+    ToolArgsSchemaValid,
+    ToolSelectionMatch,
 )
 
 __all__ = [
@@ -29,6 +33,10 @@ __all__ = [
     "LevenshteinSimilarity",
     "RegexMatch",
     "CustomMetric",
+    "ToolSelectionMatch",
+    "ToolArgsSchemaValid",
+    "ForbiddenToolGuard",
+    "SkillTriggered",
     "Evaluator",
     "DeepEvalMetric",
     "deepeval_metric",

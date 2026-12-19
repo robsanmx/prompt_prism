@@ -37,7 +37,11 @@ if TYPE_CHECKING:
         CustomMetric,
         ExactMatch,
         F1Score,
+        ForbiddenToolGuard,
         JSONValidation,
+        SkillTriggered,
+        ToolArgsSchemaValid,
+        ToolSelectionMatch,
     )
     from .experiment import Experiment
     from .runner.cache import ResponseCache
@@ -76,6 +80,10 @@ __all__ = [
     "F1Score",
     "JSONValidation",
     "CustomMetric",
+    "ToolSelectionMatch",
+    "ToolArgsSchemaValid",
+    "ForbiddenToolGuard",
+    "SkillTriggered",
     "Evaluator",
     # Calibrated Attribution & Stability Certification
     "CalibratedAttributionAudit",
@@ -146,6 +154,10 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "LevenshteinSimilarity": (".evaluation.metrics", "LevenshteinSimilarity"),
     "RegexMatch": (".evaluation.metrics", "RegexMatch"),
     "CustomMetric": (".evaluation.metrics", "CustomMetric"),
+    "ToolSelectionMatch": (".evaluation.metrics", "ToolSelectionMatch"),
+    "ToolArgsSchemaValid": (".evaluation.metrics", "ToolArgsSchemaValid"),
+    "ForbiddenToolGuard": (".evaluation.metrics", "ForbiddenToolGuard"),
+    "SkillTriggered": (".evaluation.metrics", "SkillTriggered"),
     "Evaluator": (".evaluation.evaluator", "Evaluator"),
     "CheckSuiteMetric": (".evaluation.check_suite", "CheckSuiteMetric"),
     "CheckSpec": (".evaluation.checks", "CheckSpec"),

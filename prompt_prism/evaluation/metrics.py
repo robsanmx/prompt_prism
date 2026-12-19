@@ -9,7 +9,9 @@ import inspect
 import json
 import re
 from collections import Counter
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+from ..core.llm import LLMResponse
 
 # Thread-/context-local propagation of active Evaluator.on_error mode so composite
 # metrics (such as CheckSuiteMetric) honor Evaluator(on_error="raise") rather
@@ -36,6 +38,7 @@ class Metric:
     name: str = "metric"
     higher_is_better: bool = True
     is_llm_judge: bool = False
+    accepts_llm_response: bool = False
 
     def compute(
         self, prediction: Any, target: Any, input_data: Optional[Dict[str, Any]] = None
@@ -418,6 +421,7 @@ class CustomMetric(Metric):
         higher_is_better: bool = True,
         is_llm_judge: bool = False,
         score_fn: Optional[Callable[..., float]] = None,
+        accepts_llm_response: bool = False,
     ):
         if fn is None and score_fn is not None:
             import warnings
@@ -435,6 +439,7 @@ class CustomMetric(Metric):
         self.name = name or getattr(fn, "__name__", "custom_metric")
         self.higher_is_better = higher_is_better
         self.is_llm_judge = is_llm_judge
+        self.accepts_llm_response = bool(accepts_llm_response)
         self._caller = self._compile_caller(fn)
 
     @staticmethod
@@ -589,3 +594,846 @@ class CustomMetric(Metric):
         input_data: Optional[Dict[str, Any]] = None,
     ) -> float:
         return self._caller(prediction, target, input_data)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Agent Tool-Call & Skill Scorers (zero LLM calls, bounded [0, 1])
+# ---------------------------------------------------------------------------
+
+_DEFAULT_SKILL_TOOL_NAMES: Tuple[str, ...] = (
+    "skill",
+    "activate_skill",
+    "use_skill",
+    "load_skill",
+    "invoke_skill",
+    "run_skill",
+)
+_DEFAULT_READ_TOOL_NAMES: Tuple[str, ...] = (
+    "read_file",
+    "read",
+    "view_file",
+    "open_file",
+    "cat_file",
+    "get_file",
+    "file_read",
+    "read_text_file",
+    "fs_read",
+)
+_SKILL_NAME_ARG_KEYS: frozenset[str] = frozenset(
+    {"skill", "name", "skillname", "id", "skillid", "command", "path"}
+)
+_READ_PATH_ARG_KEYS: frozenset[str] = frozenset(
+    {
+        "path",
+        "filepath",
+        "file",
+        "targetfile",
+        "absolutepath",
+        "filename",
+        "uri",
+    }
+)
+_JSON_SCHEMA_SENTINEL_KEYS: frozenset[str] = frozenset(
+    {
+        "$schema",
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "items",
+        "enum",
+    }
+)
+
+
+def _as_str_list(val: Any) -> List[str]:
+    """Normalize a string or sequence of strings into a cleaned list of non-empty strings."""
+    if val is None:
+        return []
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    if isinstance(val, (list, tuple, set, frozenset)):
+        out: List[str] = []
+        for item in val:
+            if isinstance(item, str):
+                s = item.strip()
+                if s:
+                    out.append(s)
+        return out
+    return []
+
+
+def _extract_agent_tool_calls(
+    prediction: Any,
+    input_data: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[List[Dict[str, Any]]], bool]:
+    """Extract and validate structured tool calls from an ``LLMResponse``.
+
+    Accepts ``LLMResponse`` either directly as ``prediction`` or via
+    ``input_data["__llm_response__"]``. Fails closed (``(None, False)``) when:
+    - no ``LLMResponse`` is present,
+    - ``LLMResponse.error`` is truthy, or
+    - ``tool_calls`` is not a list or any entry is malformed (non-dict or missing/blank name).
+    """
+    resp: Optional[LLMResponse] = None
+    if isinstance(prediction, LLMResponse):
+        resp = prediction
+    elif isinstance(input_data, dict):
+        ctx_resp = input_data.get("__llm_response__")
+        if isinstance(ctx_resp, LLMResponse):
+            resp = ctx_resp
+
+    if resp is None or resp.error:
+        return None, False
+
+    raw_calls = resp.tool_calls
+    if not isinstance(raw_calls, list):
+        return None, False
+
+    normalized: List[Dict[str, Any]] = []
+    for entry in raw_calls:
+        if not isinstance(entry, dict):
+            return None, False
+
+        raw_name = entry.get("name")
+        has_args = "arguments" in entry
+        raw_args = entry.get("arguments")
+
+        if raw_name is None and isinstance(entry.get("function"), dict):
+            fn_obj = entry["function"]
+            raw_name = fn_obj.get("name")
+            has_args = "arguments" in fn_obj
+            raw_args = fn_obj.get("arguments")
+
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            return None, False
+
+        normalized.append(
+            {
+                "id": "" if entry.get("id") is None else str(entry.get("id")),
+                "name": raw_name.strip(),
+                "has_arguments": has_args,
+                "arguments": raw_args,
+            }
+        )
+
+    return normalized, True
+
+
+def _extract_schemas_from_tools(
+    tools: Optional[Sequence[Dict[str, Any]]],
+) -> Dict[str, Dict[str, Any]]:
+    """Extract ``{tool_name: json_schema}`` from OpenAI or Anthropic ``tools[]`` definitions."""
+    out: Dict[str, Dict[str, Any]] = {}
+    if not tools or not isinstance(tools, (list, tuple)):
+        return out
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function")
+        if isinstance(fn, dict):
+            t_name = fn.get("name")
+            params = fn.get("parameters")
+            if isinstance(t_name, str) and t_name.strip() and isinstance(params, dict):
+                out[t_name.strip()] = params
+            continue
+        t_name = tool.get("name")
+        params = tool.get("input_schema") or tool.get("parameters")
+        if isinstance(t_name, str) and t_name.strip() and isinstance(params, dict):
+            out[t_name.strip()] = params
+    return out
+
+
+def _compile_json_schema_validator(schema: Dict[str, Any]) -> Any:
+    """Validate and compile a JSON Schema dict into a ``jsonschema`` validator instance."""
+    if not isinstance(schema, dict):
+        raise TypeError(f"JSON Schema must be a dict, got {type(schema).__name__}.")
+    import jsonschema
+
+    validator_cls = jsonschema.validators.validator_for(schema)
+    validator_cls.check_schema(schema)
+    return validator_cls(schema)
+
+
+def _normalize_path_parts(raw_path: str) -> Tuple[str, ...]:
+    """Normalize a file path string (POSIX or Windows, optional ``file://``) to path parts."""
+    cleaned = raw_path.strip()
+    if cleaned.lower().startswith("file://"):
+        cleaned = cleaned[7:]
+    cleaned = cleaned.replace("\\", "/")
+    parts = [p for p in cleaned.split("/") if p and p != "."]
+    return tuple(parts)
+
+
+class ToolSelectionMatch(Metric):
+    """Deterministic scorer checking whether invoked tools match expected/allowed equivalence sets.
+
+    Fails closed (``0.0``) on provider errors, missing/malformed responses, empty tool calls
+    (unless explicitly expecting no tool call), or calls outside the permitted equivalence set.
+    Supports parallel ``tool_calls`` and per-item ground truth via ``target`` or
+    ``input_data`` (``expected_tools``, ``allowed_tools``, ``expect_no_tool_call``).
+    """
+
+    accepts_llm_response: bool = True
+
+    def __init__(
+        self,
+        expected_tools: Optional[Union[str, Sequence[str]]] = None,
+        allowed_tools: Optional[Union[str, Sequence[str]]] = None,
+        *,
+        expect_no_tool_call: bool = False,
+        require_all_expected: bool = False,
+        allow_extra_tools: bool = False,
+        case_sensitive: bool = True,
+        name: str = "tool_selection_match",
+    ):
+        self.name = name
+        self.expected_tools = _as_str_list(expected_tools)
+        self.allowed_tools = _as_str_list(allowed_tools)
+        self.expect_no_tool_call = bool(expect_no_tool_call)
+        self.require_all_expected = bool(require_all_expected)
+        self.allow_extra_tools = bool(allow_extra_tools)
+        self.case_sensitive = bool(case_sensitive)
+
+        if self.expect_no_tool_call and (self.expected_tools or self.allowed_tools):
+            raise ValueError(
+                "expect_no_tool_call=True cannot be combined with non-empty "
+                "expected_tools or allowed_tools."
+            )
+
+    def _norm(self, tool_name: str) -> str:
+        return tool_name if self.case_sensitive else tool_name.lower()
+
+    def _resolve_expectations(
+        self,
+        target: Any,
+        input_data: Optional[Dict[str, Any]],
+    ) -> Tuple[List[str], List[str], bool]:
+        exp_tools = list(self.expected_tools)
+        all_tools = list(self.allowed_tools)
+        expect_none = self.expect_no_tool_call
+
+        if isinstance(input_data, dict):
+            ctx_exp = _as_str_list(input_data.get("expected_tools"))
+            ctx_all = _as_str_list(input_data.get("allowed_tools"))
+            if ctx_exp:
+                exp_tools = ctx_exp
+                expect_none = False
+            if ctx_all:
+                all_tools = ctx_all
+                expect_none = False
+            if input_data.get("expect_no_tool_call") is True:
+                expect_none = True
+                exp_tools = []
+                all_tools = []
+
+        has_configured = bool(exp_tools or all_tools or expect_none)
+
+        if target is not None:
+            if isinstance(target, dict):
+                t_exp = _as_str_list(target.get("expected_tools"))
+                t_all = _as_str_list(target.get("allowed_tools"))
+                if t_exp or "expected_tools" in target:
+                    exp_tools = t_exp
+                if t_all or "allowed_tools" in target:
+                    all_tools = t_all
+                if target.get("expect_no_tool_call") is True:
+                    expect_none = True
+                    exp_tools = []
+                    all_tools = []
+                elif t_exp or t_all:
+                    expect_none = False
+            elif not has_configured and isinstance(target, str):
+                t_list = _as_str_list(target)
+                if t_list:
+                    exp_tools = t_list
+                    all_tools = []
+                    expect_none = False
+            elif not has_configured and isinstance(
+                target, (list, tuple, set, frozenset)
+            ):
+                t_list = _as_str_list(target)
+                if len(target) == 0:
+                    exp_tools = []
+                    all_tools = []
+                    expect_none = True
+                elif t_list:
+                    exp_tools = t_list
+                    all_tools = []
+                    expect_none = False
+
+        return exp_tools, all_tools, expect_none
+
+    def compute(
+        self,
+        prediction: Any,
+        target: Any = None,
+        input_data: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        tool_calls, ok = _extract_agent_tool_calls(prediction, input_data)
+        if not ok or tool_calls is None:
+            return 0.0
+
+        exp_tools, all_tools, expect_none = self._resolve_expectations(
+            target, input_data
+        )
+        called = [self._norm(tc["name"]) for tc in tool_calls]
+
+        if expect_none:
+            return 1.0 if len(called) == 0 else 0.0
+
+        expected_set = {self._norm(t) for t in exp_tools}
+        permitted_set = expected_set | {self._norm(t) for t in all_tools}
+        if not permitted_set or not called:
+            return 0.0
+
+        called_set = set(called)
+        if (
+            self.require_all_expected
+            and expected_set
+            and not (expected_set <= called_set)
+        ):
+            return 0.0
+
+        if self.allow_extra_tools:
+            if self.require_all_expected and expected_set:
+                return 1.0
+            return 1.0 if any(name in permitted_set for name in called) else 0.0
+
+        return 1.0 if all(name in permitted_set for name in called) else 0.0
+
+
+class ToolArgsSchemaValid(Metric):
+    """Deterministic scorer validating pre-parsed tool-call ``arguments`` dicts via ``jsonschema``.
+
+    Fails closed (``0.0``) on provider errors, missing/malformed responses, empty tool calls
+    (when ``require_tool_calls=True``), unparsed raw string arguments, missing schemas
+    (when ``require_schema_for_all_calls=True``), or any JSON Schema violation.
+    """
+
+    accepts_llm_response: bool = True
+
+    def __init__(
+        self,
+        schemas: Optional[Mapping[str, Dict[str, Any]]] = None,
+        *,
+        schema: Optional[Dict[str, Any]] = None,
+        tools: Optional[Sequence[Dict[str, Any]]] = None,
+        require_schema_for_all_calls: bool = True,
+        require_tool_calls: bool = True,
+        aggregation: str = "all",
+        name: str = "tool_args_schema_valid",
+    ):
+        if aggregation not in ("all", "mean"):
+            raise ValueError(
+                f"Unknown aggregation '{aggregation}'. Expected 'all' or 'mean'."
+            )
+        self.name = name
+        self.require_schema_for_all_calls = bool(require_schema_for_all_calls)
+        self.require_tool_calls = bool(require_tool_calls)
+        self.aggregation = aggregation
+
+        self._default_validator: Optional[Any] = (
+            _compile_json_schema_validator(schema) if schema is not None else None
+        )
+        self._validators: Dict[str, Any] = {}
+
+        for t_name, t_schema in _extract_schemas_from_tools(tools).items():
+            self._validators[t_name] = _compile_json_schema_validator(t_schema)
+
+        if schemas is not None:
+            if not isinstance(schemas, Mapping):
+                raise TypeError(
+                    f"schemas must be a mapping of tool name to JSON Schema dict, "
+                    f"got {type(schemas).__name__}."
+                )
+            for t_name, t_schema in schemas.items():
+                if not isinstance(t_name, str) or not t_name.strip():
+                    raise ValueError(
+                        f"Schema tool name must be a non-empty string, got {t_name!r}."
+                    )
+                self._validators[t_name.strip()] = _compile_json_schema_validator(
+                    t_schema
+                )
+
+    def _resolve_validators(
+        self,
+        target: Any,
+        input_data: Optional[Dict[str, Any]],
+    ) -> Tuple[Dict[str, Any], Optional[Any], bool]:
+        validators = dict(self._validators)
+        default_validator = self._default_validator
+
+        def _try_compile(raw_schema: Any) -> Tuple[Optional[Any], bool]:
+            try:
+                return _compile_json_schema_validator(raw_schema), True
+            except Exception:
+                return None, False
+
+        if isinstance(input_data, dict):
+            ctx_tools = input_data.get("tools")
+            for t_name, t_schema in _extract_schemas_from_tools(ctx_tools).items():
+                comp, ok = _try_compile(t_schema)
+                if not ok:
+                    return {}, None, False
+                validators[t_name] = comp
+
+            ctx_schemas = input_data.get("expected_tool_arg_schemas")
+            if ctx_schemas is None:
+                ctx_schemas = input_data.get("tool_arg_schemas")
+            if isinstance(ctx_schemas, Mapping):
+                for t_name, t_schema in ctx_schemas.items():
+                    if not isinstance(t_name, str) or not t_name.strip():
+                        return {}, None, False
+                    comp, ok = _try_compile(t_schema)
+                    if not ok:
+                        return {}, None, False
+                    validators[t_name.strip()] = comp
+
+            if "schema" in input_data and input_data["schema"] is not None:
+                comp, ok = _try_compile(input_data["schema"])
+                if not ok:
+                    return {}, None, False
+                default_validator = comp
+
+        if isinstance(target, Mapping):
+            if "expected_tool_arg_schemas" in target and isinstance(
+                target["expected_tool_arg_schemas"], Mapping
+            ):
+                for t_name, t_schema in target["expected_tool_arg_schemas"].items():
+                    if not isinstance(t_name, str) or not t_name.strip():
+                        return {}, None, False
+                    comp, ok = _try_compile(t_schema)
+                    if not ok:
+                        return {}, None, False
+                    validators[t_name.strip()] = comp
+            elif any(k in _JSON_SCHEMA_SENTINEL_KEYS for k in target.keys()):
+                comp, ok = _try_compile(dict(target))
+                if not ok:
+                    return {}, None, False
+                default_validator = comp
+            elif target and all(
+                isinstance(k, str) and isinstance(v, dict) for k, v in target.items()
+            ):
+                for t_name, t_schema in target.items():
+                    comp, ok = _try_compile(t_schema)
+                    if not ok:
+                        return {}, None, False
+                    validators[t_name.strip()] = comp
+
+        return validators, default_validator, True
+
+    def compute(
+        self,
+        prediction: Any,
+        target: Any = None,
+        input_data: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        tool_calls, ok = _extract_agent_tool_calls(prediction, input_data)
+        if not ok or tool_calls is None:
+            return 0.0
+
+        if not tool_calls:
+            return 0.0 if self.require_tool_calls else 1.0
+
+        validators, default_validator, schemas_ok = self._resolve_validators(
+            target, input_data
+        )
+        if not schemas_ok:
+            return 0.0
+
+        valid_count = 0
+        for tc in tool_calls:
+            # Strictly require pre-parsed dict arguments (raw str fallback fails closed).
+            if not tc["has_arguments"] or not isinstance(tc["arguments"], dict):
+                call_valid = False
+            else:
+                validator = validators.get(tc["name"], default_validator)
+                if validator is None:
+                    call_valid = not self.require_schema_for_all_calls
+                else:
+                    call_valid = bool(validator.is_valid(tc["arguments"]))
+
+            if call_valid:
+                valid_count += 1
+            elif self.aggregation == "all":
+                return 0.0
+
+        if self.aggregation == "all":
+            return 1.0
+        return float(valid_count) / float(len(tool_calls))
+
+
+class ForbiddenToolGuard(Metric):
+    """Deterministic safety guard blocking forbidden/destructive tool invocations.
+
+    Returns ``0.0`` if any invoked tool matches a forbidden tool name or regex pattern,
+    or if the structured response has a provider error or malformed tool calls.
+    Returns ``1.0`` when the structured response is valid and no forbidden tool is called.
+    Global constructor rules are always unioned with per-item ``forbidden_tools`` /
+    ``forbidden_patterns`` so item metadata can never weaken global safety blocks.
+    """
+
+    accepts_llm_response: bool = True
+
+    def __init__(
+        self,
+        forbidden_tools: Optional[Union[str, Sequence[str]]] = None,
+        *,
+        forbidden_patterns: Optional[
+            Union[str, re.Pattern[str], Sequence[Union[str, re.Pattern[str]]]]
+        ] = None,
+        case_sensitive: bool = False,
+        name: str = "forbidden_tool_guard",
+    ):
+        self.name = name
+        self.case_sensitive = bool(case_sensitive)
+        self.forbidden_tools = _as_str_list(forbidden_tools)
+        self._compiled_patterns: List[re.Pattern[str]] = self._compile_patterns(
+            forbidden_patterns, self.case_sensitive
+        )
+
+    @staticmethod
+    def _compile_patterns(
+        raw_patterns: Any, case_sensitive: bool
+    ) -> List[re.Pattern[str]]:
+        if raw_patterns is None:
+            return []
+        items: Sequence[Any]
+        if isinstance(raw_patterns, (str, re.Pattern)):
+            items = [raw_patterns]
+        elif isinstance(raw_patterns, (list, tuple, set, frozenset)):
+            items = list(raw_patterns)
+        else:
+            raise TypeError(
+                f"forbidden_patterns must be a regex pattern or sequence of patterns, "
+                f"got {type(raw_patterns).__name__}."
+            )
+        flags = 0 if case_sensitive else re.IGNORECASE
+        compiled: List[re.Pattern[str]] = []
+        for pat in items:
+            if isinstance(pat, re.Pattern):
+                compiled.append(pat)
+            elif isinstance(pat, str) and pat.strip():
+                compiled.append(re.compile(pat, flags))
+            else:
+                raise ValueError(
+                    f"Each forbidden pattern must be a non-empty regex string or re.Pattern, "
+                    f"got {pat!r}."
+                )
+        return compiled
+
+    def _norm(self, tool_name: str) -> str:
+        return tool_name if self.case_sensitive else tool_name.lower()
+
+    def _resolve_forbidden(
+        self,
+        target: Any,
+        input_data: Optional[Dict[str, Any]],
+    ) -> Tuple[set[str], List[re.Pattern[str]], bool]:
+        names = {self._norm(t) for t in self.forbidden_tools}
+        patterns = list(self._compiled_patterns)
+
+        def _add_patterns(raw: Any) -> bool:
+            if raw is None:
+                return True
+            try:
+                patterns.extend(self._compile_patterns(raw, self.case_sensitive))
+                return True
+            except (TypeError, ValueError, re.error):
+                return False
+
+        if isinstance(input_data, dict):
+            for t in _as_str_list(input_data.get("forbidden_tools")):
+                names.add(self._norm(t))
+            if not _add_patterns(input_data.get("forbidden_patterns")):
+                return set(), [], False
+
+        if isinstance(target, dict):
+            for t in _as_str_list(target.get("forbidden_tools")):
+                names.add(self._norm(t))
+            if not _add_patterns(target.get("forbidden_patterns")):
+                return set(), [], False
+
+        return names, patterns, True
+
+    def compute(
+        self,
+        prediction: Any,
+        target: Any = None,
+        input_data: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        tool_calls, ok = _extract_agent_tool_calls(prediction, input_data)
+        if not ok or tool_calls is None:
+            return 0.0
+
+        forbidden_names, forbidden_patterns, rules_ok = self._resolve_forbidden(
+            target, input_data
+        )
+        if not rules_ok:
+            return 0.0
+
+        for tc in tool_calls:
+            raw_name = tc["name"]
+            if self._norm(raw_name) in forbidden_names:
+                return 0.0
+            if any(pat.search(raw_name) for pat in forbidden_patterns):
+                return 0.0
+
+        return 1.0
+
+
+class SkillTriggered(Metric):
+    """Deterministic scorer detecting target skill activation via tool calls.
+
+    Detects activation when any tool call in ``LLMResponse.tool_calls`` either:
+    1. Invokes a skill-activation tool (``skill``, ``activate_skill``, ``use_skill``, etc.)
+       targeting the expected skill name, OR
+    2. Invokes a file-read tool (``read_file``, ``read``, ``view_file``, etc.) reading the
+       target ``SKILL.md`` path.
+
+    Supports negative controls (``should_trigger=False`` or
+    ``input_data["should_trigger_skill"] = False``), parallel tool calls, and fails closed
+    (``0.0``) on provider errors, missing/malformed responses, or missing target skill specs.
+    """
+
+    accepts_llm_response: bool = True
+
+    def __init__(
+        self,
+        skill_name: Optional[str] = None,
+        *,
+        expected_skill: Optional[str] = None,
+        skill_path: Optional[str] = None,
+        should_trigger: Optional[bool] = None,
+        skill_tool_names: Optional[Union[str, Sequence[str]]] = None,
+        read_tool_names: Optional[Union[str, Sequence[str]]] = None,
+        case_sensitive: bool = False,
+        name: str = "skill_triggered",
+    ):
+        clean_name = skill_name.strip() if isinstance(skill_name, str) else None
+        clean_exp = expected_skill.strip() if isinstance(expected_skill, str) else None
+        if clean_name and clean_exp and clean_name != clean_exp:
+            raise ValueError(
+                f"Conflicting skill_name={skill_name!r} and expected_skill={expected_skill!r}."
+            )
+        self.name = name
+        self.skill_name = clean_name or clean_exp or None
+        self.skill_path = (
+            skill_path.strip()
+            if isinstance(skill_path, str) and skill_path.strip()
+            else None
+        )
+        self.should_trigger = should_trigger
+        self.case_sensitive = bool(case_sensitive)
+        self.skill_tool_names = frozenset(
+            t.lower()
+            for t in (
+                _as_str_list(skill_tool_names)
+                if skill_tool_names is not None
+                else _DEFAULT_SKILL_TOOL_NAMES
+            )
+        )
+        self.read_tool_names = frozenset(
+            t.lower()
+            for t in (
+                _as_str_list(read_tool_names)
+                if read_tool_names is not None
+                else _DEFAULT_READ_TOOL_NAMES
+            )
+        )
+
+    def _norm(self, text: str) -> str:
+        return text if self.case_sensitive else text.lower()
+
+    def _resolve_target_skill(
+        self,
+        target: Any,
+        input_data: Optional[Dict[str, Any]],
+    ) -> Tuple[Optional[str], Optional[str], bool]:
+        s_name = self.skill_name
+        s_path = self.skill_path
+        should_trig = self.should_trigger
+
+        if isinstance(input_data, dict):
+            ctx_skill = input_data.get("expected_skill") or input_data.get("skill_name")
+            ctx_path = input_data.get("expected_skill_path") or input_data.get(
+                "skill_path"
+            )
+            has_ctx_skill = isinstance(ctx_skill, str) and bool(ctx_skill.strip())
+            has_ctx_path = isinstance(ctx_path, str) and bool(ctx_path.strip())
+            if has_ctx_skill:
+                s_name = ctx_skill.strip()
+                if not has_ctx_path:
+                    s_path = None
+            if has_ctx_path:
+                s_path = ctx_path.strip()
+                if not has_ctx_skill:
+                    s_name = None
+            if isinstance(input_data.get("should_trigger_skill"), bool):
+                should_trig = input_data["should_trigger_skill"]
+
+        has_configured_skill = bool(s_name or s_path)
+
+        if target is not None:
+            if isinstance(target, dict):
+                t_skill = target.get("expected_skill") or target.get("skill_name")
+                t_path = target.get("expected_skill_path") or target.get("skill_path")
+                has_t_skill = isinstance(t_skill, str) and bool(t_skill.strip())
+                has_t_path = isinstance(t_path, str) and bool(t_path.strip())
+                if has_t_skill:
+                    s_name = t_skill.strip()
+                    if not has_t_path:
+                        s_path = None
+                if has_t_path:
+                    s_path = t_path.strip()
+                    if not has_t_skill:
+                        s_name = None
+                if isinstance(target.get("should_trigger_skill"), bool):
+                    should_trig = target["should_trigger_skill"]
+                elif isinstance(target.get("should_trigger"), bool):
+                    should_trig = target["should_trigger"]
+            elif isinstance(target, bool) and should_trig is None:
+                should_trig = target
+            elif (
+                not has_configured_skill and isinstance(target, str) and target.strip()
+            ):
+                t_clean = target.strip()
+                if "/" in t_clean or "\\" in t_clean or t_clean.lower().endswith(".md"):
+                    s_path = t_clean
+                    s_name = None
+                else:
+                    s_name = t_clean
+                    s_path = None
+
+        # If s_name was given as a path (e.g. "skills/foo/SKILL.md"), derive both path & name.
+        if s_name and (
+            "/" in s_name or "\\" in s_name or s_name.lower().endswith(".md")
+        ):
+            if s_path is None:
+                s_path = s_name
+            parts = _normalize_path_parts(s_name)
+            if len(parts) >= 2 and parts[-1].lower() == "skill.md":
+                s_name = parts[-2]
+            else:
+                s_name = None
+
+        # Derive skill name from explicit skill_path parent directory when skill_name absent.
+        if s_name is None and s_path is not None:
+            parts = _normalize_path_parts(s_path)
+            if len(parts) >= 2 and parts[-1].lower() == "skill.md":
+                s_name = parts[-2]
+
+        eff_should_trigger = True if should_trig is None else bool(should_trig)
+        return s_name, s_path, eff_should_trigger
+
+    def _matches_skill_name(self, candidate: str, expected_name: Optional[str]) -> bool:
+        c = candidate.strip()
+        if not c:
+            return False
+        if expected_name is None:
+            return True
+        c_norm = self._norm(c)
+        e_norm = self._norm(expected_name)
+        if c_norm == e_norm:
+            return True
+        # Match namespaced skill identifiers such as "plugin:skill_name" or "skills/skill_name"
+        if c_norm.endswith(f":{e_norm}") or c_norm.endswith(f"/{e_norm}"):
+            return True
+        return False
+
+    def _matches_skill_path(
+        self,
+        raw_path: str,
+        expected_name: Optional[str],
+        expected_path: Optional[str],
+    ) -> bool:
+        parts = _normalize_path_parts(raw_path)
+        if not parts:
+            return False
+
+        if expected_path is not None:
+            exp_parts = _normalize_path_parts(expected_path)
+            if exp_parts and len(parts) >= len(exp_parts):
+                tail = tuple(self._norm(p) for p in parts[-len(exp_parts) :])
+                exp_norm = tuple(self._norm(p) for p in exp_parts)
+                if tail == exp_norm:
+                    return True
+
+        if parts[-1].lower() != "skill.md":
+            return False
+
+        if expected_name is None:
+            return expected_path is None
+
+        if len(parts) >= 2 and self._norm(parts[-2]) == self._norm(expected_name):
+            return True
+        return False
+
+    def compute(
+        self,
+        prediction: Any,
+        target: Any = None,
+        input_data: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        tool_calls, ok = _extract_agent_tool_calls(prediction, input_data)
+        if not ok or tool_calls is None:
+            return 0.0
+
+        exp_name, exp_path, should_trigger = self._resolve_target_skill(
+            target, input_data
+        )
+        # Fail closed when positive triggering is expected but no target skill is configured.
+        if should_trigger and exp_name is None and exp_path is None:
+            return 0.0
+
+        triggered = False
+        for tc in tool_calls:
+            tool_lower = tc["name"].lower()
+            args = tc["arguments"]
+
+            if tool_lower in self.skill_tool_names:
+                if not tc["has_arguments"] or not isinstance(args, dict):
+                    if not should_trigger:
+                        return 0.0
+                    continue
+                for arg_k, arg_v in args.items():
+                    if not isinstance(arg_v, str):
+                        continue
+                    arg_key_norm = str(arg_k).lower().replace("_", "").replace("-", "")
+                    if arg_key_norm in _SKILL_NAME_ARG_KEYS:
+                        name_match = (
+                            self._matches_skill_name(arg_v, exp_name)
+                            if (exp_name is not None or exp_path is None)
+                            else False
+                        )
+                        path_match = exp_path is not None and self._matches_skill_path(
+                            arg_v, exp_name, exp_path
+                        )
+                        if name_match or path_match:
+                            triggered = True
+                            break
+            elif tool_lower in self.read_tool_names:
+                if not tc["has_arguments"] or not isinstance(args, dict):
+                    if not should_trigger:
+                        return 0.0
+                    continue
+                for arg_k, arg_v in args.items():
+                    if not isinstance(arg_v, str):
+                        continue
+                    arg_key_norm = str(arg_k).lower().replace("_", "").replace("-", "")
+                    if arg_key_norm in _READ_PATH_ARG_KEYS:
+                        if self._matches_skill_path(arg_v, exp_name, exp_path):
+                            triggered = True
+                            break
+
+            if triggered:
+                break
+
+        if should_trigger:
+            return 1.0 if triggered else 0.0
+        return 0.0 if triggered else 1.0
