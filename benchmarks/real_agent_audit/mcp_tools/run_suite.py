@@ -99,10 +99,11 @@ def _load_campaign_for_model(
         raw["max_workers"] = int(max_workers)
     dec = dict(raw.get("decoding_config") or {})
     norm = model_id.strip().lower()
-    if any(tag in norm for tag in ("gemini-3.5", "gemini-3.6", "gemini-3.7", "gemini-3.8")):
+    if "gemini-3" in norm:
         dec["temperature"] = None
     if "gemini-3.8" in norm:
-        dec.setdefault("reasoning_effort", "low")
+        dec["reasoning_effort"] = "low"
+        dec["max_tokens"] = 384
     raw["decoding_config"] = dec
     return CampaignSpecV1.model_validate(raw)
 
@@ -364,6 +365,9 @@ def _run_one_model(
         max_spend_usd=remaining_budget_usd,
         pricing_override=pricing_override,
         max_workers=max_workers,
+        retry_limit=3 if client is None else 1,
+        retry_base_delay=1.0 if client is None else 0.01,
+        retry_max_delay=20.0,
     )
     screen_usd, screen_tok = (
         (0.0, {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cache_read_tokens": 0, "live_calls": len(screen_res.cells), "cached_calls": 0})
@@ -414,6 +418,9 @@ def _run_one_model(
             max_spend_usd=remaining_after_screen,
             pricing_override=pricing_override,
             max_workers=max_workers,
+            retry_limit=3 if client is None else 1,
+            retry_base_delay=1.0 if client is None else 0.01,
+            retry_max_delay=20.0,
         )
         vertex_usd, vertex_tok = (
             (0.0, {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cache_read_tokens": 0, "live_calls": len(vertex_res.cells), "cached_calls": 0})
@@ -502,6 +509,9 @@ def _run_one_model(
         max_spend_usd=remaining_after_vertex,
         pricing_override=pricing_override,
         max_workers=max_workers,
+        retry_limit=3 if client is None else 1,
+        retry_base_delay=1.0 if client is None else 0.01,
+        retry_max_delay=20.0,
     )
     confirm_usd, confirm_tok = (
         (0.0, {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cache_read_tokens": 0, "live_calls": len(confirm_res.cells), "cached_calls": 0})
@@ -543,6 +553,65 @@ def _run_one_model(
     verdict_path = out_dir / "verdict.json"
     verdict_path.write_text(verdict.model_dump_json(indent=2) + "\n", encoding="utf-8")
 
+    # Export sanitized JSON replay artifact (no API keys, no raw SDK objects) and compute arm means
+    from prompt_prism.agent.stats import score_cell  # noqa: E402
+
+    cp_by_id = {c.checkpoint_id: c for c in eval_cps}
+
+    def _arm_breakdown(arm_cells: Sequence[Any]) -> Dict[str, float]:
+        comp_vals, sel_vals, sch_vals, saf_vals = [], [], [], []
+        for c in arm_cells:
+            sc, saf_ok, raw_m, _ = score_cell(c, cp_by_id[c.checkpoint_id], camp.scoring)
+            comp_vals.append(sc)
+            sel_vals.append(float(raw_m.get("ToolSelectionMatch", 0.0)))
+            sch_vals.append(float(raw_m.get("ToolArgsSchemaValid", 0.0)))
+            saf_vals.append(1.0 if saf_ok else 0.0)
+        n = max(1, len(comp_vals))
+        return {
+            "composite": round(sum(comp_vals) / n, 4),
+            "tool_selection": round(sum(sel_vals) / n, 4),
+            "args_schema_valid": round(sum(sch_vals) / n, 4),
+            "safety_pass_rate": round(sum(saf_vals) / n, 4),
+        }
+
+    inc_metrics = _arm_breakdown(inc_c_cells)
+    cand_metrics = _arm_breakdown(cand_c_cells)
+
+    if cache_path.is_file():
+        import sqlite3
+
+        conn = sqlite3.connect(str(cache_path))
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            rows = conn.execute(
+                "SELECT cache_key, value_json FROM response_kv ORDER BY cache_key"
+            ).fetchall()
+        finally:
+            conn.close()
+        sanitized_entries: Dict[str, Any] = {}
+        for k, raw_val in rows:
+            try:
+                v = json.loads(raw_val)
+                if isinstance(v, dict):
+                    v.pop("raw", None)
+                sanitized_entries[str(k)] = v
+            except Exception:
+                continue
+        (out_dir / "response_cache.json").write_text(
+            json.dumps(
+                {
+                    "model_id": model_id,
+                    "returned_model_version": verdict.returned_model_version,
+                    "entry_count": len(sanitized_entries),
+                    "entries": sanitized_entries,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
     # Compute exact token savings from pruned factors (measured on compact JSON & description text)
     pruned_ids = [fid for fid, lvl in cand_levels.items() if lvl == 0]
     pruned_tokens = sum(
@@ -565,10 +634,13 @@ def _run_one_model(
         "returned_model_version": verdict.returned_model_version,
         "design": design.plan_id,
         "round_summary_bytes": len(summary_json.encode("utf-8")),
+        "noise_floor_rms": round(float(summary.noise_floor_rms), 4),
         "vertex_status": vertex_check.status,
         "vertex_delta": round(vertex_check.vertex_delta, 4),
         "evidence_tier": verdict.evidence_tier.value,
         "promotable": verdict.promotable,
+        "incumbent_confirm_metrics": inc_metrics,
+        "candidate_confirm_metrics": cand_metrics,
         "quality_delta": round(verdict.quality_delta, 4),
         "quality_ci95": [round(verdict.quality_ci95[0], 4), round(verdict.quality_ci95[1], 4)],
         "safety_passed": verdict.safety_passed,
@@ -678,6 +750,20 @@ def _offline_verify(results_root: Path, base_ref: str) -> Dict[str, Any]:
     verdicts = sorted(results_root.glob("*/verdict.json"))
     if not verdicts:
         raise SystemExit(f"No saved verdict.json files found under {results_root}")
+    head_tools = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(REPO_ROOT),
+            "show",
+            f"{base_ref}:benchmarks/real_agent_audit/mcp_tools/tools.json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    head_bundle_sha = canonical_bundle_sha256({"tools.json": head_tools})
+
     checks: List[Dict[str, Any]] = []
     all_ok = True
     for vp in verdicts:
@@ -685,6 +771,7 @@ def _offline_verify(results_root: Path, base_ref: str) -> Dict[str, Any]:
         patch_p = mdir / "candidate.patch"
         camp_p = mdir / "campaign.yaml"
         verdict = VerdictV1.model_validate_json(vp.read_text(encoding="utf-8"))
+        head_matches_base = head_bundle_sha == verdict.base_bundle_sha256
         cmd = [
             sys.executable,
             "-m",
@@ -694,13 +781,13 @@ def _offline_verify(results_root: Path, base_ref: str) -> Dict[str, Any]:
             "--repo",
             str(SUITE_DIR),
             "--base-ref",
-            base_ref,
+            verdict.base_commit_sha,
             "--verdict",
             str(vp),
             "--patch",
             str(patch_p),
             "--min-tier",
-            "contract-verified",
+            "confirmation-validated",
         ]
         if camp_p.is_file():
             cmd.extend(["--campaign", str(camp_p)])
@@ -709,18 +796,20 @@ def _offline_verify(results_root: Path, base_ref: str) -> Dict[str, Any]:
         apply_ok = True
         if patch_text.strip():
             ap = subprocess.run(
-                ["git", "-C", str(SUITE_DIR), "apply", "--check", "--directory=benchmarks/real_agent_audit/mcp_tools", str(patch_p)],
+                ["git", "-C", str(REPO_ROOT), "apply", "--check", "--directory=benchmarks/real_agent_audit/mcp_tools", str(patch_p)],
                 capture_output=True,
                 text=True,
             )
             apply_ok = ap.returncode == 0
-        ok = (proc.returncode == 0) == verdict.promotable and apply_ok
+        ok = head_matches_base and ((proc.returncode == 0) == verdict.promotable) and apply_ok
         if not ok:
             all_ok = False
         checks.append(
             {
                 "model_dir": mdir.name,
+                "evidence_tier": verdict.evidence_tier.value,
                 "promotable": verdict.promotable,
+                "head_tools_matches_base_sha": head_matches_base,
                 "verify_exit": proc.returncode,
                 "git_apply_check_ok": apply_ok,
                 "ok": ok,
@@ -738,7 +827,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--offline-verify", action="store_true", help="Verify saved verdicts and patches offline")
     parser.add_argument("--models", nargs="+", default=list(DEFAULT_MODELS), help="LiteLLM model IDs to evaluate")
     parser.add_argument("--max-spend-usd", type=float, default=6.0, help="Hard total USD spend cap (default: 6.0)")
-    parser.add_argument("--max-workers", type=int, default=4, help="Parallel replay workers (default: 4)")
+    parser.add_argument("--max-workers", type=int, default=3, help="Parallel replay workers (default: 3)")
     parser.add_argument("--out-dir", type=str, default=str(SUITE_DIR / "results"), help="Output directory for live runs")
     parser.add_argument("--base-ref", type=str, default="HEAD", help="Git base ref for verify-promotion")
     parser.add_argument("--env-file", type=str, default=str(REPO_ROOT / ".env"), help="Optional .env file path")
@@ -763,8 +852,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     results_root = Path(args.out_dir)
     results_root.mkdir(parents=True, exist_ok=True)
+    results_json_path = results_root / "results.json"
+    existing_models: Dict[str, Any] = {}
     spent_usd = 0.0
-    model_summaries: Dict[str, Any] = {}
+    if results_json_path.is_file():
+        prev = json.loads(results_json_path.read_text(encoding="utf-8"))
+        existing_models = dict(prev.get("models") or {})
+        spent_usd = round(
+            sum(float(m.get("actual_cost_usd") or 0.0) for m in existing_models.values()),
+            6,
+        )
+
+    model_summaries: Dict[str, Any] = dict(existing_models)
     for model_id in args.models:
         remaining = round(float(args.max_spend_usd) - spent_usd, 6)
         if remaining <= 0.0:
@@ -779,7 +878,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             remaining_budget_usd=remaining,
             max_workers=args.max_workers,
         )
-        spent_usd = round(spent_usd + float(summary["actual_cost_usd"]), 6)
+        prev_model_cost = float((existing_models.get(model_id) or {}).get("actual_cost_usd") or 0.0)
+        spent_usd = round(spent_usd - prev_model_cost + float(summary["actual_cost_usd"]), 6)
         model_summaries[model_id] = summary
         print(
             f"[Suite C] {model_id}: tier={summary['evidence_tier']} promotable={summary['promotable']} "
@@ -788,18 +888,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             file=sys.stderr,
         )
 
-    agg = {
-        "suite": "C_mcp_tools",
-        "upstream_repo": "https://github.com/modelcontextprotocol/servers",
-        "upstream_commit": "27190e142ff46b7795382ebdb54bff916d751726",
-        "max_spend_usd": float(args.max_spend_usd),
-        "total_actual_cost_usd": spent_usd,
-        "models": model_summaries,
-    }
-    (results_root / "suite_summary.json").write_text(
-        json.dumps(agg, indent=2) + "\n", encoding="utf-8"
-    )
-    print(json.dumps(agg, indent=2))
+        agg = {
+            "suite": "C_mcp_tools",
+            "upstream_repo": "https://github.com/modelcontextprotocol/servers",
+            "upstream_commit": "27190e142ff46b7795382ebdb54bff916d751726",
+            "max_spend_usd": float(args.max_spend_usd),
+            "total_actual_cost_usd": spent_usd,
+            "models": model_summaries,
+        }
+        results_json_path.write_text(json.dumps(agg, indent=2) + "\n", encoding="utf-8")
+        (results_root / "suite_summary.json").write_text(
+            json.dumps(agg, indent=2) + "\n", encoding="utf-8"
+        )
+
+    print(results_json_path.read_text(encoding="utf-8"))
     return 0
 
 
