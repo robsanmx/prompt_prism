@@ -1,6 +1,6 @@
 # PromptPrism v2.2 — Real-World Agent Context-Rot Benchmark Report (Phase 4)
 
-> **Evidence-First Audit Summary:** 5 unmodified open-source coding-agent artifacts across **3 artifact families** (`SKILL.md`, `AGENTS.md`/`CLAUDE.md`, and 16 official MCP tool definitions), evaluated live across **3 Gemini generations** (`gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-3.8-flash`) for **15 full `init -> screen -> vertex -> confirm -> verify-promotion` runs** (`8,896` live API calls, **`$7.9126`** benchmark spend + `$0.0025` pre-flight smoke = **`$7.9150` total** against a `$20.00` ceiling). Every number below is backed by committed JSON verdicts, `<= 4 KB` `RoundSummaryV1` logs, unified `candidate.patch` diffs, and sanitized replay caches verified offline in **`< 2` seconds** with zero API keys via [`verify_all.py`](verify_all.py).
+> **Evidence-First Audit Summary:** 5 unmodified open-source coding-agent artifacts across **3 artifact families** (`SKILL.md`, `AGENTS.md`/`CLAUDE.md`, and 16 official MCP tool definitions), evaluated live across **3 Gemini generations** (`gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-3.8-flash`) for **15 full `init -> screen -> vertex -> confirm -> verify-promotion` runs** (`8,896` live API calls, **`$7.9126`** benchmark spend + `$0.0025` pre-flight smoke = **`$7.9151` total** against a `$20.00` ceiling). Every number below is backed by committed JSON verdicts, `<= 4 KB` `RoundSummaryV1` logs, unified `candidate.patch` diffs, and sanitized replay caches verified offline in **`< 2` seconds** with zero API keys via [`verify_all.py`](verify_all.py).
 
 ---
 
@@ -82,7 +82,7 @@ Three real runs proved why single-pass screening or unconfirmed pruning is unsaf
 
 From [`skills/results/webapp_testing/gemini_gemini_3_8_flash/candidate.patch`](skills/results/webapp_testing/gemini_gemini_3_8_flash/candidate.patch) (retains `## Decision Tree`, `## Example: Using with_server.py`, and the locked black-box `--help`-first guardrail verbatim):
 
-```diff
+````diff
 --- a/benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md
 +++ b/benchmarks/real_agent_audit/skills/targets/webapp_testing/SKILL.md
 @@ -62,35 +61,3 @@
@@ -99,7 +99,7 @@ From [`skills/results/webapp_testing/gemini_gemini_3_8_flash/candidate.patch`](s
 - ...
 -## Reference Files
 - ...
-```
+````
 
 ### Suite B Winner — `dbt-labs/dbt-core` `AGENTS.md` (`gemini-3.5-flash-lite`: `+4.50 pp`, `-40.00%` mutable tok)
 
@@ -167,7 +167,7 @@ All costs below are computed directly from provider-returned `token_usage` acros
 | **Suite C (`mcp_tools/`)** — 16 MCP tools × 3 models | `$0.4055` | `$0.5235` | `$1.3446` | `1,788` | **`$2.2736`** | `$6.00` |
 | **Subtotal — 15 Benchmark Runs** | **`$1.2344`** | **`$1.5437`** | **`$5.1345`** | **`8,896`** | **`$7.9126`** | `$18.00` |
 | Pre-flight provider & Gemini 3.x replay smoke test | — | — | — | `9` | `$0.0025` | `$0.05` |
-| **Grand Total Phase 4 Live Spend** | — | — | — | **`8,905`** | **`$7.9150`** | **`$20.00`** |
+| **Grand Total Phase 4 Live Spend** | — | — | — | **`8,905`** | **`$7.9151`** | **`$20.00`** |
 
 ---
 
@@ -175,8 +175,8 @@ All costs below are computed directly from provider-returned `token_usage` acros
 
 Both top Suite A `gemini-3.8-flash` winners have been exported into ready-to-run 2-arm (`baseline/` vs. `winner/` + 22-case untouched holdout `cases.json`) bundles using the real `prism agent export-skills-eval` CLI:
 
-- [`skills_eval_export/webapp_testing/`](skills_eval_export/webapp_testing/) — `baseline/SKILL.md` (`3,861 B`) vs. `winner/SKILL.md` (`2,335 B`, `-1,526 B`, locked black-box guardrail intact) + [`cases.json`](skills_eval_export/webapp_testing/cases.json) (`22` holdout cases) + [`candidate.patch`](skills_eval_export/webapp_testing/candidate.patch).
-- [`skills_eval_export/verification_before_completion/`](skills_eval_export/verification_before_completion/) — `baseline/SKILL.md` (`3,598 B`) vs. `winner/SKILL.md` (`1,100 B`, `-2,498 B`, locked `## The Iron Law` intact) + [`cases.json`](skills_eval_export/verification_before_completion/cases.json) (`22` holdout cases) + [`candidate.patch`](skills_eval_export/verification_before_completion/candidate.patch).
+- [`skills_eval_export/webapp_testing/`](skills_eval_export/webapp_testing/) — `baseline/SKILL.md` (`3,913 B`) vs. `winner/SKILL.md` (`2,383 B`, `-1,530 B`, locked black-box guardrail intact) + [`cases.json`](skills_eval_export/webapp_testing/cases.json) (`22` holdout cases) + [`candidate.patch`](skills_eval_export/webapp_testing/candidate.patch).
+- [`skills_eval_export/verification_before_completion/`](skills_eval_export/verification_before_completion/) — `baseline/SKILL.md` (`3,646 B`) vs. `winner/SKILL.md` (`1,142 B`, `-2,504 B`, locked `## The Iron Law` intact) + [`cases.json`](skills_eval_export/verification_before_completion/cases.json) (`22` holdout cases) + [`candidate.patch`](skills_eval_export/verification_before_completion/candidate.patch).
 
 > **Honesty note on `agent-strace` execution:** The external `agent-strace` CLI binary was not installed in this environment (`agent-strace not found`), so live `agent-strace skills eval` trajectories were not executed here. Both 2-arm export bundles are materialized, cryptographically verified offline by [`verify_all.py`](verify_all.py) (patch SHA-256 parity, baseline match, isolated `git apply` parity with `winner/SKILL.md`, and locked guardrail preservation), and ready to run directly once `agent-strace` is installed.
 

@@ -1,6 +1,6 @@
 # Real-World Agent Context-Rot Benchmarks (`prompt-prism` v2.2)
 
-Self-contained, reproducible open-source benchmark suite evaluating **PromptPrism v2.2** across 5 real upstream coding-agent artifacts (`SKILL.md`, `CLAUDE.md`/`AGENTS.md`, and 16 official MCP tool definitions) and **3 Gemini generations** (`gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-3.8-flash`) for **`$7.9150` total live spend** (`8,896` benchmark calls + `9` smoke calls).
+Self-contained, reproducible open-source benchmark suite evaluating **PromptPrism v2.2** across 5 real upstream coding-agent artifacts (`SKILL.md`, `CLAUDE.md`/`AGENTS.md`, and 16 official MCP tool definitions) and **3 Gemini generations** (`gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-3.8-flash`) for **`$7.9151` total live spend** (`8,896` benchmark calls + `9` smoke calls).
 
 ## Quick Verification (`< 15s`, Zero API Keys)
 
