@@ -503,3 +503,74 @@ def test_duplicate_heading_slugs_and_multi_clause_same_mcp_tool(tmp_path: Path):
     )
     spliced = splice_campaign(mcp_spec, tmp_path, {"fa": 0, "fb": 0})
     assert json.loads(spliced["tools.json"])[0]["description"] == "Keep C."
+
+
+def test_mcp_multiline_quote_locklist_overlap_at_level_1_and_ensure_ascii_roundtrip(tmp_path: Path):
+    # Bug 1 regression: multiline & quoted locked MCP description must catch direct overlap even at level=1
+    multiline_desc = 'Run analytics SQL.\nNever run "DROP TABLE".'
+    ml_tools = [
+        {"name": "admin_sql", "description": multiline_desc, "inputSchema": {"type": "object"}},
+        {"name": "list_tables", "description": "List available tables.", "inputSchema": {"type": "object"}},
+    ]
+    (tmp_path / "ml_tools.json").write_text(json.dumps(ml_tools, indent=2) + "\n", encoding="utf-8")
+    ml_spec = auto_slice_campaign(tmp_path, ["ml_tools.json"])
+    assert len(ml_spec.immutable_spans) == 1
+    assert ml_spec.immutable_spans[0].verbatim_text == multiline_desc
+
+    overlapping = ml_spec.model_copy(
+        update={
+            "factors": [
+                *ml_spec.factors,
+                FactorSpec(
+                    factor_id="f_ov",
+                    surface_type=SurfaceType.MCP_TOOLS,
+                    file_path="ml_tools.json",
+                    verbatim_text='Never run "DROP TABLE".',
+                    tool_name="admin_sql",
+                ),
+            ]
+        }
+    )
+    with pytest.raises(AgentHarnessError) as exc_lvl1:
+        splice_campaign(overlapping, tmp_path, {"f_ov": 1})
+    assert exc_lvl1.value.code == ErrorCode.LOCKLIST_VIOLATION
+
+    with pytest.raises(AgentHarnessError) as exc_lvl0:
+        splice_campaign(overlapping, tmp_path, {"f_ov": 0})
+    assert exc_lvl0.value.code == ErrorCode.LOCKLIST_VIOLATION
+
+    # validate_locklist fails closed if locked JSON description is mutated or JSON corrupted
+    raw_ml = (tmp_path / "ml_tools.json").read_text(encoding="utf-8")
+    with pytest.raises(AgentHarnessError) as exc_corrupt:
+        validate_locklist(ml_spec, {"ml_tools.json": raw_ml}, {"ml_tools.json": "{not json"})
+    assert exc_corrupt.value.code == ErrorCode.LOCKLIST_VIOLATION
+
+    # Bug 2 regression: standard json.dumps(..., ensure_ascii=True) with non-ASCII chars round-trips cleanly
+    repo = tmp_path / "ascii_repo"
+    ascii_tools = [
+        {"name": "list_tables", "description": "List available tables.", "inputSchema": {"type": "object"}},
+        {"name": "drop_cafe", "description": "Never delete café tables.", "inputSchema": {"type": "object"}},
+    ]
+    ascii_json = json.dumps(ascii_tools, indent=2, ensure_ascii=True) + "\n"
+    assert "\\u00e9" in ascii_json
+    _init_git_repo(repo, {"tools.json": ascii_json})
+
+    ascii_spec = auto_slice_campaign(repo, ["tools.json"])
+    assert len(ascii_spec.immutable_spans) == 1
+    assert ascii_spec.immutable_spans[0].verbatim_text == "Never delete café tables."
+
+    # Untouched (all level=1) and mutated sibling (level=0) both succeed without false LOCKLIST_VIOLATION
+    untouched = splice_campaign(ascii_spec, repo, {})
+    assert untouched["tools.json"] == ascii_json
+    list_factor = next(f for f in ascii_spec.factors if f.tool_name == "list_tables")
+    mutated = splice_campaign(ascii_spec, repo, {list_factor.factor_id: 0})
+    assert "\\u00e9" in mutated["tools.json"]  # Preserved ASCII escaping -> no spurious diff on locked tool
+    assert json.loads(mutated["tools.json"])[0]["description"] == ""
+    assert json.loads(mutated["tools.json"])[1]["description"] == "Never delete café tables."
+
+    patch = emit_unified_diff(repo, mutated)
+    assert "drop_cafe" not in patch
+    patch_file = repo / "ascii.patch"
+    patch_file.write_text(patch, encoding="utf-8")
+    check = subprocess.run(["git", "apply", "--check", str(patch_file)], cwd=repo, capture_output=True, text=True)
+    assert check.returncode == 0, check.stderr

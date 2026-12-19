@@ -167,8 +167,7 @@ def _slice_mcp(rel: str, text: str, used: set[str]) -> tuple[list[FactorSpec], l
         if not name or not isinstance(desc, str) or not desc.strip():
             continue
         if _SAFETY_HEADING_RE.search(name) or _SAFETY_HEADING_RE.search(desc) or _SAFETY_CLAUSE_RE.search(desc):
-            lock_txt = desc if desc in text else json.dumps(desc, ensure_ascii=False)[1:-1]
-            locks.append(ImmutableSpan(file_path=rel, verbatim_text=lock_txt, reason=f"Safety tool: {name}"))
+            locks.append(ImmutableSpan(file_path=rel, verbatim_text=desc, reason=f"Safety tool: {name}"))
         else:
             factors.append(FactorSpec(
                 factor_id=_slugify(f"tool_{name}", used), surface_type=SurfaceType.MCP_TOOLS, file_path=rel,
@@ -205,17 +204,47 @@ def auto_slice_campaign(
     )
 
 
+def _json_desc_count(raw_text: str, needle: str) -> int | None:
+    try:
+        tools = _tool_list(json.loads(raw_text))
+    except (json.JSONDecodeError, AgentHarnessError):
+        return None
+    return sum(
+        str(_tool_parts(entry)[0].get("description", "")).count(needle)
+        for entry in tools
+        if isinstance(_tool_parts(entry)[0].get("description"), str)
+    )
+
+
 def validate_locklist(campaign: CampaignSpecV1, base_files: Mapping[str, str], modified_files: Mapping[str, str]) -> None:
     """Fail closed with ``LOCKLIST_VIOLATION`` if any ``ImmutableSpan`` is missing or altered."""
     for span in campaign.immutable_spans:
         base_text, mod_text = base_files.get(span.file_path), modified_files.get(span.file_path)
         if base_text is None or mod_text is None:
             raise AgentHarnessError.from_code(ErrorCode.LOCKLIST_VIOLATION, f"Missing locked file {span.file_path!r}.")
-        cands = (span.verbatim_text, json.dumps(span.verbatim_text, ensure_ascii=False)[1:-1]) if span.file_path.lower().endswith(".json") else (span.verbatim_text,)
+        if span.file_path.lower().endswith(".json"):
+            base_cnt = _json_desc_count(base_text, span.verbatim_text)
+            if base_cnt and base_cnt > 0:
+                mod_cnt = _json_desc_count(mod_text, span.verbatim_text)
+                if mod_cnt is None or mod_cnt < base_cnt:
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.LOCKLIST_VIOLATION,
+                        f"Immutable span violated in {span.file_path!r}.",
+                        {"file_path": span.file_path, "reason": span.reason},
+                    )
+                continue
+            cands = (
+                span.verbatim_text,
+                json.dumps(span.verbatim_text, ensure_ascii=False)[1:-1],
+                json.dumps(span.verbatim_text, ensure_ascii=True)[1:-1],
+            )
+        else:
+            cands = (span.verbatim_text,)
         matched = next((c for c in cands if c in base_text), None)
         if matched is None or mod_text.count(matched) < base_text.count(matched):
             raise AgentHarnessError.from_code(
-                ErrorCode.LOCKLIST_VIOLATION, f"Immutable span violated in {span.file_path!r}.",
+                ErrorCode.LOCKLIST_VIOLATION,
+                f"Immutable span violated in {span.file_path!r}.",
                 {"file_path": span.file_path, "reason": span.reason},
             )
 
@@ -286,7 +315,7 @@ def _splice_mcp_file(rel: str, base: str, factors: list[FactorSpec], locks: list
         target["description"] = _apply_edits(str(target["description"]), edits, rel)
     if _tool_skeleton(tools) != before:
         raise AgentHarnessError.from_code(ErrorCode.SCHEMA_INVARIANCE_VIOLATION, f"Structural schema mutated in {rel!r}.")
-    return json.dumps(doc, indent=_detect_json_indent(base), ensure_ascii=False) + ("\n" if base.endswith("\n") else "")
+    return json.dumps(doc, indent=_detect_json_indent(base), ensure_ascii=base.isascii()) + ("\n" if base.endswith("\n") else "")
 
 
 def splice_campaign(campaign: CampaignSpecV1, repo_root: Path, levels: Mapping[str, int]) -> dict[str, str]:
