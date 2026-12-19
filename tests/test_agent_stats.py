@@ -581,6 +581,32 @@ def test_round_summary_worst_case_strictly_under_4096_bytes_and_confirmation_ver
     assert verdict_drift.promotable is False
     assert ErrorCode.MODEL_VERSION_DRIFT in verdict_drift.failure_codes
 
+    # Fail closed on cross-arm model version drift (incumbent on v1 vs all candidates on v2)
+    cross_arm_cand = [
+        _make_cell(
+            "cand",
+            cp,
+            {"factor_00": 1, "factor_01": 0, "factor_02": 0},
+            tool_calls=GOOD_CALL,
+            model_version="gemini-2.5-flash-002",
+        )
+        for cp in cps
+    ]
+    verdict_cross_drift = evaluate_confirmation(
+        small_camp,
+        inc_hold,  # gemini-2.5-flash-001
+        cross_arm_cand,  # gemini-2.5-flash-002
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"factor_00": 1, "factor_01": 0, "factor_02": 0},
+    )
+    assert verdict_cross_drift.promotable is False
+    assert verdict_cross_drift.returned_model_version is None
+    assert ErrorCode.MODEL_VERSION_DRIFT in verdict_cross_drift.failure_codes
+
     # Fail closed on insufficient confirmation sessions (N=8 < 15 for Tier-1)
     verdict_low_n = evaluate_confirmation(
         small_camp,

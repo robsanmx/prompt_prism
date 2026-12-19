@@ -501,7 +501,7 @@ def evaluate_confirmation(
     safety_regs = sum(1 for cid in matched_cps if not cand_cp[cid][1] and inc_cp[cid][1])
     safety_passed = safety_regs == 0
     slices_eval = sorted({cp_by_id[cid].slice_id for cid in matched_cps})
-    versions = sorted({c.response.returned_model_version for c in candidate_cells if c.response.returned_model_version})
+    versions = sorted({c.response.returned_model_version for c in (*incumbent_cells, *candidate_cells) if c.response.returned_model_version})
     tier = campaign.attainable_tier(n_sessions)
 
     codes: list[ErrorCode] = []
