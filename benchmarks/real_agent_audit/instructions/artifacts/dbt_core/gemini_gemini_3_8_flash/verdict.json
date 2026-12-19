@@ -1,0 +1,68 @@
+{
+  "schema_version": "1.0.0",
+  "campaign_id": "suite_b_dbt_core",
+  "spec_sha256": "9ee746a5b0003d07b7637355d3be72bc30e7e06e05d57a3278319881fb2fe02b",
+  "base_commit_sha": "d8678899940acd08547835402b26449a178c26e9",
+  "base_bundle_sha256": "f8abadd304392d7f91b36f58d59b4a4cb2b12eff407ce8b40e6a7c3c36d18942",
+  "candidate_bundle_sha256": "5cb4c4d9940f831e46e7db1750fe39e75480985655fd17793e9695c619590c76",
+  "candidate_patch_sha256": "b86ba225404c2ffdc6b6e25b7a19af7595cbaa1f40a736f143970e13f70b1aa2",
+  "model_id": "gemini/gemini-3.8-flash",
+  "returned_model_version": "gemini-3.8-flash",
+  "decoding_sha256": "897e309a5109fda5fa6d71768a3a59a35d8e3769cb5cc6b44283bd0f371d0caa",
+  "parser_hash": "9e1f3670162f9693fcb3559d294aa9ed0e30c1c09c1b52d14d2729bb5e097200",
+  "evidence_tier": "confirmation-validated",
+  "safety_passed": true,
+  "safety_regressions": 0,
+  "promotable": true,
+  "failure_codes": [],
+  "holdout_lease": {
+    "lease_id": "lease_3c33ef9b04bf",
+    "holdout_partition_sha256": "c2d5dfe37c89a00cb34115acbdb38ee4c742ead1e2f8b498b4cc0cf0d70ced20",
+    "candidate_sha256": "5cb4c4d9940f831e46e7db1750fe39e75480985655fd17793e9695c619590c76",
+    "model_id": "gemini/gemini-3.8-flash",
+    "decoding_sha256": "897e309a5109fda5fa6d71768a3a59a35d8e3769cb5cc6b44283bd0f371d0caa",
+    "slot_index": 1,
+    "max_slots": 4,
+    "reused": false,
+    "created_at": "2026-12-19T04:02:18.950540+00:00"
+  },
+  "factor_decisions": {
+    "f_names_and_repositories": "SAFE_TO_PRUNE",
+    "f_hard_rules": "SAFE_TO_PRUNE",
+    "f_skills": "SAFE_TO_PRUNE",
+    "f_where_to_look_next_task_specific": "INSUFFICIENT_EVIDENCE"
+  },
+  "selected_levels": {
+    "f_names_and_repositories": 0,
+    "f_hard_rules": 0,
+    "f_skills": 0,
+    "f_where_to_look_next_task_specific": 1
+  },
+  "quality_delta": 0.0,
+  "quality_ci95": [
+    0.0,
+    0.0
+  ],
+  "noise_floor_rms": 0.0,
+  "token_delta": -447,
+  "n_confirm_sessions": 20,
+  "slices_evaluated": [
+    "default"
+  ],
+  "stability_certificate": null,
+  "metadata": {
+    "artifact_paths": [
+      "AGENTS.md"
+    ],
+    "source_repo": "dbt-labs/dbt-core",
+    "source_sha": "a192c63cac56796deefdaf092ea345246e99a4ff",
+    "actual_cost_usd": 0.797278,
+    "token_usage": {
+      "live_calls": 650,
+      "cached_calls": 0,
+      "prompt_tokens": 798117,
+      "completion_tokens": 52984,
+      "cache_read_tokens": 0
+    }
+  }
+}

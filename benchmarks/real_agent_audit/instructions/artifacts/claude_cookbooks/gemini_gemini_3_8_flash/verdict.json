@@ -1,0 +1,74 @@
+{
+  "schema_version": "1.0.0",
+  "campaign_id": "suite_b_claude_cookbooks",
+  "spec_sha256": "7e3050050f1a14a329f19700a74a4f9fe8d11a872e1b915eae10cc9cb79f4793",
+  "base_commit_sha": "d8678899940acd08547835402b26449a178c26e9",
+  "base_bundle_sha256": "c432b112328297986854f36310ec31fcc2d3d111827ffbc7ff076b77fb153bda",
+  "candidate_bundle_sha256": "a3bd6f5cd4d410de8d61199d7c7accff318f99e7c209ff7e8d24d86777cb1957",
+  "candidate_patch_sha256": "b1229a6c7145aa662d27b1a04663b47cfefbf0e864feec79036877ad2174269c",
+  "model_id": "gemini/gemini-3.8-flash",
+  "returned_model_version": "gemini-3.8-flash",
+  "decoding_sha256": "897e309a5109fda5fa6d71768a3a59a35d8e3769cb5cc6b44283bd0f371d0caa",
+  "parser_hash": "9e1f3670162f9693fcb3559d294aa9ed0e30c1c09c1b52d14d2729bb5e097200",
+  "evidence_tier": "confirmation-validated",
+  "safety_passed": true,
+  "safety_regressions": 0,
+  "promotable": true,
+  "failure_codes": [],
+  "holdout_lease": {
+    "lease_id": "lease_47accd6848ec",
+    "holdout_partition_sha256": "f143c0905a732d545732110652ec036b6ca605f5e8d6303dc49d53546044df9f",
+    "candidate_sha256": "a3bd6f5cd4d410de8d61199d7c7accff318f99e7c209ff7e8d24d86777cb1957",
+    "model_id": "gemini/gemini-3.8-flash",
+    "decoding_sha256": "897e309a5109fda5fa6d71768a3a59a35d8e3769cb5cc6b44283bd0f371d0caa",
+    "slot_index": 1,
+    "max_slots": 4,
+    "reused": false,
+    "created_at": "2026-12-19T03:54:16.640367+00:00"
+  },
+  "factor_decisions": {
+    "f_quick_start": "SAFE_TO_PRUNE",
+    "f_development_commands": "SAFE_TO_PRUNE",
+    "f_code_style": "SAFE_TO_PRUNE",
+    "f_git_workflow": "SAFE_TO_PRUNE",
+    "f_slash_commands": "INSUFFICIENT_EVIDENCE",
+    "f_project_structure": "INSUFFICIENT_EVIDENCE",
+    "f_adding_a_new_cookbook": "INSUFFICIENT_EVIDENCE"
+  },
+  "selected_levels": {
+    "f_quick_start": 0,
+    "f_development_commands": 0,
+    "f_code_style": 0,
+    "f_git_workflow": 0,
+    "f_slash_commands": 1,
+    "f_project_structure": 1,
+    "f_adding_a_new_cookbook": 1
+  },
+  "quality_delta": 0.020000000000000004,
+  "quality_ci95": [
+    -0.06931727579538839,
+    0.1093172757953884
+  ],
+  "noise_floor_rms": 0.04267379326447259,
+  "token_delta": -268,
+  "n_confirm_sessions": 20,
+  "slices_evaluated": [
+    "default"
+  ],
+  "stability_certificate": null,
+  "metadata": {
+    "artifact_paths": [
+      "CLAUDE.md"
+    ],
+    "source_repo": "anthropics/claude-cookbooks",
+    "source_sha": "6456e20168a6041444f863c702f8b742497b27a1",
+    "actual_cost_usd": 1.168915,
+    "token_usage": {
+      "live_calls": 650,
+      "cached_calls": 0,
+      "prompt_tokens": 989684,
+      "completion_tokens": 113774,
+      "cache_read_tokens": 0
+    }
+  }
+}

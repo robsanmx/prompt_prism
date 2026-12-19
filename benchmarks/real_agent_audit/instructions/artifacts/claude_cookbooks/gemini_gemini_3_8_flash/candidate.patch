@@ -1,0 +1,63 @@
+diff --git a/CLAUDE.md b/CLAUDE.md
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -1,59 +1,6 @@
+ # Claude Cookbooks
+ 
+ A collection of Jupyter notebooks and Python examples for building with the Claude API.
+-
+-## Quick Start
+-
+-```bash
+-# Install dependencies
+-uv sync --all-extras
+-
+-# Install pre-commit hooks
+-uv run pre-commit install
+-
+-# Set up API key
+-cp .env.example .env
+-# Edit .env and add your ANTHROPIC_API_KEY
+-```
+-
+-## Development Commands
+-
+-```bash
+-make format        # Format code with ruff
+-make lint          # Run linting
+-make check         # Run format-check + lint
+-make fix           # Auto-fix issues + format
+-make test          # Run pytest
+-```
+-
+-Or directly with uv:
+-
+-```bash
+-uv run ruff format .           # Format
+-uv run ruff check .            # Lint
+-uv run ruff check --fix .      # Auto-fix
+-uv run pre-commit run --all-files
+-```
+-
+-## Code Style
+-
+-- **Line length:** 100 characters
+-- **Quotes:** Double quotes
+-- **Formatter:** Ruff
+-
+-Notebooks have relaxed rules for mid-file imports (E402), redefinitions (F811), and variable naming (N803, N806).
+-
+-## Git Workflow
+-
+-**Branch naming:** `<username>/<feature-description>`
+-
+-**Commit format (conventional commits):**
+-```
+-feat(scope): add new feature
+-fix(scope): fix bug
+-docs(scope): update documentation
+-style: lint/format
+-```
+ 
+ ## Key Rules
+ 

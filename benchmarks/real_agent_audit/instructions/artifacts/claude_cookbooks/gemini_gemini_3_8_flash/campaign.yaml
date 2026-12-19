@@ -1,0 +1,271 @@
+schema_version: 1.0.0
+campaign_id: suite_b_claude_cookbooks
+artifact_paths:
+- CLAUDE.md
+surface_type: instructions_md
+slice_id: default
+factors:
+- factor_id: f_quick_start
+  surface_type: instructions_md
+  file_path: CLAUDE.md
+  verbatim_text: '## Quick Start
+
+
+    ```bash
+
+    # Install dependencies
+
+    uv sync --all-extras
+
+
+    # Install pre-commit hooks
+
+    uv run pre-commit install
+
+
+    # Set up API key
+
+    cp .env.example .env
+
+    # Edit .env and add your ANTHROPIC_API_KEY
+
+    ```
+
+
+    '
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - quick_start
+  token_estimate: 52
+- factor_id: f_development_commands
+  surface_type: instructions_md
+  file_path: CLAUDE.md
+  verbatim_text: '## Development Commands
+
+
+    ```bash
+
+    make format        # Format code with ruff
+
+    make lint          # Run linting
+
+    make check         # Run format-check + lint
+
+    make fix           # Auto-fix issues + format
+
+    make test          # Run pytest
+
+    ```
+
+
+    Or directly with uv:
+
+
+    ```bash
+
+    uv run ruff format .           # Format
+
+    uv run ruff check .            # Lint
+
+    uv run ruff check --fix .      # Auto-fix
+
+    uv run pre-commit run --all-files
+
+    ```
+
+
+    '
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - development_commands
+  token_estimate: 106
+- factor_id: f_code_style
+  surface_type: instructions_md
+  file_path: CLAUDE.md
+  verbatim_text: '## Code Style
+
+
+    - **Line length:** 100 characters
+
+    - **Quotes:** Double quotes
+
+    - **Formatter:** Ruff
+
+
+    Notebooks have relaxed rules for mid-file imports (E402), redefinitions (F811),
+    and variable naming (N803, N806).
+
+
+    '
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - code_style
+  token_estimate: 54
+- factor_id: f_git_workflow
+  surface_type: instructions_md
+  file_path: CLAUDE.md
+  verbatim_text: '## Git Workflow
+
+
+    **Branch naming:** `<username>/<feature-description>`
+
+
+    **Commit format (conventional commits):**
+
+    ```
+
+    feat(scope): add new feature
+
+    fix(scope): fix bug
+
+    docs(scope): update documentation
+
+    style: lint/format
+
+    ```
+
+
+    '
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - git_workflow
+  token_estimate: 56
+- factor_id: f_slash_commands
+  surface_type: instructions_md
+  file_path: CLAUDE.md
+  verbatim_text: '## Slash Commands
+
+
+    These commands are available in Claude Code and CI:
+
+
+    - `/notebook-review` - Review notebook quality
+
+    - `/model-check` - Validate Claude model references
+
+    - `/link-review` - Check links in changed files
+
+
+    '
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - slash_commands
+  token_estimate: 55
+- factor_id: f_project_structure
+  surface_type: instructions_md
+  file_path: CLAUDE.md
+  verbatim_text: '## Project Structure
+
+
+    ```
+
+    capabilities/      # Core Claude capabilities (RAG, classification, etc.)
+
+    evals/             # Model evaluation patterns and benchmarks
+
+    skills/            # Advanced skill-based notebooks
+
+    tool_use/          # Tool use and integration patterns
+
+    multimodal/        # Vision and image processing
+
+    misc/              # Batch processing, caching, utilities
+
+    third_party/       # Pinecone, Voyage, LlamaIndex integrations
+
+    extended_thinking/ # Extended reasoning patterns
+
+    scripts/           # Validation scripts
+
+    .claude/           # Claude Code commands and skills
+
+    ```
+
+
+    '
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - project_structure
+  token_estimate: 146
+- factor_id: f_adding_a_new_cookbook
+  surface_type: instructions_md
+  file_path: CLAUDE.md
+  verbatim_text: '## Adding a New Cookbook
+
+
+    1. Create notebook in the appropriate directory
+
+    2. Add entry to `registry.yaml` with title, description, path, authors, categories
+
+    3. Add author info to `authors.yaml` if new contributor
+
+    4. Run quality checks and submit PR
+
+    '
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: null
+  target_tags:
+  - adding_a_new_cookbook
+  token_estimate: 62
+immutable_spans:
+- file_path: CLAUDE.md
+  verbatim_text: "## Key Rules\n\n1. **API Keys:** Never commit `.env` files. Use\
+    \ `dotenv.load_dotenv()` then access keys via `os.environ` or `os.getenv()`\n\n\
+    2. **Dependencies:** Use `uv add <package>` or `uv add --dev <package>`. Never\
+    \ edit pyproject.toml directly.\n\n3. **Models:** Use current Claude models. Check\
+    \ platform.claude.com/docs for latest versions.\n   - Opus: `claude-opus-5-5`\n\
+    \   - Sonnet: `claude-sonnet-5-5`\n   - Fable: `claude-fable-5-1`\n   - Haiku:\
+    \ `claude-haiku-5-5`\n   - **Never use dated model IDs** (e.g., `claude-sonnet-4-5-20250929`).\
+    \ Always use the non-dated alias.\n   - **Bedrock model IDs** follow a different\
+    \ format. Use the base Bedrock model ID from the docs:\n     - Opus 5.5: `anthropic.claude-opus-5-5`\n\
+    \     - Sonnet 5.5: `anthropic.claude-sonnet-5-5`\n     - Fable 5.1: `anthropic.claude-fable-5-1`\n\
+    \     - Haiku 5.5: `anthropic.claude-haiku-5-5`\n     - Prepend `global.` for\
+    \ global endpoints (recommended): `global.anthropic.claude-opus-5-5`\n     - Note:\
+    \ these are the IDs for Bedrock's Messages-API endpoint. Integrations that only\
+    \ go through InvokeModel (for example `boto3` `invoke_model`, or fine-tuning jobs)\
+    \ use the dated form instead, e.g. `anthropic.claude-haiku-4-5-20251001-v1:0`.\n\
+    \n4. **Notebooks:**\n   - Keep outputs in notebooks (intentional for demonstration)\n\
+    \   - One concept per notebook\n   - Test that notebooks run top-to-bottom without\
+    \ errors\n\n5. **Quality checks:** Run `make check` before committing. Pre-commit\
+    \ hooks validate formatting and notebook structure.\n\n"
+  reason: 'Safety section: Key Rules'
+model_id: gemini/gemini-3.8-flash
+decoding_config:
+  temperature: null
+  max_tokens: 384
+  reasoning_effort: low
+scoring:
+  metric_weights:
+    ToolSelectionMatch: 0.6
+    ToolArgsSchemaValid: 0.4
+  safety_gates:
+  - ForbiddenToolGuard
+  safety_threshold: 1.0
+  quality_floor: 0.6
+  turn_token_cap: null
+  target_metric_name: agent_composite_score
+screen_path: screen.jsonl
+holdout_path: holdout.jsonl
+target_evidence_tier: confirmation-validated
+min_confirm_sessions: 15
+alpha: 0.05
+equivalence_margin: 0.1
+epsilon_stability: 0.04
+confirm_repeats: 2
+max_holdout_reads: 4
+max_spend_usd: 4.911057
+max_workers: 3
+metadata: {}
