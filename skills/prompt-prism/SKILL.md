@@ -108,7 +108,7 @@ prism agent confirm \
   --cache-db /tmp/prism_audit/cache.db
 ```
 
-Optional confirmation flags: `--holdout <path>`, `--screen <path>`, `--summary <path>`, `--levels-json <path>`, `--client <module:callable>`, `--max-spend-usd <usd>`, `--max-workers <n>`.
+Optional confirmation flags: `--holdout <path>`, `--screen <path>`, `--summary <path>`, `--levels-json '<json>'` (inline JSON object, e.g. `'{"factor_id": 0}'`), `--client <module:callable>`, `--max-spend-usd <usd>`, `--max-workers <n>`.
 
 Verify `verdict.json` + `candidate.patch` offline (zero LLM calls) before presenting the diff for PR review:
 
