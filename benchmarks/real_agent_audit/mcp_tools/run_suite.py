@@ -676,7 +676,11 @@ def _run_one_model(
             "live_calls": screen_tok["live_calls"] + vertex_tok["live_calls"] + confirm_tok["live_calls"],
             "cached_calls": screen_tok["cached_calls"] + vertex_tok["cached_calls"] + confirm_tok["cached_calls"],
         },
-        "out_dir": str(out_dir),
+        "out_dir": (
+            str(out_dir.relative_to(REPO_ROOT))
+            if out_dir.resolve().is_relative_to(REPO_ROOT)
+            else str(out_dir)
+        ),
     }
 
 

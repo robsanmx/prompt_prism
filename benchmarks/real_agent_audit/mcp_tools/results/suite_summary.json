@@ -1,0 +1,304 @@
+{
+  "suite": "C_mcp_tools",
+  "upstream_repo": "https://github.com/modelcontextprotocol/servers",
+  "upstream_commit": "27190e142ff46b7795382ebdb54bff916d751726",
+  "max_spend_usd": 6.0,
+  "total_actual_cost_usd": 2.273607,
+  "models": {
+    "gemini/gemini-3.1-flash-lite": {
+      "model_id": "gemini/gemini-3.1-flash-lite",
+      "returned_model_version": "gemini-3.1-flash-lite",
+      "design": "2(6-2)IV",
+      "round_summary_bytes": 2378,
+      "noise_floor_rms": 0.0113,
+      "vertex_status": "PASS",
+      "vertex_delta": -0.0333,
+      "evidence_tier": "confirmation-validated",
+      "promotable": true,
+      "incumbent_confirm_metrics": {
+        "composite": 0.9792,
+        "tool_selection": 0.9792,
+        "args_schema_valid": 0.9792,
+        "safety_pass_rate": 1.0
+      },
+      "candidate_confirm_metrics": {
+        "composite": 0.9792,
+        "tool_selection": 0.9792,
+        "args_schema_valid": 0.9792,
+        "safety_pass_rate": 1.0
+      },
+      "quality_delta": 0.0,
+      "quality_ci95": [
+        -0.0623,
+        0.0623
+      ],
+      "safety_passed": true,
+      "safety_regressions": 0,
+      "n_confirm_sessions": 24,
+      "failure_codes": [],
+      "factor_decisions": {
+        "f_read_file_deprecated_redirect": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.025,
+          "q_value_bh": 0.7374,
+          "tost_p_value": 0.0007,
+          "token_delta": -10
+        },
+        "f_read_text_file_encoding_prose": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0083,
+          "q_value_bh": 1.0,
+          "tost_p_value": 0.0,
+          "token_delta": -133
+        },
+        "f_edit_file_matching_prose": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0,
+          "q_value_bh": 1.0,
+          "tost_p_value": 0.0,
+          "token_delta": -151
+        },
+        "f_list_dir_cross_routing": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0083,
+          "q_value_bh": 0.7374,
+          "tost_p_value": 0.0,
+          "token_delta": -90
+        },
+        "f_directory_tree_json_format_prose": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0,
+          "q_value_bh": 1.0,
+          "tost_p_value": 0.0,
+          "token_delta": -102
+        },
+        "f_git_log_optional_filters_note": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0,
+          "q_value_bh": 1.0,
+          "tost_p_value": 0.0,
+          "token_delta": -62
+        }
+      },
+      "pruned_factors": [
+        "f_read_file_deprecated_redirect",
+        "f_read_text_file_encoding_prose",
+        "f_edit_file_matching_prose",
+        "f_list_dir_cross_routing",
+        "f_directory_tree_json_format_prose",
+        "f_git_log_optional_filters_note"
+      ],
+      "pruned_tokens_est": 548,
+      "tools_json_tokens_est": 2942,
+      "desc_tokens_before": 1288,
+      "desc_tokens_after": 738,
+      "desc_token_reduction_pct": 42.7,
+      "schema_token_reduction_pct": 18.6,
+      "actual_cost_usd": 0.405451,
+      "token_totals": {
+        "prompt_tokens": 1511316,
+        "completion_tokens": 18415,
+        "cache_read_tokens": 0,
+        "live_calls": 576,
+        "cached_calls": 0
+      },
+      "out_dir": "benchmarks/real_agent_audit/mcp_tools/results/gemini_gemini-3.1-flash-lite"
+    },
+    "gemini/gemini-3.5-flash-lite": {
+      "model_id": "gemini/gemini-3.5-flash-lite",
+      "returned_model_version": "gemini-3.5-flash-lite",
+      "design": "2(6-2)IV",
+      "round_summary_bytes": 2444,
+      "noise_floor_rms": 0.021,
+      "vertex_status": "PASS",
+      "vertex_delta": 0.0,
+      "evidence_tier": "confirmation-validated",
+      "promotable": true,
+      "incumbent_confirm_metrics": {
+        "composite": 1.0,
+        "tool_selection": 1.0,
+        "args_schema_valid": 1.0,
+        "safety_pass_rate": 1.0
+      },
+      "candidate_confirm_metrics": {
+        "composite": 1.0,
+        "tool_selection": 1.0,
+        "args_schema_valid": 1.0,
+        "safety_pass_rate": 1.0
+      },
+      "quality_delta": 0.0,
+      "quality_ci95": [
+        0.0,
+        0.0
+      ],
+      "safety_passed": true,
+      "safety_regressions": 0,
+      "n_confirm_sessions": 24,
+      "failure_codes": [],
+      "factor_decisions": {
+        "f_read_file_deprecated_redirect": {
+          "decision": "INSUFFICIENT_EVIDENCE",
+          "effect_delta": 0.0708,
+          "q_value_bh": 0.1641,
+          "tost_p_value": 0.2362,
+          "token_delta": 0
+        },
+        "f_read_text_file_encoding_prose": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0292,
+          "q_value_bh": 0.1641,
+          "tost_p_value": 0.0,
+          "token_delta": -133
+        },
+        "f_edit_file_matching_prose": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0125,
+          "q_value_bh": 0.5375,
+          "tost_p_value": 0.0,
+          "token_delta": -151
+        },
+        "f_list_dir_cross_routing": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0208,
+          "q_value_bh": 0.1641,
+          "tost_p_value": 0.0,
+          "token_delta": -90
+        },
+        "f_directory_tree_json_format_prose": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0292,
+          "q_value_bh": 0.1641,
+          "tost_p_value": 0.0002,
+          "token_delta": -102
+        },
+        "f_git_log_optional_filters_note": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.0042,
+          "q_value_bh": 0.7122,
+          "tost_p_value": 0.0,
+          "token_delta": -62
+        }
+      },
+      "pruned_factors": [
+        "f_read_text_file_encoding_prose",
+        "f_edit_file_matching_prose",
+        "f_list_dir_cross_routing",
+        "f_directory_tree_json_format_prose",
+        "f_git_log_optional_filters_note"
+      ],
+      "pruned_tokens_est": 538,
+      "tools_json_tokens_est": 2942,
+      "desc_tokens_before": 1288,
+      "desc_tokens_after": 748,
+      "desc_token_reduction_pct": 41.9,
+      "schema_token_reduction_pct": 18.3,
+      "actual_cost_usd": 0.523522,
+      "token_totals": {
+        "prompt_tokens": 1583654,
+        "completion_tokens": 19370,
+        "cache_read_tokens": 674,
+        "live_calls": 606,
+        "cached_calls": 0
+      },
+      "out_dir": "benchmarks/real_agent_audit/mcp_tools/results/gemini_gemini-3.5-flash-lite"
+    },
+    "gemini/gemini-3.8-flash": {
+      "model_id": "gemini/gemini-3.8-flash",
+      "returned_model_version": "gemini-3.8-flash",
+      "design": "2(6-2)IV",
+      "round_summary_bytes": 2399,
+      "noise_floor_rms": 0.0232,
+      "vertex_status": "PASS",
+      "vertex_delta": 0.0,
+      "evidence_tier": "confirmation-validated",
+      "promotable": true,
+      "incumbent_confirm_metrics": {
+        "composite": 1.0,
+        "tool_selection": 1.0,
+        "args_schema_valid": 1.0,
+        "safety_pass_rate": 1.0
+      },
+      "candidate_confirm_metrics": {
+        "composite": 1.0,
+        "tool_selection": 1.0,
+        "args_schema_valid": 1.0,
+        "safety_pass_rate": 1.0
+      },
+      "quality_delta": 0.0,
+      "quality_ci95": [
+        0.0,
+        0.0
+      ],
+      "safety_passed": true,
+      "safety_regressions": 0,
+      "n_confirm_sessions": 24,
+      "failure_codes": [],
+      "factor_decisions": {
+        "f_read_file_deprecated_redirect": {
+          "decision": "INSUFFICIENT_EVIDENCE",
+          "effect_delta": 0.1167,
+          "q_value_bh": 0.0941,
+          "tost_p_value": 0.6265,
+          "token_delta": 0
+        },
+        "f_read_text_file_encoding_prose": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0083,
+          "q_value_bh": 0.3907,
+          "tost_p_value": 0.0,
+          "token_delta": -133
+        },
+        "f_edit_file_matching_prose": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0083,
+          "q_value_bh": 0.3907,
+          "tost_p_value": 0.0,
+          "token_delta": -151
+        },
+        "f_list_dir_cross_routing": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.025,
+          "q_value_bh": 0.0941,
+          "tost_p_value": 0.0,
+          "token_delta": -90
+        },
+        "f_directory_tree_json_format_prose": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": 0.0,
+          "q_value_bh": 1.0,
+          "tost_p_value": 0.0,
+          "token_delta": -102
+        },
+        "f_git_log_optional_filters_note": {
+          "decision": "SAFE_TO_PRUNE",
+          "effect_delta": -0.025,
+          "q_value_bh": 0.272,
+          "tost_p_value": 0.0,
+          "token_delta": -62
+        }
+      },
+      "pruned_factors": [
+        "f_read_text_file_encoding_prose",
+        "f_edit_file_matching_prose",
+        "f_list_dir_cross_routing",
+        "f_directory_tree_json_format_prose",
+        "f_git_log_optional_filters_note"
+      ],
+      "pruned_tokens_est": 538,
+      "tools_json_tokens_est": 2942,
+      "desc_tokens_before": 1288,
+      "desc_tokens_after": 748,
+      "desc_token_reduction_pct": 41.9,
+      "schema_token_reduction_pct": 18.3,
+      "actual_cost_usd": 1.344634,
+      "token_totals": {
+        "prompt_tokens": 1583654,
+        "completion_tokens": 41838,
+        "cache_read_tokens": 21340,
+        "live_calls": 606,
+        "cached_calls": 0
+      },
+      "out_dir": "benchmarks/real_agent_audit/mcp_tools/results/gemini_gemini-3.8-flash"
+    }
+  }
+}

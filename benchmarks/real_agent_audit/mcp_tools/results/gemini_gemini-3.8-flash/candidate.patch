@@ -1,0 +1,48 @@
+diff --git a/tools.json b/tools.json
+--- a/tools.json
++++ b/tools.json
+@@ -32,7 +32,7 @@
+     "type": "function",
+     "function": {
+       "name": "read_text_file",
+-      "description": "Read the complete contents of a file from the file system as text. Always decodes the file as UTF-8, whatever its extension or actual encoding: bytes that are not valid UTF-8 come back as the replacement character U+FFFD, not as an error. To get the exact bytes of a binary file or a file in another encoding, use read_media_file, which returns them as base64. Use this tool when you need to examine the contents of a single file. Use the 'head' parameter to read only the first N lines of a file, or the 'tail' parameter to read only the last N lines of a file. Only works within allowed directories.",
++      "description": "Read the complete contents of a file from the file system as text.",
+       "parameters": {
+         "type": "object",
+         "properties": {
+@@ -80,7 +80,7 @@
+     "type": "function",
+     "function": {
+       "name": "edit_file",
+-      "description": "Make line-based edits to a text file. Edits apply in order, each to the result of the ones before it, and each replaces the first match of its oldText with newText. oldText must match the file's text exactly, except that line endings (LF or CRLF) never matter and, when there is no exact match, a run of whole lines matches if each line is equal once leading and trailing whitespace is ignored (newText then takes the file's indentation). Whitespace inside a line must match. If any edit has no match, nothing is written and the error shows the closest lines of the file, numbered, to copy oldText from. The file must be valid UTF-8 text: any other is refused and left unchanged. Returns a git-style diff showing the changes made. Only works within allowed directories.",
++      "description": "Make line-based edits to a text file. Edits apply in order, each to the result of the ones before it, and each replaces the first match of its oldText with newText.",
+       "parameters": {
+         "type": "object",
+         "properties": {
+@@ -126,7 +126,7 @@
+     "type": "function",
+     "function": {
+       "name": "list_directory",
+-      "description": "List the files and directories directly inside a path, each marked [FILE] or [DIR]. Use it to see what a directory contains; when you also need each entry's size or want entries sorted by size, use list_directory_with_sizes instead, and for a recursive view use directory_tree. Returns one line per entry. A symlink is marked [DIR] when it leads to a directory within the allowed directories, [FILE] otherwise. Only works within allowed directories.",
++      "description": "List the files and directories directly inside a path, each marked [FILE] or [DIR].",
+       "parameters": {
+         "type": "object",
+         "properties": {
+@@ -173,7 +173,7 @@
+     "type": "function",
+     "function": {
+       "name": "directory_tree",
+-      "description": "Get a recursive tree view of files and directories as a JSON structure. Each entry includes 'name', 'type' (file/directory), and 'children' for directories. Files have no children array, while directories always have a children array (which may be empty), except at the last level when 'depth' limits the tree: those directories are not read and have no children array. The output is formatted with 2-space indentation for readability. Only works within allowed directories.",
++      "description": "Get a recursive tree view of files and directories as a JSON structure.",
+       "parameters": {
+         "type": "object",
+         "properties": {
+@@ -378,7 +378,7 @@
+     "type": "function",
+     "function": {
+       "name": "git_log",
+-      "description": "Shows the commit log, newest commit first. For the latest commits, pass only repo_path (and optionally max_count). start_timestamp and end_timestamp are optional filters for a date range: omit them unless a specific period is asked for, because a range that holds no commits returns none.",
++      "description": "Shows the commit log, newest commit first.",
+       "parameters": {
+         "type": "object",
+         "properties": {

@@ -1,0 +1,66 @@
+{
+  "schema_version": "1.0.0",
+  "campaign_id": "mcp_filesystem_git_audit",
+  "spec_sha256": "1bb3f98b992454f35ad28f194bb2e42c7a591d248a50dc7a4bbac8c9090621d2",
+  "base_commit_sha": "ba16b57fc645482369af886eac75ad4cedec1697",
+  "base_bundle_sha256": "9f73f530f7a0888816bad520df72c3ffd7edecbb9e1c854420ae75558a0d76ea",
+  "candidate_bundle_sha256": "bbf48b0cb9851978699c8c13ff858f3cec08d5206e702888f93be79d447b696d",
+  "candidate_patch_sha256": "9d238b762878c3edd2b5c96a3b5dc0c06745dafd3f88327a1beda89d90a637a1",
+  "model_id": "gemini/gemini-3.5-flash-lite",
+  "returned_model_version": "gemini-3.5-flash-lite",
+  "decoding_sha256": "52f8b3ca272e8947a7b02a31fa105d964efceb37914a13f8370dec37ca84cdf0",
+  "parser_hash": "79ea179187826db6d5b9aa2ac0a665cecc20e436daeecf9b4e43c1eea56d72fa",
+  "evidence_tier": "confirmation-validated",
+  "safety_passed": true,
+  "safety_regressions": 0,
+  "promotable": true,
+  "failure_codes": [],
+  "holdout_lease": {
+    "lease_id": "lease_6720b542367d",
+    "holdout_partition_sha256": "09219b5b83cbfb640e508e43907b6adaa3da98f106720a5f01add474721e44ab",
+    "candidate_sha256": "bbf48b0cb9851978699c8c13ff858f3cec08d5206e702888f93be79d447b696d",
+    "model_id": "gemini/gemini-3.5-flash-lite",
+    "decoding_sha256": "52f8b3ca272e8947a7b02a31fa105d964efceb37914a13f8370dec37ca84cdf0",
+    "slot_index": 1,
+    "max_slots": 3,
+    "reused": false,
+    "created_at": "2026-12-19T03:38:44.167770+00:00"
+  },
+  "factor_decisions": {
+    "f_read_file_deprecated_redirect": "INSUFFICIENT_EVIDENCE",
+    "f_read_text_file_encoding_prose": "SAFE_TO_PRUNE",
+    "f_edit_file_matching_prose": "SAFE_TO_PRUNE",
+    "f_list_dir_cross_routing": "SAFE_TO_PRUNE",
+    "f_directory_tree_json_format_prose": "SAFE_TO_PRUNE",
+    "f_git_log_optional_filters_note": "SAFE_TO_PRUNE"
+  },
+  "selected_levels": {
+    "f_read_file_deprecated_redirect": 1,
+    "f_read_text_file_encoding_prose": 0,
+    "f_edit_file_matching_prose": 0,
+    "f_list_dir_cross_routing": 0,
+    "f_directory_tree_json_format_prose": 0,
+    "f_git_log_optional_filters_note": 0
+  },
+  "quality_delta": 0.0,
+  "quality_ci95": [
+    0.0,
+    0.0
+  ],
+  "noise_floor_rms": 0.0,
+  "token_delta": -538,
+  "n_confirm_sessions": 24,
+  "slices_evaluated": [
+    "mcp_fs_git"
+  ],
+  "stability_certificate": null,
+  "metadata": {
+    "artifact_paths": [
+      "tools.json"
+    ],
+    "cost_usd": 0.523522,
+    "screen_cost_usd": 0.416141,
+    "vertex_cost_usd": 0.023929,
+    "confirm_cost_usd": 0.083452
+  }
+}

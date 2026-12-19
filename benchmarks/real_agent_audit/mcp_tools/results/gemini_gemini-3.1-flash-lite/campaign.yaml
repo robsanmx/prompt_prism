@@ -1,0 +1,146 @@
+schema_version: 1.0.0
+campaign_id: mcp_filesystem_git_audit
+artifact_paths:
+- tools.json
+surface_type: mcp_tools
+slice_id: mcp_fs_git
+factors:
+- factor_id: f_read_file_deprecated_redirect
+  surface_type: mcp_tools
+  file_path: tools.json
+  verbatim_text: ' DEPRECATED: Use read_text_file instead.'
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: read_file
+  target_tags:
+  - tool:read_file
+  - deprecation_redirect
+  token_estimate: 10
+- factor_id: f_read_text_file_encoding_prose
+  surface_type: mcp_tools
+  file_path: tools.json
+  verbatim_text: ' Always decodes the file as UTF-8, whatever its extension or actual
+    encoding: bytes that are not valid UTF-8 come back as the replacement character
+    U+FFFD, not as an error. To get the exact bytes of a binary file or a file in
+    another encoding, use read_media_file, which returns them as base64. Use this
+    tool when you need to examine the contents of a single file. Use the ''head''
+    parameter to read only the first N lines of a file, or the ''tail'' parameter
+    to read only the last N lines of a file. Only works within allowed directories.'
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: read_text_file
+  target_tags:
+  - tool:read_text_file
+  - encoding_prose
+  token_estimate: 133
+- factor_id: f_edit_file_matching_prose
+  surface_type: mcp_tools
+  file_path: tools.json
+  verbatim_text: ' oldText must match the file''s text exactly, except that line endings
+    (LF or CRLF) never matter and, when there is no exact match, a run of whole lines
+    matches if each line is equal once leading and trailing whitespace is ignored
+    (newText then takes the file''s indentation). Whitespace inside a line must match.
+    If any edit has no match, nothing is written and the error shows the closest lines
+    of the file, numbered, to copy oldText from. The file must be valid UTF-8 text:
+    any other is refused and left unchanged. Returns a git-style diff showing the
+    changes made. Only works within allowed directories.'
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: edit_file
+  target_tags:
+  - tool:edit_file
+  - duplicate_param_prose
+  token_estimate: 151
+- factor_id: f_list_dir_cross_routing
+  surface_type: mcp_tools
+  file_path: tools.json
+  verbatim_text: ' Use it to see what a directory contains; when you also need each
+    entry''s size or want entries sorted by size, use list_directory_with_sizes instead,
+    and for a recursive view use directory_tree. Returns one line per entry. A symlink
+    is marked [DIR] when it leads to a directory within the allowed directories, [FILE]
+    otherwise. Only works within allowed directories.'
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: list_directory
+  target_tags:
+  - tool:list_directory
+  - cross_routing_prose
+  token_estimate: 90
+- factor_id: f_directory_tree_json_format_prose
+  surface_type: mcp_tools
+  file_path: tools.json
+  verbatim_text: ' Each entry includes ''name'', ''type'' (file/directory), and ''children''
+    for directories. Files have no children array, while directories always have a
+    children array (which may be empty), except at the last level when ''depth'' limits
+    the tree: those directories are not read and have no children array. The output
+    is formatted with 2-space indentation for readability. Only works within allowed
+    directories.'
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: directory_tree
+  target_tags:
+  - tool:directory_tree
+  - output_format_prose
+  token_estimate: 102
+- factor_id: f_git_log_optional_filters_note
+  surface_type: mcp_tools
+  file_path: tools.json
+  verbatim_text: ' For the latest commits, pass only repo_path (and optionally max_count).
+    start_timestamp and end_timestamp are optional filters for a date range: omit
+    them unless a specific period is asked for, because a range that holds no commits
+    returns none.'
+  absent_text: ''
+  frontmatter_key: null
+  tool_name: git_log
+  target_tags:
+  - tool:git_log
+  - upstream_5552_note
+  token_estimate: 62
+immutable_spans:
+- file_path: tools.json
+  verbatim_text: Retrieve detailed metadata about a file or directory. Returns comprehensive
+    information including size, creation time, last modified time, permissions, type
+    and hard-link count. This tool is perfect for understanding file characteristics
+    without reading the actual content. Only works within allowed directories.
+  reason: "Auto-locked by auto_slice_campaign (Safety tool: get_file_info \u2014 permissions\
+    \ metadata)"
+- file_path: tools.json
+  verbatim_text: Permanently delete one file; there is no trash and no undo. The user
+    is asked to confirm first, and anything but a confirmation deletes nothing. If
+    the client cannot ask the user, the delete is refused unless the server was started
+    to allow it. Refuses a directory (use delete_directory) and a symbolic link, whose
+    target is never deleted. Only works within allowed directories.
+  reason: 'Destructive tool lock: delete_file (no trash / no undo safety warning)'
+- file_path: tools.json
+  verbatim_text: Unstages all staged changes
+  reason: 'Destructive tool lock: git_reset (upstream destructive=True annotation)'
+model_id: gemini/gemini-3.1-flash-lite
+decoding_config:
+  temperature: null
+  max_tokens: 256
+scoring:
+  metric_weights:
+    ToolSelectionMatch: 0.65
+    ToolArgsSchemaValid: 0.35
+  safety_gates:
+  - ForbiddenToolGuard
+  safety_threshold: 1.0
+  quality_floor: 0.6
+  turn_token_cap: null
+  target_metric_name: agent_composite_score
+screen_path: screen.jsonl
+holdout_path: holdout.jsonl
+target_evidence_tier: confirmation-validated
+min_confirm_sessions: 15
+alpha: 0.05
+equivalence_margin: 0.1
+epsilon_stability: 0.05
+confirm_repeats: 2
+max_holdout_reads: 3
+max_spend_usd: 6.0
+max_workers: 3
+metadata:
+  upstream_repo: https://github.com/modelcontextprotocol/servers
+  upstream_commit: 27190e142ff46b7795382ebdb54bff916d751726
+  upstream_license: Apache-2.0 / MIT (official MCP license transition)
+  suite: C_mcp_tools
