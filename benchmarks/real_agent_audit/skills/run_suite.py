@@ -85,12 +85,10 @@ from prompt_prism.runner.cache import ResponseCache
 from prompt_prism.runner.client import LiteLLMClient
 
 ALL_SKILLS: Tuple[str, ...] = ("webapp_testing", "verification_before_completion")
-DEFAULT_DRY_RUN_MODELS: Tuple[str, ...] = (
+DEFAULT_LIVE_MODELS: Tuple[str, ...] = (
     "gemini/gemini-3.1-flash-lite",
     "gemini/gemini-3.5-flash-lite",
     "gemini/gemini-3.8-flash",
-    "anthropic/claude-haiku-4-5-20251001",
-    "anthropic/claude-sonnet-4-6",
 )
 
 # Verified USD pricing per 1M (input, output) tokens
@@ -134,9 +132,9 @@ def _resolve_suite_pricing(model_id: str) -> Tuple[float, float]:
 def _decoding_for_model(model_id: str) -> Dict[str, Any]:
     norm = model_id.strip().lower()
     if "gemini-3.8" in norm or "gemini-2.5-pro" in norm:
-        return {"max_tokens": 256, "reasoning_effort": "low"}
-    if "gemini-3.5" in norm:
-        return {"max_tokens": 256}
+        return {"temperature": None, "reasoning_effort": "low", "max_tokens": 384}
+    if "gemini-3" in norm or "gemini-2.5-flash" in norm:
+        return {"temperature": None, "max_tokens": 256}
     return {"temperature": 0.0, "max_tokens": 256}
 
 
@@ -637,14 +635,12 @@ def _execute_single_audit(
             dec = dict(campaign.decoding_config)
             temp = dec.pop("temperature", None)
             max_tok = dec.pop("max_tokens", dec.pop("max_output_tokens", 256))
-            client_kw: Dict[str, Any] = {
-                "model": campaign.model_id,
-                "max_tokens": int(max_tok) if max_tok is not None else 256,
-                "extra_kwargs": dec,
-            }
-            if temp is not None:
-                client_kw["temperature"] = float(temp)
-            eff_client = LiteLLMClient(**client_kw)
+            eff_client = LiteLLMClient(
+                model=campaign.model_id,
+                temperature=None if temp is None else float(temp),
+                max_tokens=int(max_tok) if max_tok is not None else 256,
+                extra_kwargs=dec,
+            )
 
         run_spend = 0.0
         total_cells = 0
@@ -692,6 +688,7 @@ def _execute_single_audit(
                 cache=cache, repo_root=REPO_ROOT, arm_payload_builder=builder,
                 max_spend_usd=rem, pricing_override=pricing,
                 enforce_cost_gate=True, max_workers=max_workers,
+                retry_limit=4, retry_base_delay=0.5, retry_max_delay=15.0,
             )
             _account(triage_res, "triage")
             triage = triage_incumbent_flakiness(triage_res.cells, screen_cps, campaign.scoring)
@@ -705,6 +702,7 @@ def _execute_single_audit(
                 cache=cache, repo_root=REPO_ROOT, arm_payload_builder=builder,
                 max_spend_usd=rem, pricing_override=pricing,
                 enforce_cost_gate=True, max_workers=max_workers,
+                retry_limit=4, retry_base_delay=0.5, retry_max_delay=15.0,
             )
             _account(screen_res, "screen")
             attribution = run_screening_attribution(
@@ -728,6 +726,7 @@ def _execute_single_audit(
                     cache=cache, repo_root=REPO_ROOT, arm_payload_builder=builder,
                     max_spend_usd=rem, pricing_override=pricing,
                     enforce_cost_gate=True, max_workers=max_workers,
+                    retry_limit=4, retry_base_delay=0.5, retry_max_delay=15.0,
                 )
                 _account(vertex_res, "vertex")
                 vertex = check_synthesized_vertex(
@@ -787,6 +786,7 @@ def _execute_single_audit(
                 arm_payload_builder=builder, max_spend_usd=rem,
                 pricing_override=pricing, enforce_cost_gate=True,
                 max_workers=max_workers,
+                retry_limit=4, retry_base_delay=0.5, retry_max_delay=15.0,
             )
             _account(confirm_res, "confirm")
 
@@ -827,11 +827,13 @@ def _execute_single_audit(
             cand_scores = _group_scores_by_checkpoint(cand_hld, cp_map, campaign.scoring, None)
             inc_mean = sum(v[0] for v in inc_scores.values()) / max(1, len(inc_scores))
             cand_mean = sum(v[0] for v in cand_scores.values()) / max(1, len(cand_scores))
-
-            cache.close()
-            cache_entries = export_sanitized_cache(sqlite_path, out_dir / "response_cache.json")
         finally:
             cache.close()
+            cache_entries = (
+                export_sanitized_cache(sqlite_path, out_dir / "response_cache.json")
+                if not cache_only
+                else 0
+            )
 
     base_tokens_est = max(1, (len(base_files[campaign.artifact_paths[0]].strip()) + 3) // 4)
     pruned_factors = [
@@ -1086,15 +1088,25 @@ def run_live_suite(
     max_spend_usd: float,
     *,
     replay_from_cache: bool = False,
-    max_workers: int = 4,
+    max_workers: int = 3,
     n_sign_flip: int = 500,
+    env_file: Optional[str] = None,
 ) -> Dict[str, Any]:
     if not replay_from_cache:
         from dotenv import load_dotenv
 
-        env_path = REPO_ROOT / ".env"
-        if env_path.is_file():
-            load_dotenv(env_path, override=False)
+        candidates = (
+            [Path(env_file)]
+            if env_file
+            else [
+                REPO_ROOT / ".env",
+                Path("/Users/roberto/proyectods/prompt_prism/.env"),
+            ]
+        )
+        for env_path in candidates:
+            if env_path.is_file():
+                load_dotenv(env_path, override=False)
+                break
 
     results_dir.mkdir(parents=True, exist_ok=True)
     results_json_path = results_dir / "results.json"
@@ -1104,12 +1116,13 @@ def run_live_suite(
         for item in prev.get("runs", []):
             existing_runs[(item["skill"], item["model_id"])] = item
 
-    cumulative_spend = 0.0
+    cumulative_spend = sum(float(r.get("actual_cost_usd", 0.0)) for r in existing_runs.values())
     for model_id in models:
         slug = _model_slug(model_id)
         for skill_slug in skills:
             run_dir = results_dir / skill_slug / slug
             cache_json = run_dir / "response_cache.json"
+            prev_cost = float(existing_runs.get((skill_slug, model_id), {}).get("actual_cost_usd", 0.0))
             res = _execute_single_audit(
                 skill_slug=skill_slug,
                 model_id=model_id,
@@ -1125,6 +1138,10 @@ def run_live_suite(
                 seed=42,
             )
             cumulative_spend += float(res["actual_cost_usd"])
+            if replay_from_cache and prev_cost > 0.0 and float(res["actual_cost_usd"]) == 0.0:
+                res["recorded_live_cost_usd"] = prev_cost
+            else:
+                res["actual_cost_usd"] = round(prev_cost + float(res["actual_cost_usd"]), 6)
             existing_runs[(skill_slug, model_id)] = res
             print(
                 f"[suite-a] {skill_slug} @ {model_id}: tier={res['evidence_tier']}, "
@@ -1133,6 +1150,18 @@ def run_live_suite(
                 f"actual_usd=${res['actual_cost_usd']:.4f} (cum=${cumulative_spend:.4f}/{max_spend_usd:.2f})",
                 file=sys.stderr,
             )
+            # Persist incrementally after each run so results.json stays crash-safe
+            all_runs = [existing_runs[k] for k in sorted(existing_runs)]
+            total_actual_usd = round(sum(float(r["actual_cost_usd"]) for r in all_runs), 6)
+            consolidated = {
+                "schema_version": "1.0.0",
+                "suite": "A_skills",
+                "max_spend_usd": max_spend_usd,
+                "total_actual_cost_usd": total_actual_usd,
+                "within_budget": total_actual_usd <= max_spend_usd,
+                "runs": all_runs,
+            }
+            results_json_path.write_text(json.dumps(consolidated, indent=2) + "\n", encoding="utf-8")
 
     all_runs = [existing_runs[k] for k in sorted(existing_runs)]
     total_actual_usd = round(sum(float(r["actual_cost_usd"]) for r in all_runs), 6)
@@ -1160,9 +1189,10 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--replay-from-cache", action="store_true", help="$0 offline replay from committed response_cache.json")
     mode.add_argument("--offline-verify", action="store_true", help="$0 offline CI gate verification (API keys stripped)")
     p.add_argument("--skills", nargs="+", choices=ALL_SKILLS, default=list(ALL_SKILLS))
-    p.add_argument("--models", nargs="+", default=list(DEFAULT_DRY_RUN_MODELS))
+    p.add_argument("--models", nargs="+", default=list(DEFAULT_LIVE_MODELS))
     p.add_argument("--max-spend-usd", type=float, default=6.0)
-    p.add_argument("--max-workers", type=int, default=4)
+    p.add_argument("--max-workers", type=int, default=3)
+    p.add_argument("--env-file", type=str, default=None)
     p.add_argument("--results-dir", type=str, default=str(SUITE_DIR / "results"))
     return p
 
@@ -1183,6 +1213,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             args.max_spend_usd,
             replay_from_cache=bool(args.replay_from_cache),
             max_workers=int(args.max_workers),
+            env_file=args.env_file,
         )
 
 
