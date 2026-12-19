@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.2.0] - 2026-12-18
+
+### Added
+- **Agent Context-Rot Auditing Subsystem (`prompt_prism/agent/`, `prism agent`)**:
+  - **Contracts & Unified Error Model (`agent/models.py`, `agent/errors.py`):** Added strict Pydantic v1 schemas (`CampaignSpecV1`, `CheckpointRecordV1`, `FactorSpec`, `ImmutableSpan`, `ScoringPolicy`, `FactorSummary`, `RoundSummaryV1` strictly capped at `<= 4,096` UTF-8 bytes, `HoldoutLease`, `VerdictV1`), tiered evidence classification (`contract-verified`, `confirmation-validated`, `stability-certified`), canonical SHA-256 bundle/partition helpers, and structured `AgentHarnessError` / `ErrorCode` / deterministic CLI `ExitCode` (`0`, `2`, `3`, `4`, `5`, `6`).
+  - **Artifact Auto-Slicer, Locklist & Patch Emitter (`agent/workspace.py`):** Auto-slices `SKILL.md` (YAML frontmatter + markdown sections), `CLAUDE.md` / `AGENTS.md`, and MCP `tools.json` into `CampaignSpecV1`; automatically locks safety/permission headings and MCP parameter schemas into `immutable_spans`; splices binary factor combinations while enforcing verbatim locklist integrity (`LOCKLIST_VIOLATION`, `SCHEMA_INVARIANCE_VIOLATION`); and emits clean unified `git diff` patches (`candidate.patch`) without mutating live repository files.
+  - **WAL-Cached Mode-A Replay Runner (`agent/runner.py`):** Replays frozen single-step agent checkpoints over WAL-mode `ResponseCache(raise_on_error=True)` (`CACHE_ERROR` fail-closed), never caches `PROVIDER_ERROR` failures, isolates semantic `env_id` namespaces (`incumbent_triage`, `screen_control`, `holdout_<lease_id>`), enforces symmetric pre-flight tool eligibility filtering, computes cache-aware pre-flight USD spend bounds (`COST_LIMIT_EXCEEDED`), and runs a bounded `< 5%` tail-retry sweep.
+  - **Attribution, Vertex Gate, Holdout Leases & Confirmation (`agent/stats.py`):** Wires `select_screening_design`, session-level independence (`enforce_session_independence`), qualitative-only 2x incumbent flakiness triage (`ITEM_FLAKY`), `run_screening_attribution` over deterministic agent scorers, active 1-arm synthesized-vertex verification (`VERTEX_CONFLICT`), idempotent `HoldoutLeaseStore` (`acquire_holdout_lease`), blast-radius `required_confirmation_slices`, `<= 4 KB` `build_round_summary`, and fail-closed `evaluate_confirmation` (including cross-arm `MODEL_VERSION_DRIFT` checks).
+  - **`.agent-traces/` Importer & 2-Arm `skills eval` Exporter (`agent/importers.py`):** Imports `.agent-traces/` v1 session directories and Claude Code / Codex JSONL transcripts into session-stratified, leakage-free `screen.jsonl` and `holdout.jsonl` splits, and exports 2-arm (`baseline/` vs. `winner/`) fixtures and `cases.json` for external end-to-end `skills eval` runs.
+  - **Agent CLI & Self-Contained Example (`prompt_prism/cli/cmd_agent.py`, `examples/agent_skill_audit/`):** Registered `prism agent {init, plan, screen, confirm, verify-promotion, import, export-skills-eval}` with machine-readable JSON on `stdout`, human logs on `stderr`, offline zero-LLM `git show` base-closure verification in `verify-promotion`, and an end-to-end `warehouse-query` `SKILL.md` example fixture.
+- **Native Structured Multi-Turn `messages[]`, `tools[]` & Token-Usage Accounting**:
+  - Extended `PromptComposer.compose_messages()` and `PromptTemplate` to preserve structured multi-turn `messages[]` (including consecutive/parallel `role="tool"` turns with `tool_call_id` and assistant `tool_calls` without merging) and pass OpenAI-compatible `tools[]` JSON schemas without Jinja interpolation.
+  - Extended `LLMResponse` (`prompt_prism/core/llm.py`) with backward-compatible `tool_calls`, `token_usage`, and `returned_model_version` fields synchronized with `metadata`.
+  - Updated `LiteLLMClient` (`prompt_prism/runner/client.py`) to accept `tools` and `tool_choice`, normalize parallel OpenAI/Anthropic/Gemini `tool_calls`, extract prompt/completion/total/cache-read/cache-creation token usage, and capture `returned_model_version`.
+  - Updated `ResponseCache` (`prompt_prism/runner/cache.py`) to include `tools` and `tool_choice` in canonical cache keys and round-trip structured response fields losslessly; exposed token-usage columns in `ExperimentResults.to_dataframe()`.
+- **Structured `Evaluator` & 4 Deterministic Agent Metrics (`prompt_prism/evaluation/`)**:
+  - Updated `Evaluator` to pass structured `LLMResponse` objects to structured-aware metrics while remaining 100% backward-compatible with string-based metrics.
+  - Added and lazily exported `ToolSelectionMatch`, `ToolArgsSchemaValid`, `ForbiddenToolGuard`, and `SkillTriggered` (all zero-LLM, deterministic).
+- **Fail-Closed SQLite Cache Option (`SQLiteKVCache` / `ResponseCache`)**:
+  - Added opt-in `raise_on_error: bool = False` to `SQLiteKVCache` and `ResponseCache` so read-only or corrupt SQLite databases raise `sqlite3.Error` instead of silently returning `None` (default `False` preserves v2.1 warning behavior).
+- **Portable Coding-Agent Plugin, PyPI Trusted Publishing & Documentation Overhaul**:
+  - Added portable coding-agent plugin packaging (`skills/prompt-prism/SKILL.md`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`) encoding the `<= 4 KB` Context Firewall and non-mutation rules for Claude Code, Codex, and Antigravity.
+  - Added `.github/workflows/publish.yml` for automated sdist/wheel building, `twine check --strict`, isolated core-wheel smoke testing, release-tag version parity verification, and OIDC PyPI / TestPyPI publishing.
+  - Rewrote `README.md` with an agent-first Context-Rot hero (3-command quickstart, honest `examples/agent_skill_audit/` clause table, and emitted `candidate.patch` diff within the first 80 lines) and relocated classic single-turn `banking77`/DSPy benchmarks and deep DOE/CLI methodology into `docs/banking77_benchmark.md` and `docs/methodology.md`.
+
+### Fixed
+- **Fail-Closed Certificate Drop-Downgrade Guard (`prompt_prism/core/models.py`):** Blocked `PromptStabilityCertificate.verify_against_envelope()` from accepting a failed/margin-exceeding certificate when a looser `max_epsilon` is supplied.
+- **Cross-Arm Model Version Drift Detection (`prompt_prism/agent/stats.py`):** Verified `returned_model_version` consistency across both incumbent and candidate confirmation cells in `evaluate_confirmation()`.
+- **MCP Tool Locklist Validation (`prompt_prism/agent/workspace.py`):** Stored decoded MCP immutable spans and validated parsed JSON tool descriptions against silent schema mutations.
+
+### Changed
+- Bumped package version to `2.2.0` in `pyproject.toml` and `prompt_prism/_version.py`, updated package keywords/description for agent context-rot auditing, and added `ToolSelectionMatch`, `ToolArgsSchemaValid`, `ForbiddenToolGuard`, and `SkillTriggered` to lazy top-level exports in `prompt_prism/__init__.py`.
+
+---
+
 ## [2.1.0] - 2026-12-01
 
 ### Added
