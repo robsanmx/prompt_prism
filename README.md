@@ -32,11 +32,11 @@ prism agent confirm --campaign audit/campaign.yaml --repo examples/agent_skill_a
 
 ### Live Open-Source Agent Benchmarks (Gemini 3.1 / 3.5 / 3.8)
 
-Audited verbatim across **5 real open-source targets** (`15` live runs, `8,896` live calls, **`$7.91` suite spend / `$7.92` total**; full evidence in [`benchmarks/real_agent_audit/REPORT.md`](benchmarks/real_agent_audit/REPORT.md), verified offline with zero API keys in `< 15s` via `python benchmarks/real_agent_audit/verify_all.py`):
+Audited verbatim across **5 real open-source targets** (`15` live runs — `11/15` promoted + `4/15` fail-closed blocked, `8,896` live calls, **`$7.91` suite spend / `$7.92` total**; full evidence in [`benchmarks/real_agent_audit/REPORT.md`](benchmarks/real_agent_audit/REPORT.md), verified offline with zero API keys in `< 15s` via `python benchmarks/real_agent_audit/verify_all.py`):
 
 | Upstream Target | Surface & Model | Holdout Score (`Δ`) | Tokens Pruned | Key Discovery & Fail-Closed Gate |
 |:---|:---|:---:|:---:|:---|
-| [`anthropics/skills`](benchmarks/real_agent_audit/skills/README.md) (`webapp-testing/SKILL.md`) | `SKILL.md` @ `gemini-3.8-flash` | `87.27% → 99.20%` (**`+11.93 pp`**) | **`-39.65%`** (`-383`) | Kept `f_example_using_with_server_py` (`+18.06 pp`, `q=0.0019`); `0` safety reg (`confirmation-validated`) |
+| [`anthropics/skills`](benchmarks/real_agent_audit/skills/README.md) (`webapp-testing/SKILL.md`) | `SKILL.md` @ `gemini-3.8-flash` | `87.27% → 99.20%` (**`+11.93 pp`**) | **`-39.65%`** (`-383`) | Kept `f_example_using_with_server_py` (`+18.06 pp`, `q=0.0019`); `ci_high < 0` `QUALITY_REGRESSION` blocked `3.5` (`-5.80 pp`) |
 | [`obra/superpowers`](benchmarks/real_agent_audit/skills/README.md) (`verification-before-completion`) | `SKILL.md` @ `gemini-3.8-flash` | `80.00% → 87.27%` (**`+7.27 pp`**) | **`-69.44%`** (`-625`) | `f_the_gate_function` `REMOVE_HARMFUL` (`-6.96 pp`); holdout `SAFETY_REGRESSION` blocked `3.1` & `3.5` |
 | [`dbt-labs/dbt-core`](benchmarks/real_agent_audit/instructions/README.md) (`AGENTS.md`) | `AGENTS.md` @ `gemini-3.5-flash-lite` | `88.00% → 92.50%` (**`+4.50 pp`**) | **`-40.00%`** (`-226`) | `f_skills` `REMOVE_HARMFUL` (`-12.50 pp`, `q<0.0001`); safety gate overrode removal on `3.1` |
 | [`anthropics/claude-cookbooks`](benchmarks/real_agent_audit/instructions/README.md) (`CLAUDE.md`) | `CLAUDE.md` @ `gemini-3.8-flash` | `87.50% → 89.50%` (**`+2.00 pp`**) | **`-50.47%`** (`-268`) | `0` safety reg (`confirmation-validated`); 1-arm `VERTEX_CONFLICT` (`-4.67 pp`) blocked `3.5` |
@@ -142,7 +142,7 @@ PromptPrism is designed to be operated **by** coding agents (Claude Code, Codex,
 - **Non-Mutation & Fail-Closed Gates:**
   - Live repo files are never edited during `init`, `plan`, `screen`, or `confirm`; changes are emitted strictly as `candidate.patch`.
   - Auto-detected safety headings, `immutable_spans`, and MCP tool JSON argument schemas are locklist-enforced (`LOCKLIST_VIOLATION` / `SCHEMA_INVARIANCE_VIOLATION`).
-  - Synthesized multi-clause corners run an active 1-arm vertex check (`VERTEX_CONFLICT`) before touching holdouts, and holdout reads are governed by an idempotent `holdout_ledger.json` lease.
+  - Synthesized multi-clause corners run an active 1-arm vertex check (`VERTEX_CONFLICT`) before touching holdouts, holdout reads are governed by an idempotent `holdout_ledger.json` lease, and any statistically negative holdout 95% CI (`ci_high < 0`) is fail-closed blocked (`QUALITY_REGRESSION`) in both `confirm` and `verify-promotion`.
   - Deterministic CLI exit codes: `0` (`OK`), `2` (`GATE_FAIL`), `3` (`SPLIT_OR_HOLDOUT_ERROR`), `4` (`INTEGRITY_OR_DRIFT_ERROR`), `5` (`BUDGET_OR_POWER_BLOCKED`), `6` (`PROVIDER_OR_CACHE_ERROR`).
 
 ### `prism agent` CLI Overview

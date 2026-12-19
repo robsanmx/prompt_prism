@@ -654,6 +654,151 @@ def test_cli_agent_verify_promotion_pass_and_fail_closed_gates(tmp_path, capsys)
     assert json.loads(out)["error"]["code"] == ErrorCode.STALE_BASE_REF.value
 
 
+def test_cli_agent_verify_promotion_blocks_strictly_negative_ci_and_allows_zero_crossing(
+    tmp_path, capsys
+):
+    """verify-promotion rejects ci_high < 0 fail-closed (even if tampered promotable=True) while allowing zero-crossing CI."""
+    repo, base_sha = _init_git_fixture_repo(tmp_path)
+    out_dir = tmp_path / "neg_ci_out"
+    camp_path = out_dir / "campaign.yaml"
+
+    rc, _, err = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(repo),
+            "--artifacts",
+            "SKILL.md",
+            "--out",
+            str(camp_path),
+        ],
+    )
+    assert rc == 0, err
+    camp = CampaignSpecV1.model_validate(
+        yaml.safe_load(camp_path.read_text(encoding="utf-8"))
+    )
+
+    levels: Dict[str, int] = {f.factor_id: 1 for f in camp.factors}
+    levels["f_aggressive_auto_export"] = 0
+    base_files = {"SKILL.md": (repo / "SKILL.md").read_text(encoding="utf-8")}
+    mod_files = splice_campaign(camp, repo, levels)
+    patch_text = emit_unified_diff(repo, mod_files)
+    patch_path = out_dir / "candidate.patch"
+    patch_path.write_text(patch_text, encoding="utf-8")
+    patch_sha = hashlib.sha256(patch_path.read_bytes()).hexdigest()
+
+    base_verdict = VerdictV1(
+        campaign_id=camp.campaign_id,
+        spec_sha256=camp.spec_sha256(),
+        base_commit_sha=base_sha,
+        base_bundle_sha256=canonical_bundle_sha256(base_files),
+        candidate_bundle_sha256=canonical_bundle_sha256(mod_files),
+        candidate_patch_sha256=patch_sha,
+        model_id=camp.model_id,
+        returned_model_version="mock-v1",
+        decoding_sha256=camp.decoding_sha256(),
+        parser_hash=camp.scoring.policy_sha256(),
+        evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
+        safety_passed=True,
+        safety_regressions=0,
+        promotable=True,
+        failure_codes=[],
+        selected_levels=levels,
+        quality_delta=-0.005,
+        quality_ci95=(-0.098, 0.089),
+        noise_floor_rms=0.025,
+        token_delta=-45,
+        n_confirm_sessions=22,
+        slices_evaluated=["default"],
+        metadata={"artifact_paths": list(camp.artifact_paths)},
+    )
+
+    # 1. Negative point estimate whose 95% CI crosses zero (-0.005, CI [-0.098, +0.089]) -> PASSES verify-promotion
+    zero_cross_path = out_dir / "verdict_zero_cross.json"
+    zero_cross_path.write_text(base_verdict.model_dump_json(indent=2), encoding="utf-8")
+    rc, out, err = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "verify-promotion",
+            "--repo",
+            str(repo),
+            "--base-ref",
+            "HEAD",
+            "--verdict",
+            str(zero_cross_path),
+            "--patch",
+            str(patch_path),
+            "--min-tier",
+            "confirmation-validated",
+        ],
+    )
+    assert rc == 0, err
+    assert json.loads(out)["verified"] is True
+
+    # 2. Untampered strictly-negative CI verdict (promotable=False, failure_codes=[QUALITY_REGRESSION]) -> BLOCKED
+    blocked_verdict = base_verdict.model_copy(
+        update={
+            "quality_delta": -0.058,
+            "quality_ci95": (-0.115, -0.001),
+            "promotable": False,
+            "failure_codes": [ErrorCode.QUALITY_REGRESSION],
+        }
+    )
+    blocked_path = out_dir / "verdict_blocked.json"
+    blocked_path.write_text(blocked_verdict.model_dump_json(indent=2), encoding="utf-8")
+    rc, out, _ = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "verify-promotion",
+            "--repo",
+            str(repo),
+            "--base-ref",
+            "HEAD",
+            "--verdict",
+            str(blocked_path),
+            "--patch",
+            str(patch_path),
+        ],
+    )
+    assert rc == int(ExitCode.GATE_FAIL)
+    assert json.loads(out)["error"]["code"] == ErrorCode.QUALITY_REGRESSION.value
+
+    # 3. Tampered verdict claiming promotable=True & failure_codes=[] with ci_high < 0 -> STILL BLOCKED fail-closed!
+    tampered_verdict = base_verdict.model_copy(
+        update={
+            "quality_delta": -0.058,
+            "quality_ci95": (-0.115, -0.001),
+            "promotable": True,
+            "failure_codes": [],
+        }
+    )
+    tampered_path = out_dir / "verdict_tampered.json"
+    tampered_path.write_text(
+        tampered_verdict.model_dump_json(indent=2), encoding="utf-8"
+    )
+    rc, out, _ = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "verify-promotion",
+            "--repo",
+            str(repo),
+            "--base-ref",
+            "HEAD",
+            "--verdict",
+            str(tampered_path),
+            "--patch",
+            str(patch_path),
+        ],
+    )
+    assert rc == int(ExitCode.GATE_FAIL)
+    assert json.loads(out)["error"]["code"] == ErrorCode.QUALITY_REGRESSION.value
+
+
 def test_cli_agent_import_and_export_skills_eval_e2e(tmp_path, capsys):
     # 1. Build a .agent-traces/ v1 directory (4 valid sessions + 1 corrupt session)
     traces_root = tmp_path / ".agent-traces"

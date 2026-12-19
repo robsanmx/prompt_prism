@@ -991,7 +991,14 @@ def run_offline_verify(
         ]
         vp = subprocess.run(cmd, capture_output=True, text=True, env=clean_env)
         vp_json = json.loads(vp.stdout) if vp.stdout.strip() else {}
-        expected_rc_ok = (vp.returncode == 0) if verdict.promotable else (vp.returncode != 0)
+        vp_error_code = (vp_json.get("error") or {}).get("code")
+        if verdict.promotable:
+            expected_rc_ok = vp.returncode == 0
+        else:
+            expected_code = verdict.failure_codes[0].value if verdict.failure_codes else None
+            expected_rc_ok = vp.returncode != 0 and (
+                expected_code is None or vp_error_code == expected_code
+            )
         if not expected_rc_ok:
             all_ok = False
 
@@ -1001,22 +1008,28 @@ def run_offline_verify(
                 "campaign_id": verdict.campaign_id,
                 "model_id": verdict.model_id,
                 "promotable": verdict.promotable,
+                "failure_codes": [c.value for c in verdict.failure_codes],
                 "evidence_tier": verdict.evidence_tier.value,
                 "summary_bytes": summary_bytes,
                 "git_apply_check_ok": patch_check_ok,
                 "base_artifact_undrifted": drift_ok,
                 "verify_promotion_rc": vp.returncode,
                 "verify_promotion_ok": bool(vp_json.get("ok")),
+                "verify_promotion_error_code": vp_error_code,
                 "verify_promotion_llm_calls": vp_json.get("llm_calls", 0),
                 "passed": bool(patch_check_ok and drift_ok and expected_rc_ok),
             }
         )
 
+    promotable_count = sum(1 for c in checks if c["promotable"])
+    blocked_count = len(checks) - promotable_count
     report = {
         "mode": "offline-verify",
         "api_keys_stripped": True,
         "secret_scan_clean": True,
         "verified_count": len(checks),
+        "promotable_count": promotable_count,
+        "blocked_count": blocked_count,
         "all_passed": all_ok,
         "checks": checks,
     }
@@ -1148,6 +1161,7 @@ def run_live_suite(
                             and res["holdout_quality_delta"] == orig.get("holdout_quality_delta")
                             and res["safety_regressions"] == orig.get("safety_regressions")
                             and res["promotable"] == orig.get("promotable")
+                            and res["failure_codes"] == orig.get("failure_codes")
                         )
                         res["parity_with_committed"] = match
                         if not match:

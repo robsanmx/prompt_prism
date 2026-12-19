@@ -13,8 +13,10 @@
   "evidence_tier": "confirmation-validated",
   "safety_passed": true,
   "safety_regressions": 0,
-  "promotable": true,
-  "failure_codes": [],
+  "promotable": false,
+  "failure_codes": [
+    "QUALITY_REGRESSION"
+  ],
   "holdout_lease": {
     "lease_id": "lease_a45d2a511329",
     "holdout_partition_sha256": "e1f3091b6254f22ea1bbff45993dc4fb5a9db2f57c6ea5a26eb9f85590f93d4b",

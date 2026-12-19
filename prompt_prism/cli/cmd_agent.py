@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -1010,6 +1011,21 @@ def _handle_verify_promotion(args: argparse.Namespace) -> Tuple[Dict[str, Any], 
             primary_code,
             f"Promotion blocked by verdict failure_codes: {[c.value for c in verdict.failure_codes]}.",
             {"failure_codes": [c.value for c in verdict.failure_codes]},
+        )
+
+    if (
+        verdict.quality_ci95 is not None
+        and math.isfinite(verdict.quality_ci95[1])
+        and verdict.quality_ci95[1] < 0.0
+    ):
+        raise AgentHarnessError.from_code(
+            ErrorCode.QUALITY_REGRESSION,
+            f"Promotion blocked: holdout 95% CI upper bound is strictly negative "
+            f"({verdict.quality_ci95[0]:+.4f}, {verdict.quality_ci95[1]:+.4f}).",
+            {
+                "quality_delta": verdict.quality_delta,
+                "quality_ci95": list(verdict.quality_ci95),
+            },
         )
 
     if verdict.stability_certificate is not None:

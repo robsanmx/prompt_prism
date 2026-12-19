@@ -8,7 +8,7 @@ Self-contained, reproducible open-source benchmark suite evaluating **PromptPris
 GEMINI_API_KEY="" ANTHROPIC_API_KEY="" python benchmarks/real_agent_audit/verify_all.py
 ```
 
-Runs all 3 suites' offline promotion/locklist/diff verifiers (`15/15` runs), verifies both 2-arm `skills_eval_export/` bundles, validates `<= 4 KB` Context Firewall compliance across all 15 `round_summary.json` files, checks aggregate spend (`$7.9126 <= $20.00`), and verifies `git status` remains untouched.
+Runs all 3 suites' offline promotion/locklist/diff verifiers (`15/15` runs: `11/15` promoted + `4/15` fail-closed blocked — `2` `SAFETY_REGRESSION`, `1` `VERTEX_CONFLICT`, `1` `QUALITY_REGRESSION`), verifies both 2-arm `skills_eval_export/` bundles, validates `<= 4 KB` Context Firewall compliance across all 15 `round_summary.json` files, checks aggregate spend (`$7.9126 <= $20.00`), and verifies `git status` remains untouched.
 
 ## Directory Index
 

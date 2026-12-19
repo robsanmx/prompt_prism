@@ -519,6 +519,8 @@ def evaluate_confirmation(
         codes.append(ErrorCode.INSUFFICIENT_EVIDENCE)
     if n_sessions > 0 and quality_delta < -campaign.equivalence_margin:
         codes.append(ErrorCode.GENUINE_DROP_BLOCKED)
+    if n_sessions > 0 and ci95 is not None and math.isfinite(ci95[1]) and ci95[1] < 0.0:
+        codes.append(ErrorCode.QUALITY_REGRESSION)
 
     tok_delta = -sum((f.token_estimate or 0) for f in campaign.factors if int(selected_levels.get(f.factor_id, 1)) == 0)
     promotable = n_sessions > 0 and safety_passed and not codes and campaign.meets_target_tier(n_sessions)

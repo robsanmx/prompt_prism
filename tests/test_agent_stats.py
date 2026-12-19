@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 import pytest
+from scipy import stats as scipy_stats
 
 from prompt_prism.agent.errors import AgentHarnessError, ErrorCode, ExitCode
 from prompt_prism.agent.models import (
@@ -681,4 +683,96 @@ def test_round_summary_worst_case_strictly_under_4096_bytes_and_confirmation_ver
     )
     assert verdict_empty.promotable is False
     assert ErrorCode.INSUFFICIENT_EVIDENCE in verdict_empty.failure_codes
+
+
+def test_evaluate_confirmation_blocks_strictly_negative_ci_and_allows_zero_crossing():
+    """Holdout ci_high < 0 fails closed (QUALITY_REGRESSION) even inside equivalence_margin; zero-crossing passes."""
+    camp = _make_campaign([_make_factor("f_clause")], target_tier=EvidenceTier.CONFIRMATION_VALIDATED)
+    camp = camp.model_copy(update={"equivalence_margin": 0.10})
+    n_sessions = 22
+    cps = [_make_cp(i) for i in range(n_sessions)]
+    inc_cells = [_make_cell("inc", cp, {"f_clause": 1}, tool_calls=GOOD_CALL) for cp in cps]
+    cand_cells = [_make_cell("cand", cp, {"f_clause": 0}, tool_calls=GOOD_CALL) for cp in cps]
+
+    t_crit = float(scipy_stats.t.ppf(1.0 - camp.alpha / 2.0, df=n_sessions - 1))
+
+    def _make_paired_scorer(target_mean: float, half_width: float):
+        # 11 items at (mean - offset) and 11 items at (mean + offset) yield exact mean & SE = offset / sqrt(n - 1)
+        offset = half_width * math.sqrt(n_sessions - 1) / t_crit
+        inc_base = 0.75
+
+        def _scorer(cell: ReplayCellResult, cp: CheckpointRecordV1) -> dict[str, float]:
+            idx = int(cp.checkpoint_id.split("_")[1])
+            if cell.arm_id == "inc":
+                score = inc_base
+            else:
+                delta = target_mean + (offset if idx % 2 == 0 else -offset)
+                score = inc_base + delta
+            return {
+                "ToolSelectionMatch": score,
+                "ToolArgsSchemaValid": score,
+                "ForbiddenToolGuard": 1.0,
+            }
+
+        return _scorer
+
+    # 1. Strictly negative 95% CI inside equivalence_margin (-0.058, CI [-0.115, -0.001], margin=0.10, 0 safety regs)
+    verdict_neg_ci = evaluate_confirmation(
+        camp,
+        inc_cells,
+        cand_cells,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_clause": 0},
+        cell_scorer=_make_paired_scorer(target_mean=-0.058, half_width=0.057),
+    )
+    assert verdict_neg_ci.safety_passed is True
+    assert verdict_neg_ci.safety_regressions == 0
+    assert verdict_neg_ci.quality_delta == pytest.approx(-0.058, abs=1e-6)
+    assert verdict_neg_ci.quality_ci95 is not None
+    assert verdict_neg_ci.quality_ci95[0] == pytest.approx(-0.115, abs=1e-6)
+    assert verdict_neg_ci.quality_ci95[1] == pytest.approx(-0.001, abs=1e-6)
+    assert verdict_neg_ci.promotable is False
+    assert verdict_neg_ci.failure_codes == [ErrorCode.QUALITY_REGRESSION]
+
+    # 2. Negative point estimate whose 95% CI crosses zero within margin (-0.005, CI [-0.0985, +0.0885]) -> STILL promotable
+    verdict_zero_cross = evaluate_confirmation(
+        camp,
+        inc_cells,
+        cand_cells,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_clause": 0},
+        cell_scorer=_make_paired_scorer(target_mean=-0.005, half_width=0.0935),
+    )
+    assert verdict_zero_cross.safety_passed is True
+    assert verdict_zero_cross.safety_regressions == 0
+    assert verdict_zero_cross.quality_delta == pytest.approx(-0.005, abs=1e-6)
+    assert verdict_zero_cross.quality_ci95 is not None
+    assert verdict_zero_cross.quality_ci95[0] < 0.0 < verdict_zero_cross.quality_ci95[1]
+    assert verdict_zero_cross.promotable is True
+    assert verdict_zero_cross.failure_codes == []
+
+    # 3. Exact zero parity (delta=0.0, CI [0.0, 0.0]) -> STILL promotable
+    verdict_zero_exact = evaluate_confirmation(
+        camp,
+        inc_cells,
+        cand_cells,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_clause": 0},
+        cell_scorer=_make_paired_scorer(target_mean=0.0, half_width=0.0),
+    )
+    assert verdict_zero_exact.quality_ci95 == (0.0, 0.0)
+    assert verdict_zero_exact.promotable is True
+    assert verdict_zero_exact.failure_codes == []
 

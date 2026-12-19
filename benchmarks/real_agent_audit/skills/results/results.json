@@ -591,8 +591,10 @@
       "safety_passed": true,
       "safety_regressions": 0,
       "evidence_tier": "confirmation-validated",
-      "promotable": true,
-      "failure_codes": [],
+      "promotable": false,
+      "failure_codes": [
+        "QUALITY_REGRESSION"
+      ],
       "round_summary_bytes": 2829,
       "total_cells": 658,
       "cached_cells": 112,

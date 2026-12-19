@@ -167,6 +167,31 @@ def _verify_spend_and_firewall() -> Dict[str, Any]:
     summary_files = sorted(AUDIT_DIR.rglob("round_summary.json"))
     max_bytes = max((p.stat().st_size for p in summary_files), default=0)
 
+    verdict_files = sorted(AUDIT_DIR.rglob("verdict.json"))
+    promotable_runs = 0
+    blocked_runs = 0
+    blocked_by_code: Dict[str, int] = {}
+    neg_ci_promoted = 0
+    for vp in verdict_files:
+        vd = json.loads(vp.read_text(encoding="utf-8"))
+        ci = vd.get("quality_ci95")
+        ci_neg = isinstance(ci, list) and len(ci) == 2 and float(ci[1]) < 0.0
+        if vd.get("promotable"):
+            promotable_runs += 1
+            if ci_neg:
+                neg_ci_promoted += 1
+        else:
+            blocked_runs += 1
+            for code in vd.get("failure_codes") or ["UNSPECIFIED"]:
+                blocked_by_code[str(code)] = blocked_by_code.get(str(code), 0) + 1
+
+    verdict_invariants_ok = (
+        len(verdict_files) == 15
+        and promotable_runs == 11
+        and blocked_runs == 4
+        and neg_ci_promoted == 0
+    )
+
     return {
         "suite_a_usd": round(usd_a, 6),
         "suite_b_usd": round(usd_b, 6),
@@ -176,7 +201,17 @@ def _verify_spend_and_firewall() -> Dict[str, Any]:
         "round_summary_count": len(summary_files),
         "max_round_summary_bytes": max_bytes,
         "within_4kb_firewall": len(summary_files) == 15 and max_bytes <= MAX_ROUND_SUMMARY_BYTES,
-        "ok": total_usd <= GLOBAL_USD_CAP and len(summary_files) == 15 and max_bytes <= MAX_ROUND_SUMMARY_BYTES,
+        "verdict_count": len(verdict_files),
+        "promotable_runs": promotable_runs,
+        "blocked_runs": blocked_runs,
+        "blocked_by_code": dict(sorted(blocked_by_code.items())),
+        "zero_negative_ci_promoted": neg_ci_promoted == 0,
+        "ok": (
+            total_usd <= GLOBAL_USD_CAP
+            and len(summary_files) == 15
+            and max_bytes <= MAX_ROUND_SUMMARY_BYTES
+            and verdict_invariants_ok
+        ),
     }
 
 

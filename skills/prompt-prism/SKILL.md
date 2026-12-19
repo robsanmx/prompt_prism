@@ -140,7 +140,7 @@ prism agent export-skills-eval \
 | Exit Code | Meaning |
 | :---: | :--- |
 | `0` | Success / promotion gate passed |
-| `2` | Schema error, safety regression, vertex conflict, genuine drop, or tier below minimum |
+| `2` | Schema error, safety regression, quality regression (`ci_high < 0`), vertex conflict, genuine drop, or tier below minimum |
 | `3` | Split leakage, holdout budget exhausted, uncovered slice blast radius, or import error |
 | `4` | Missing/ambiguous span, locklist violation, stale base ref, hash mismatch, or model drift |
 | `5` | Pre-flight cost cap exceeded or insufficient evidence |

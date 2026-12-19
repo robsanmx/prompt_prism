@@ -536,9 +536,15 @@ class VerdictV1(_VersionedModel):
         return self
 
     def meets_min_tier(self, min_tier: EvidenceTier) -> bool:
+        ci_negative = (
+            self.quality_ci95 is not None
+            and math.isfinite(self.quality_ci95[1])
+            and self.quality_ci95[1] < 0.0
+        )
         return (
             self.promotable and self.safety_passed and self.safety_regressions == 0
-            and not self.failure_codes and self.evidence_tier.rank >= min_tier.rank
+            and not self.failure_codes and not ci_negative
+            and self.evidence_tier.rank >= min_tier.rank
         )
 
     def verdict_sha256(self) -> str:

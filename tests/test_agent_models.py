@@ -213,12 +213,14 @@ def test_error_codes_and_deterministic_exit_mapping():
         "HOLDOUT_BUDGET_EXHAUSTED",
         "STALE_BASE_REF",
         "SAFETY_REGRESSION",
+        "QUALITY_REGRESSION",
         "INSUFFICIENT_EVIDENCE",
         "IMPORT_ERROR",
     }
     assert required.issubset({c.value for c in ErrorCode})
 
     assert exit_code_for(ErrorCode.INVALID_SCHEMA) == ExitCode.GATE_FAIL
+    assert exit_code_for(ErrorCode.QUALITY_REGRESSION) == ExitCode.GATE_FAIL
     assert exit_code_for("HOLDOUT_BUDGET_EXHAUSTED") == ExitCode.SPLIT_OR_HOLDOUT_ERROR
     assert exit_code_for(ErrorCode.SPAN_AMBIGUOUS) == ExitCode.INTEGRITY_OR_DRIFT_ERROR
     assert exit_code_for(ErrorCode.COST_LIMIT_EXCEEDED) == ExitCode.BUDGET_OR_POWER_BLOCKED
@@ -712,6 +714,23 @@ def test_holdout_lease_and_verdict_fail_closed_invariants():
         n_confirm_sessions=10,
     )
     assert failed.meets_min_tier(EvidenceTier.CONTRACT_VERIFIED) is False
+
+    # Strictly negative quality_ci95 fails meets_min_tier even if promotable is tampered True
+    tampered_neg_ci = _sample_verdict(
+        quality_delta=-0.058,
+        quality_ci95=(-0.115, -0.001),
+        promotable=True,
+        failure_codes=[],
+    )
+    assert tampered_neg_ci.meets_min_tier(EvidenceTier.CONFIRMATION_VALIDATED) is False
+    # Zero-crossing negative delta remains promotable
+    zero_crossing = _sample_verdict(
+        quality_delta=-0.005,
+        quality_ci95=(-0.098, 0.089),
+        promotable=True,
+        failure_codes=[],
+    )
+    assert zero_crossing.meets_min_tier(EvidenceTier.CONFIRMATION_VALIDATED) is True
 
     # Fail-closed contradictions rejected
     with pytest.raises(ValidationError):
