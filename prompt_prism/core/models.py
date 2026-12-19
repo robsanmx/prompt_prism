@@ -7,7 +7,7 @@ from __future__ import annotations
 import math
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Tuple, Union
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -157,9 +157,11 @@ class Trial(BaseModel):
     run_id: int
     sample_id: Union[str, int]
     factor_levels: Dict[str, int] = Field(default_factory=dict)
-    prompt: Union[str, List[Dict[str, str]]] = ""
+    prompt: Union[str, List[Dict[str, Any]]] = ""
     raw_response: Any = None
     parsed_response: Any = None
+    tool_calls: List[Dict[str, Any]] = Field(default_factory=list)
+    returned_model_version: Optional[str] = None
     metrics: Dict[str, float] = Field(default_factory=dict)
     latency_ms: Optional[float] = None
     token_usage: Dict[str, int] = Field(default_factory=dict)
@@ -180,14 +182,22 @@ class ExperimentResults(BaseModel):
     _CORE_COLUMNS: ClassVar[frozenset[str]] = frozenset(
         {"trial_id", "run_id", "sample_id", "latency_ms", "error"}
     )
+    _STANDARD_TOKEN_COLUMNS: ClassVar[Tuple[str, ...]] = (
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+    )
 
     def to_dataframe(self) -> pd.DataFrame:
         """
-        Flatten all trial executions and metrics into a pandas DataFrame ready for statistical analysis.
+        Flatten all trial executions, token usage, and metrics into a pandas DataFrame ready for statistical analysis.
 
         Core columns (``trial_id``, ``run_id``, ``sample_id``, ``latency_ms``, ``error``) and
-        design factor columns are protected from overwrites by ``Trial.metadata`` or
-        ``Trial.metrics`` (colliding keys are stored under ``metadata.<key>`` / ``metric.<key>``).
+        design factor columns are protected from overwrites by ``Trial.metadata``,
+        ``Trial.token_usage``, or ``Trial.metrics`` (colliding keys are stored under
+        ``metadata.<key>`` / ``token_usage.<key>`` / ``metric.<key>``).
         """
         import pandas as pd
 
@@ -199,11 +209,16 @@ class ExperimentResults(BaseModel):
                     "sample_id",
                     "latency_ms",
                     "error",
+                    *self._STANDARD_TOKEN_COLUMNS,
                     *self.design.factor_ids,
                 ]
             )
 
         design_factor_set = set(self.design.factor_ids)
+        any_tool_calls = any(bool(t.tool_calls) for t in self.trials)
+        any_model_version = any(
+            t.returned_model_version is not None for t in self.trials
+        )
         records = []
         for t in self.trials:
             protected = self._CORE_COLUMNS | design_factor_set | set(t.factor_levels)
@@ -214,11 +229,42 @@ class ExperimentResults(BaseModel):
                 "latency_ms": t.latency_ms,
                 "error": t.error,
             }
+
+            # Token usage columns (standard columns always exposed; extra keys included if reported)
+            seen_tok_keys: set[str] = set()
+            for tok_k in self._STANDARD_TOKEN_COLUMNS:
+                seen_tok_keys.add(tok_k)
+                tok_val = t.token_usage.get(tok_k)
+                if tok_k in protected:
+                    row[f"token_usage.{tok_k}"] = tok_val
+                else:
+                    row[tok_k] = tok_val
+            for tok_k, tok_val in t.token_usage.items():
+                if tok_k in seen_tok_keys:
+                    continue
+                if tok_k in protected:
+                    row[f"token_usage.{tok_k}"] = tok_val
+                else:
+                    row[tok_k] = tok_val
+
+            if any_tool_calls:
+                tc_col = "trial.tool_calls" if "tool_calls" in protected else "tool_calls"
+                row[tc_col] = list(t.tool_calls)
+            if any_model_version:
+                mv_col = (
+                    "trial.returned_model_version"
+                    if "returned_model_version" in protected
+                    else "returned_model_version"
+                )
+                row[mv_col] = t.returned_model_version
+
             # Trial metadata (e.g. combination, env_id, judge_reasons.*)
             if t.metadata:
                 for meta_k, meta_v in t.metadata.items():
                     if meta_k in protected:
                         row[f"metadata.{meta_k}"] = meta_v
+                    elif meta_k in ("tool_calls", "returned_model_version") and meta_k in row:
+                        continue
                     else:
                         row[meta_k] = meta_v
 
@@ -259,10 +305,14 @@ class ExperimentResults(BaseModel):
                 )
         else:
             all_metric_keys: set[str] = set()
+            all_token_keys: set[str] = set(self._STANDARD_TOKEN_COLUMNS)
             for t in self.trials:
                 for k in t.metrics.keys():
                     all_metric_keys.add(k)
                     all_metric_keys.add(f"metric.{k}")
+                for k in t.token_usage.keys():
+                    all_token_keys.add(k)
+                    all_token_keys.add(f"token_usage.{k}")
             metric_cols = [
                 c
                 for c in df.columns
@@ -275,6 +325,7 @@ class ExperimentResults(BaseModel):
                     c
                     for c in df.columns
                     if c not in self._CORE_COLUMNS
+                    and c not in all_token_keys
                     and c not in self.design.factor_ids
                     and pd.api.types.is_numeric_dtype(df[c])
                 ]

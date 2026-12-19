@@ -5,7 +5,9 @@ Multi-threaded Experiment Runner with caching, parallel execution, and automated
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import math
+import sqlite3
 import threading
 import warnings
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -124,9 +126,12 @@ class ExperimentRunner:
 
     def _cache_get(
         self,
-        prompt_content: Union[str, List[Dict[str, str]]],
+        prompt_content: Union[str, List[Dict[str, Any]]],
         cache_params: Dict[str, Any],
         prompt_format: str,
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
     ) -> Optional[LLMResponse]:
         if self.cache is None:
             return None
@@ -136,9 +141,17 @@ class ExperimentRunner:
                     prompt_content,
                     params=cache_params,
                     prompt_format=prompt_format,
+                    tools=tools,
+                    tool_choice=tool_choice,
                 )
             return self.cache.get(prompt_content, cache_params)
         except Exception as exc:
+            if (
+                isinstance(self.cache, ResponseCache)
+                and self.cache.raise_on_error
+                and isinstance(exc, sqlite3.Error)
+            ):
+                raise
             warnings.warn(
                 f"ResponseCache read failed; proceeding without cache: {exc}",
                 UserWarning,
@@ -148,10 +161,13 @@ class ExperimentRunner:
 
     def _cache_set(
         self,
-        prompt_content: Union[str, List[Dict[str, str]]],
+        prompt_content: Union[str, List[Dict[str, Any]]],
         response: LLMResponse,
         cache_params: Dict[str, Any],
         prompt_format: str,
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
     ) -> None:
         if self.cache is None or response.error:
             return
@@ -162,10 +178,18 @@ class ExperimentRunner:
                     response,
                     params=cache_params,
                     prompt_format=prompt_format,
+                    tools=tools,
+                    tool_choice=tool_choice,
                 )
             else:
                 self.cache.set(prompt_content, response, cache_params)
         except Exception as exc:
+            if (
+                isinstance(self.cache, ResponseCache)
+                and self.cache.raise_on_error
+                and isinstance(exc, sqlite3.Error)
+            ):
+                raise
             warnings.warn(
                 f"ResponseCache write failed; keeping LLM response: {exc}",
                 UserWarning,
@@ -216,7 +240,7 @@ class ExperimentRunner:
 
             # Compose prompt according to explicit PromptTemplate.mode / resolved_mode
             if prompt_format == "chat":
-                prompt_content: Union[str, List[Dict[str, str]]] = (
+                prompt_content: Union[str, List[Dict[str, Any]]] = (
                     self.composer.compose_messages(run_config=run, data=item)
                 )
                 prompt_text_repr = str(prompt_content)
@@ -224,22 +248,46 @@ class ExperimentRunner:
                 prompt_content = self.composer.compose_text(run_config=run, data=item)
                 prompt_text_repr = prompt_content
 
+            run_params_clean = dict(run.params)
+            eff_tools = (
+                run_params_clean.pop("tools")
+                if "tools" in run_params_clean
+                else self.composer.compose_tools(run_config=run, data=item)
+            )
+            eff_tool_choice = (
+                run_params_clean.pop("tool_choice")
+                if "tool_choice" in run_params_clean
+                else self.composer.compose_tool_choice(run_config=run, data=item)
+            )
+
             cache_params: Dict[str, Any] = {
                 "model_id": str(client_model_id),
-                "run_params": dict(run.params),
+                "run_params": run_params_clean,
             }
 
-            # Check cache (guarded so SQLite errors never abort the trial)
-            cached_resp = self._cache_get(prompt_content, cache_params, prompt_format)
+            # Check cache (guarded unless cache.raise_on_error=True)
+            cached_resp = self._cache_get(
+                prompt_content,
+                cache_params,
+                prompt_format,
+                tools=eff_tools,
+                tool_choice=eff_tool_choice,
+            )
             if cached_resp is not None:
                 llm_response = cached_resp
             else:
                 if cancel_event.is_set():
                     return None
 
+                call_kwargs = dict(run_params_clean)
+                if eff_tools is not None:
+                    call_kwargs["tools"] = eff_tools
+                if eff_tool_choice is not None:
+                    call_kwargs["tool_choice"] = eff_tool_choice
+
                 def _call_client() -> LLMResponse:
-                    if run.params:
-                        resp = self.client.generate(prompt_content, **run.params)
+                    if call_kwargs:
+                        resp = self.client.generate(prompt_content, **call_kwargs)
                     else:
                         resp = self.client.generate(prompt_content)
                     if not isinstance(resp, LLMResponse):
@@ -266,10 +314,15 @@ class ExperimentRunner:
                 # Persist OUTSIDE the retry loop so cache failures never retry or discard paid responses
                 if not llm_response.error:
                     self._cache_set(
-                        prompt_content, llm_response, cache_params, prompt_format
+                        prompt_content,
+                        llm_response,
+                        cache_params,
+                        prompt_format,
+                        tools=eff_tools,
+                        tool_choice=eff_tool_choice,
                     )
 
-            # Evaluate metrics with rich context (including prompt and IDs)
+            # Evaluate metrics with rich context (including prompt, IDs, and structured LLMResponse)
             scores: Dict[str, float] = {}
             judge_reasons: Dict[str, str] = {}
             eval_context = {
@@ -277,6 +330,7 @@ class ExperimentRunner:
                 "__prompt__": prompt_text_repr,
                 "__run_id__": run.run_id,
                 "__sample_id__": sample_id,
+                "__llm_response__": llm_response,
             }
             if not llm_response.error:
                 try:
@@ -295,6 +349,12 @@ class ExperimentRunner:
                 judge_reasons = dict(self.evaluator.last_reasons)
 
             trial_metadata: Dict[str, Any] = {"combination": run.combination_string}
+            if llm_response.returned_model_version is not None:
+                trial_metadata["returned_model_version"] = (
+                    llm_response.returned_model_version
+                )
+            if llm_response.tool_calls:
+                trial_metadata["tool_calls"] = copy.deepcopy(llm_response.tool_calls)
             for m_name, reason in judge_reasons.items():
                 trial_metadata[f"judge_reasons.{m_name}"] = reason
             if "targets_factors" in item:
@@ -319,6 +379,13 @@ class ExperimentRunner:
                 factor_levels=run.factor_levels,
                 prompt=prompt_content,
                 raw_response=llm_response.content,
+                parsed_response=(
+                    copy.deepcopy(llm_response.tool_calls)
+                    if llm_response.tool_calls
+                    else None
+                ),
+                tool_calls=copy.deepcopy(llm_response.tool_calls),
+                returned_model_version=llm_response.returned_model_version,
                 metrics=scores,
                 latency_ms=llm_response.latency_ms,
                 token_usage=llm_response.token_usage,
@@ -345,6 +412,29 @@ class ExperimentRunner:
                     for pending in future_to_task:
                         pending.cancel()
                     break
+                except sqlite3.Error as db_err:
+                    if (
+                        isinstance(self.cache, ResponseCache)
+                        and self.cache.raise_on_error
+                    ):
+                        fatal_exc = db_err
+                        cancel_event.set()
+                        for pending in future_to_task:
+                            pending.cancel()
+                        break
+                    task = future_to_task[future]
+                    run, s_idx, item = task
+                    trials.append(
+                        Trial(
+                            run_id=run.run_id,
+                            sample_id=self._resolve_sample_id(item, s_idx),
+                            factor_levels=run.factor_levels,
+                            prompt="",
+                            raw_response="",
+                            metrics={},
+                            error=str(db_err),
+                        )
+                    )
                 except _FatalEvaluationError as wrapped:
                     fatal_exc = wrapped.original
                     cancel_event.set()

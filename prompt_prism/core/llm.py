@@ -6,18 +6,59 @@ import inspect
 import time
 from typing import Any, Callable, Dict, List, Optional, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class LLMResponse(BaseModel):
-    """Structured response from an LLM call."""
+    """Structured response from an LLM call.
 
-    content: str
+    Backward-compatible with string-only callers while exposing structured
+    agent fields:
+      - ``tool_calls``: normalized list of tool-call dicts with ``id``, ``name``,
+        ``arguments`` (parsed ``dict`` when valid JSON object, else raw ``str``),
+        and optional ``raw_arguments``.
+      - ``token_usage``: integer token counts (e.g. ``prompt_tokens``,
+        ``completion_tokens``, ``total_tokens``, ``cache_read_tokens``,
+        ``cache_creation_tokens``).
+      - ``returned_model_version``: provider-reported model version string,
+        automatically synchronized with ``metadata["returned_model_version"]``
+        when non-empty (and never polluting ``metadata`` when absent).
+    """
+
+    content: str = ""
     raw: Any = None
     latency_ms: float = 0.0
     token_usage: Dict[str, int] = Field(default_factory=dict)
+    tool_calls: List[Dict[str, Any]] = Field(default_factory=list)
+    returned_model_version: Optional[str] = None
     error: Optional[str] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def _coerce_none_content(cls, value: Any) -> Any:
+        if value is None:
+            return ""
+        return value
+
+    def model_post_init(self, __context: Any) -> None:
+        if self.returned_model_version is not None:
+            cleaned = str(self.returned_model_version).strip()
+            self.returned_model_version = cleaned or None
+            if self.returned_model_version is not None:
+                self.metadata["returned_model_version"] = self.returned_model_version
+        elif "returned_model_version" in self.metadata:
+            raw_ver = self.metadata.get("returned_model_version")
+            if raw_ver is not None:
+                cleaned = str(raw_ver).strip()
+                if cleaned:
+                    self.returned_model_version = cleaned
+                    self.metadata["returned_model_version"] = cleaned
+
+    @property
+    def has_tool_calls(self) -> bool:
+        """Return True if the response contains one or more tool calls."""
+        return bool(self.tool_calls)
 
 
 class LLMClient:
@@ -26,7 +67,7 @@ class LLMClient:
     model_id: Optional[str] = None
 
     def generate(
-        self, prompt: Union[str, List[Dict[str, str]]], **kwargs: Any
+        self, prompt: Union[str, List[Dict[str, Any]]], **kwargs: Any
     ) -> LLMResponse:
         """Synchronously generate a response for the given prompt."""
         raise NotImplementedError("Subclasses of LLMClient must implement generate().")
@@ -69,7 +110,7 @@ class CallableLLM(LLMClient):
             self._accepted_kwargs = frozenset()
 
     def generate(
-        self, prompt: Union[str, List[Dict[str, str]]], **kwargs: Any
+        self, prompt: Union[str, List[Dict[str, Any]]], **kwargs: Any
     ) -> LLMResponse:
         start_t = time.perf_counter()
         try:

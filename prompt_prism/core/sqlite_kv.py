@@ -29,6 +29,7 @@ class SQLiteKVCache:
         timeout: float = 30.0,
         warning_prefix: str = "SQLiteKVCache",
         max_memory_entries: int = 10_000,
+        raise_on_error: bool = False,
     ):
         if not isinstance(table, str) or not table.isidentifier():
             raise ValueError(
@@ -42,6 +43,7 @@ class SQLiteKVCache:
             )
 
         self.db_path: Optional[Path] = Path(db_path) if db_path is not None else None
+        self.raise_on_error: bool = bool(raise_on_error)
         self._table = table
         self._timeout = float(timeout)
         self._warning_prefix = warning_prefix
@@ -73,6 +75,7 @@ class SQLiteKVCache:
     def _init_sqlite(self) -> None:
         if self.db_path is None:
             return
+        conn: Optional[sqlite3.Connection] = None
         try:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(
@@ -94,6 +97,17 @@ class SQLiteKVCache:
             with self._lock:
                 self._conn = conn
         except (sqlite3.Error, OSError) as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            if self.raise_on_error:
+                if isinstance(exc, sqlite3.Error):
+                    raise
+                raise sqlite3.OperationalError(
+                    f"SQLite initialization failed: {exc}"
+                ) from exc
             self._warn_once(f"SQLite initialization failed: {exc}")
 
     @staticmethod
@@ -127,15 +141,25 @@ class SQLiteKVCache:
                         raw = row[0]
                 except sqlite3.Error as exc:
                     sqlite_err = exc
+            elif self.raise_on_error:
+                sqlite_err = sqlite3.ProgrammingError(
+                    "Cannot read from a closed or uninitialized SQLiteKVCache."
+                )
 
         if sqlite_err is not None:
+            if self.raise_on_error:
+                raise sqlite_err
             self._warn_once(f"SQLite read error: {sqlite_err}")
             return None
         if raw is None:
             return None
         try:
             return json.loads(raw)
-        except (json.JSONDecodeError, TypeError, ValueError):
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            if self.raise_on_error:
+                raise sqlite3.DataError(
+                    f"Corrupt cached JSON for key {key!r}: {exc}"
+                ) from exc
             return None
 
     def set_json(self, key: str, value: Any) -> None:
@@ -160,8 +184,14 @@ class SQLiteKVCache:
                     self._conn.commit()
                 except sqlite3.Error as exc:
                     sqlite_err = exc
+            elif self.raise_on_error:
+                sqlite_err = sqlite3.ProgrammingError(
+                    "Cannot write to a closed or uninitialized SQLiteKVCache."
+                )
 
         if sqlite_err is not None:
+            if self.raise_on_error:
+                raise sqlite_err
             self._warn_once(f"SQLite write error: {sqlite_err}")
 
     def table_exists(self, table_name: str) -> bool:
@@ -178,7 +208,13 @@ class SQLiteKVCache:
                     found = row is not None
                 except sqlite3.Error as exc:
                     sqlite_err = exc
+            elif self.db_path is not None and self.raise_on_error:
+                sqlite_err = sqlite3.ProgrammingError(
+                    "Cannot inspect tables on a closed or uninitialized SQLiteKVCache."
+                )
         if sqlite_err is not None:
+            if self.raise_on_error:
+                raise sqlite_err
             self._warn_once(f"SQLite metadata query error: {sqlite_err}")
         return found
 
@@ -194,21 +230,30 @@ class SQLiteKVCache:
                     row = self._conn.execute(sql, params).fetchone()
                 except sqlite3.Error as exc:
                     sqlite_err = exc
+            elif self.db_path is not None and self.raise_on_error:
+                sqlite_err = sqlite3.ProgrammingError(
+                    "Cannot query a closed or uninitialized SQLiteKVCache."
+                )
         if sqlite_err is not None:
+            if self.raise_on_error:
+                raise sqlite_err
             self._warn_once(f"SQLite read error: {sqlite_err}")
             return None
         return row
 
     def close(self) -> None:
         """Close the persistent SQLite connection cleanly."""
+        sqlite_err: Optional[sqlite3.Error] = None
         with self._lock:
             if self._conn is not None:
                 try:
                     self._conn.close()
-                except sqlite3.Error:
-                    pass
+                except sqlite3.Error as exc:
+                    sqlite_err = exc
                 finally:
                     self._conn = None
+        if sqlite_err is not None and self.raise_on_error:
+            raise sqlite_err
 
     def __enter__(self) -> SQLiteKVCache:
         return self

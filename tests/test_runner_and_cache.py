@@ -825,3 +825,194 @@ def test_runner_fatal_errors_propagate_and_cancel_pending_futures():
     )
     with pytest.raises(SecurityError):
         runner_ssti.run(design=design, dataset=dataset)
+
+
+def test_sqlite_kv_cache_raise_on_error_init_get_set_close_and_compat(tmp_path):
+    import os
+    import sqlite3
+    import warnings
+
+    import pytest
+
+    from prompt_prism.core.sqlite_kv import SQLiteKVCache
+
+    # 1. Corrupt DB file on init: raises sqlite3.Error when raise_on_error=True, warns when False
+    corrupt_path = tmp_path / "corrupt.db"
+    corrupt_path.write_bytes(b"definitely-not-a-valid-sqlite-database-header!!!")
+
+    with pytest.raises(sqlite3.Error):
+        SQLiteKVCache(db_path=corrupt_path, raise_on_error=True)
+
+    with warnings.catch_warnings(record=True) as caught_init:
+        warnings.simplefilter("always")
+        lenient_corrupt = SQLiteKVCache(db_path=corrupt_path, raise_on_error=False)
+        assert lenient_corrupt.get_json("k1") is None
+        lenient_corrupt.set_json("k1", {"a": 1})
+        lenient_corrupt.close()
+    assert any(issubclass(w.category, UserWarning) for w in caught_init)
+
+    # 2. Unwritable / read-only parent directory on init (skip chmod check only if running as root)
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        ro_dir = tmp_path / "ro_dir"
+        ro_dir.mkdir()
+        os.chmod(ro_dir, 0o555)
+        try:
+            with pytest.raises(sqlite3.Error):
+                SQLiteKVCache(db_path=ro_dir / "nested" / "cache.db", raise_on_error=True)
+            with warnings.catch_warnings(record=True) as caught_ro_init:
+                warnings.simplefilter("always")
+                c_ro = SQLiteKVCache(
+                    db_path=ro_dir / "nested" / "cache.db", raise_on_error=False
+                )
+                assert c_ro.get_json("k") is None
+                c_ro.close()
+            assert any(issubclass(w.category, UserWarning) for w in caught_ro_init)
+        finally:
+            os.chmod(ro_dir, 0o755)
+
+    # 3. Read-only connection write failure (PRAGMA query_only = ON works regardless of UID)
+    ro_db = tmp_path / "readonly_query_only.db"
+    strict_ro = SQLiteKVCache(db_path=ro_db, raise_on_error=True)
+    strict_ro.set_json("seed", {"ok": True})
+    assert strict_ro._conn is not None
+    strict_ro._conn.execute("PRAGMA query_only = ON;")
+    with pytest.raises(sqlite3.OperationalError):
+        strict_ro.set_json("blocked", {"ok": False})
+    # Reads still succeed on query_only connection
+    assert strict_ro.get_json("seed") == {"ok": True}
+    strict_ro.close()
+
+    lenient_ro = SQLiteKVCache(db_path=ro_db, raise_on_error=False)
+    assert lenient_ro._conn is not None
+    lenient_ro._conn.execute("PRAGMA query_only = ON;")
+    with warnings.catch_warnings(record=True) as caught_ro_write:
+        warnings.simplefilter("always")
+        lenient_ro.set_json("blocked2", {"ok": False})
+    assert len([w for w in caught_ro_write if issubclass(w.category, UserWarning)]) == 1
+    lenient_ro.close()
+
+    # 4. Dropped table: get/set/query_one raise sqlite3.Error when raise_on_error=True
+    drop_db = tmp_path / "dropped.db"
+    strict_drop = SQLiteKVCache(db_path=drop_db, raise_on_error=True)
+    assert strict_drop._conn is not None
+    strict_drop._conn.execute("DROP TABLE kv_cache")
+    strict_drop._conn.commit()
+    with pytest.raises(sqlite3.OperationalError):
+        strict_drop.get_json("k")
+    with pytest.raises(sqlite3.OperationalError):
+        strict_drop.set_json("k", {"v": 1})
+    with pytest.raises(sqlite3.OperationalError):
+        strict_drop.query_one("SELECT value_json FROM kv_cache WHERE cache_key = ?", ("k",))
+    strict_drop.close()
+
+    # 5. Corrupt JSON row raises sqlite3.DataError (subclass of sqlite3.Error) when raise_on_error=True
+    bad_json_db = tmp_path / "bad_json.db"
+    strict_bad = SQLiteKVCache(db_path=bad_json_db, raise_on_error=True)
+    assert strict_bad._conn is not None
+    strict_bad._conn.execute(
+        "INSERT INTO kv_cache (cache_key, value_json) VALUES (?, ?)",
+        ("corrupt_key", "{not-valid-json"),
+    )
+    strict_bad._conn.commit()
+    with pytest.raises(sqlite3.Error):
+        strict_bad.get_json("corrupt_key")
+    strict_bad.close()
+
+    lenient_bad = SQLiteKVCache(db_path=bad_json_db, raise_on_error=False)
+    assert lenient_bad.get_json("corrupt_key") is None
+    lenient_bad.close()
+
+    # 6. close() failure raises sqlite3.Error when raise_on_error=True, swallowed when False
+    class _FailingCloseConn:
+        def close(self) -> None:
+            raise sqlite3.OperationalError("unable to close due to unfinalized statements")
+
+    strict_close = SQLiteKVCache(db_path=tmp_path / "close_strict.db", raise_on_error=True)
+    real_conn = strict_close._conn
+    assert real_conn is not None
+    real_conn.close()
+    strict_close._conn = _FailingCloseConn()  # type: ignore[assignment]
+    with pytest.raises(sqlite3.OperationalError, match="unfinalized"):
+        strict_close.close()
+    assert strict_close._conn is None
+
+    # Operating after close() raises sqlite3.ProgrammingError when raise_on_error=True
+    with pytest.raises(sqlite3.ProgrammingError):
+        strict_close.get_json("after_close")
+    with pytest.raises(sqlite3.ProgrammingError):
+        strict_close.set_json("after_close", {"v": 1})
+    with pytest.raises(sqlite3.ProgrammingError):
+        strict_close.table_exists("kv_cache")
+    with pytest.raises(sqlite3.ProgrammingError):
+        strict_close.query_one("SELECT 1")
+
+    lenient_close = SQLiteKVCache(db_path=tmp_path / "close_lenient.db", raise_on_error=False)
+    real_conn2 = lenient_close._conn
+    assert real_conn2 is not None
+    real_conn2.close()
+    lenient_close._conn = _FailingCloseConn()  # type: ignore[assignment]
+    lenient_close.close()  # Must not raise
+    assert lenient_close._conn is None
+    assert lenient_close.get_json("after_close") is None
+    lenient_close.set_json("after_close", {"v": 1})
+
+
+def test_response_cache_raise_on_error_and_runner_propagation(tmp_path):
+    import sqlite3
+    import warnings
+
+    import pytest
+
+    # 1. Corrupt DB raises on ResponseCache(..., raise_on_error=True), warns when False
+    corrupt_db = tmp_path / "corrupt_resp.db"
+    corrupt_db.write_bytes(b"not-a-sqlite-file")
+
+    with pytest.raises(sqlite3.Error):
+        ResponseCache(db_path=corrupt_db, enabled=True, raise_on_error=True)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        lenient = ResponseCache(db_path=corrupt_db, enabled=True, raise_on_error=False)
+        assert lenient.get("hello") is None
+        lenient.set("hello", LLMResponse(content="world"))
+        lenient.close()
+    assert any(issubclass(w.category, UserWarning) for w in caught)
+
+    # 2. Disabled cache does not touch disk even with raise_on_error=True
+    disabled = ResponseCache(db_path=corrupt_db, enabled=False, raise_on_error=True)
+    assert disabled.get("hello") is None
+    disabled.set("hello", LLMResponse(content="world"))
+    disabled.close()
+
+    # 3. Read-only write & dropped-table read raise sqlite3.Error on ResponseCache(raise_on_error=True)
+    db_path = tmp_path / "strict_resp.db"
+    cache = ResponseCache(db_path=db_path, enabled=True, raise_on_error=True)
+    assert cache.raise_on_error is True
+    assert cache._store is not None and cache._store._conn is not None
+    cache._store._conn.execute("PRAGMA query_only = ON;")
+    with pytest.raises(sqlite3.OperationalError):
+        cache.set("p1", LLMResponse(content="ans"))
+    cache._store._conn.execute("PRAGMA query_only = OFF;")
+    cache._store._conn.execute("DROP TABLE response_kv")
+    cache._store._conn.commit()
+    with pytest.raises(sqlite3.OperationalError):
+        cache.get("p1")
+
+    # 4. ExperimentRunner propagates sqlite3.Error when cache.raise_on_error=True
+    fset = FactorSet([Factor.binary("a", level_1_content="Rule")])
+    tmpl = PromptTemplate.from_factors(fset, data_template="{{ q }}")
+    design = DesignMatrix(
+        plan_id="p",
+        factor_ids=["A"],
+        runs=[RunConfig(run_id=1, factor_levels={"A": 1})],
+    )
+    runner = ExperimentRunner(
+        composer=PromptComposer(tmpl, fset),
+        client=lambda p: "ok",
+        evaluator=[ExactMatch()],
+        cache=cache,
+        max_workers=1,
+    )
+    with pytest.raises(sqlite3.OperationalError):
+        runner.run(design=design, dataset=[{"id": 1, "q": "hi", "target": "ok"}])
+    cache.close()

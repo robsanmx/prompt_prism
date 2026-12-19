@@ -6,6 +6,7 @@ and Safe Token Pruning using Fractional Factorial & Plackett-Burman Design of Ex
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import warnings
 from typing import (
@@ -72,6 +73,8 @@ def _content_char_length(content: Any) -> int:
                 val = item.get("content")
                 if val is not None:
                     total += len(str(val))
+                if item.get("tool_calls"):
+                    total += len(json.dumps(item["tool_calls"], ensure_ascii=True))
             elif item is not None:
                 total += len(str(item))
         return total
@@ -235,6 +238,9 @@ class Experiment:
         metrics: Optional[Sequence[Metric]] = None,
         target_metric: str = "f1_score",
         title: str = "PromptPrism Experiment",
+        *,
+        tools: Optional[Sequence[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
     ) -> Experiment:
         """
         Create an Experiment directly from a sequence of Factors and optional prompt templates.
@@ -243,7 +249,7 @@ class Experiment:
         ``system_static`` section (factor sections and ``data_payload`` remain on the
         template's ``default_role="user"``). Under default ``PromptTemplate.mode="auto"``,
         having any role-tagged section causes the runner to pass structured chat messages
-        (``List[Dict[str, str]]``) to the LLM client instead of a single text string.
+        (``List[Dict[str, Any]]``) to the LLM client instead of a single text string.
         To place instruction factors in ``role="system"`` as well, construct the template
         with ``PromptTemplate.structured_chat(...)``.
         """
@@ -252,6 +258,8 @@ class Experiment:
             factors=factor_set,
             system_prompt=system_prompt,
             data_template=data_template,
+            tools=tools,
+            tool_choice=tool_choice,
         )
         return cls(
             factors=factor_set,
@@ -739,6 +747,8 @@ class Experiment:
                 default_role=self.template.default_role,
                 delimiter=self.template.delimiter,
                 mode=self.template.mode,
+                tools=copy.deepcopy(self.template.tools),
+                tool_choice=copy.deepcopy(self.template.tool_choice),
             )
 
         new_sections: List[PromptSection] = []
@@ -773,14 +783,20 @@ class Experiment:
                 for turn_idx, turn in enumerate(lvl_content):
                     if not isinstance(turn, dict):
                         continue
-                    turn_text = (
-                        "" if turn.get("content") is None else str(turn.get("content"))
-                    )
-                    if not turn_text.strip():
-                        continue
                     turn_role = str(
                         turn.get("role") or sec.role or self.template.default_role
                     )
+                    turn_text = (
+                        "" if turn.get("content") is None else str(turn.get("content"))
+                    )
+                    has_tool_fields = (
+                        turn_role in ("tool", "function")
+                        or turn.get("tool_calls") is not None
+                        or turn.get("tool_call_id") is not None
+                        or turn.get("name") is not None
+                    )
+                    if not turn_text.strip() and not has_tool_fields:
+                        continue
                     new_sections.append(
                         sec.model_copy(
                             deep=True,
@@ -790,6 +806,9 @@ class Experiment:
                                 "content": turn_text,
                                 "role": turn_role,
                                 "position": next_pos,
+                                "tool_call_id": turn.get("tool_call_id"),
+                                "tool_calls": copy.deepcopy(turn.get("tool_calls")),
+                                "name": turn.get("name"),
                             },
                         )
                     )
@@ -818,6 +837,8 @@ class Experiment:
             default_role=self.template.default_role,
             delimiter=self.template.delimiter,
             mode=self.template.mode,
+            tools=copy.deepcopy(self.template.tools),
+            tool_choice=copy.deepcopy(self.template.tool_choice),
         )
 
     def build_prompt_template(

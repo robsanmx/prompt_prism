@@ -350,3 +350,194 @@ def test_required_data_variables_non_mutating_and_multiturn_scan():
     assert raw_factors[0].id == ""
     assert raw_factors[1].id == ""
     assert vars_found == {"doc", "user_q", "hint_a"}
+
+
+def test_compose_messages_preserves_parallel_tool_turns_and_assistant_tool_calls():
+    tool_history = [
+        {"role": "user", "content": "Fetch weather for NYC and LA."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_nyc",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city": "NYC"}',
+                    },
+                },
+                {
+                    "id": "call_la",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city": "LA"}',
+                    },
+                },
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_nyc",
+            "name": "get_weather",
+            "content": '{"temp_f": 72}',
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_la",
+            "name": "get_weather",
+            "content": '{"temp_f": 81}',
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_empty",
+            "name": "noop",
+            "content": "",
+        },
+    ]
+    factors = [
+        Factor.binary("rule", level_1_content="Prefer parallel tool calls."),
+        Factor(
+            name="tool_demo",
+            levels=[
+                Level(code=0, name="Off", content=""),
+                Level(code=1, name="On", content=tool_history),
+            ],
+        ),
+    ]
+    fset = FactorSet(factors)
+    tmpl = PromptTemplate.structured_chat(
+        fset,
+        system_prompt="You are a tool-using assistant.",
+        input_fields=["query"],
+    )
+    composer = PromptComposer(tmpl, fset)
+    msgs = composer.compose_messages(
+        RunConfig(run_id=1, factor_levels={"A": 1, "B": 1}),
+        data={"query": "Compare temperatures."},
+    )
+
+    # Consecutive plain system sections still merge
+    assert msgs[0]["role"] == "system"
+    assert "You are a tool-using assistant." in msgs[0]["content"]
+    assert "Prefer parallel tool calls." in msgs[0]["content"]
+
+    # User -> Assistant(content=None, tool_calls=[...]) -> 3 separate role="tool" turns -> final user
+    assert msgs[1] == {"role": "user", "content": "Fetch weather for NYC and LA."}
+    assert msgs[2]["role"] == "assistant"
+    assert msgs[2]["content"] is None
+    assert len(msgs[2]["tool_calls"]) == 2
+    assert msgs[2]["tool_calls"][0]["id"] == "call_nyc"
+    assert msgs[2]["tool_calls"][1]["id"] == "call_la"
+
+    # Consecutive role="tool" turns MUST NOT be merged and preserve tool_call_id + empty content
+    assert msgs[3] == {
+        "role": "tool",
+        "tool_call_id": "call_nyc",
+        "name": "get_weather",
+        "content": '{"temp_f": 72}',
+    }
+    assert msgs[4] == {
+        "role": "tool",
+        "tool_call_id": "call_la",
+        "name": "get_weather",
+        "content": '{"temp_f": 81}',
+    }
+    assert msgs[5] == {
+        "role": "tool",
+        "tool_call_id": "call_empty",
+        "name": "noop",
+        "content": "",
+    }
+    assert msgs[6] == {"role": "user", "content": "<query>Compare temperatures.</query>"}
+    assert len(msgs) == 7
+
+    # Direct PromptSection tool / assistant turns also stay separate
+    direct_tmpl = PromptTemplate(mode="chat")
+    direct_tmpl.add_section(id="u", role="user", content="Run checks")
+    direct_tmpl.add_section(
+        id="a",
+        role="assistant",
+        content="",
+        tool_calls=[
+            {"id": "c1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}
+        ],
+    )
+    direct_tmpl.add_section(
+        id="t1", role="tool", content="pong1", tool_call_id="c1", name="ping"
+    )
+    direct_tmpl.add_section(
+        id="t2", role="tool", content="pong2", tool_call_id="c2", name="ping"
+    )
+    direct_msgs = PromptComposer(direct_tmpl).compose_messages(RunConfig(run_id=1))
+    assert len(direct_msgs) == 4
+    assert direct_msgs[1]["content"] is None
+    assert direct_msgs[2]["tool_call_id"] == "c1"
+    assert direct_msgs[3]["tool_call_id"] == "c2"
+
+
+def test_prompt_template_tools_no_jinja_interpolation_and_roundtrip():
+    ssti = "{{ ''.__class__.__mro__[1].__subclasses__() }}"
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "search_docs",
+                "description": f"Search docs with literal {{{{ query }}}}, {{% if unclosed %}}, $50, and {ssti}",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": {
+                            "type": "string",
+                            "description": "Regex like ^[a-z]{{2,4}}$ with {{ mustache }}",
+                        }
+                    },
+                    "required": ["pattern"],
+                },
+            },
+        }
+    ]
+    tmpl = PromptTemplate.from_factors(
+        [Factor.binary("rule", level_1_content="Use search_docs first.")],
+        data_template="Task: {{ task }}",
+        tools=tools,
+        tool_choice="auto",
+    )
+    # Adding tools switches auto mode -> chat
+    assert tmpl.resolved_mode == "chat"
+
+    # Mutating caller list must not mutate template tools
+    tools[0]["function"]["name"] = "MUTATED"
+    assert tmpl.tools is not None
+    assert tmpl.tools[0]["function"]["name"] == "search_docs"
+
+    # Round-trip through to_dict() / from_dict() preserves tools, tool_choice, and sha256
+    serialized = tmpl.to_dict()
+    rebuilt = PromptTemplate.from_dict(serialized)
+    assert rebuilt.tools == tmpl.tools
+    assert rebuilt.tool_choice == "auto"
+    assert rebuilt.template_sha256() == tmpl.template_sha256()
+
+    # Compose request interpolates only data_payload; tool schemas stay 100% literal
+    fset = FactorSet([Factor.binary("rule", level_1_content="Use search_docs first.")])
+    composer = PromptComposer(tmpl, fset)
+    req = composer.compose_request(
+        RunConfig(run_id=1, factor_levels={"A": 1}),
+        data={"task": "find invoices", "query": "SHOULD_NOT_INTERPOLATE"},
+    )
+    assert req["tool_choice"] == "auto"
+    assert req["tools"][0]["function"]["name"] == "search_docs"
+    assert "{{ query }}" in req["tools"][0]["function"]["description"]
+    assert "{% if unclosed %}" in req["tools"][0]["function"]["description"]
+    assert ssti in req["tools"][0]["function"]["description"]
+    assert "{{ mustache }}" in req["tools"][0]["function"]["parameters"]["properties"]["pattern"]["description"]
+    assert any("Task: find invoices" in str(m["content"]) for m in req["messages"])
+
+    # Validation rejects malformed tool schemas
+    with pytest.raises(TypeError, match="sequence of tool schema dicts"):
+        PromptTemplate(tools="not-a-list")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="must be a dict"):
+        PromptTemplate(tools=["not-a-dict"])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="non-empty string 'name'"):
+        PromptTemplate(tools=[{"type": "function", "function": {"name": ""}}])
