@@ -12,6 +12,7 @@ import sys
 from typing import Optional, Sequence
 
 from .._version import __version__
+from .cmd_agent import register_subcommands as _register_agent
 from .cmd_certify import register_subcommands as _register_certify
 from .cmd_design import register_subcommands as _register_design
 from .cmd_diagnose import register_subcommands as _register_diagnose
@@ -48,6 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     _register_diagnose(subparsers)
     _register_certify(subparsers)
     _register_tests(subparsers)
+    _register_agent(subparsers)
     return parser
 
 
