@@ -937,3 +937,109 @@ def test_multiturn_agent_runner_trial_prompt_and_dataframe_token_columns(
     tok_summary = no_metric_res.summary_by_run(metric_name="total_tokens")
     assert float(tok_summary[("total_tokens", "mean")].iloc[0]) == 15.0
 
+
+def test_litellm_client_gemini_thought_signature_unsupported_params_and_status_code(
+    monkeypatch,
+):
+    from prompt_prism.runner.client import _GEMINI_SKIP_THOUGHT_SIGNATURE
+
+    # 1. Gemini multi-turn tool replay injects dummy thought_signature without mutating caller messages
+    seen_calls: List[Dict[str, Any]] = []
+
+    class UnsupportedParamsError(Exception):
+        status_code = 400
+
+    def _fake_completion(**kwargs):
+        seen_calls.append(kwargs)
+        if kwargs.get("model") == "gemini/gemini-3.5-flash-lite" and not kwargs.get(
+            "drop_params"
+        ):
+            raise UnsupportedParamsError("temperature unsupported")
+        return {
+            "model": kwargs["model"],
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_next",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": '{"path": "SKILL.md"}',
+                                },
+                            }
+                        ],
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 12, "total_tokens": 112},
+        }
+
+    fake_mod = _install_fake_litellm(monkeypatch, _fake_completion)
+    fake_mod.UnsupportedParamsError = UnsupportedParamsError
+
+    original_messages = [
+        {"role": "system", "content": "Inspect files carefully."},
+        {"role": "user", "content": "Check SKILL.md."},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_unsigned",
+                    "type": "function",
+                    "function": {"name": "activate_skill", "arguments": '{"name": "demo"}'},
+                },
+                {
+                    "id": "call_signed__thought__YWJj",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'},
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_unsigned", "content": "{}"},
+    ]
+
+    # Gemini 3.5 triggers UnsupportedParamsError once, then retries with drop_params=True
+    gem_client = LiteLLMClient("gemini/gemini-3.5-flash-lite", temperature=0.0)
+    resp = gem_client.generate(original_messages, tools=SAMPLE_TOOLS)
+    assert resp.error is None
+    assert len(seen_calls) == 2
+    assert "drop_params" not in seen_calls[0]
+    assert seen_calls[1]["drop_params"] is True
+    # Unsigned tool call got dummy thought_signature; already-signed call untouched
+    sent_tcs = seen_calls[1]["messages"][2]["tool_calls"]
+    assert (
+        sent_tcs[0]["provider_specific_fields"]["thought_signature"]
+        == _GEMINI_SKIP_THOUGHT_SIGNATURE
+    )
+    assert "provider_specific_fields" not in sent_tcs[1]
+    # Caller's original message list was NOT mutated
+    assert "provider_specific_fields" not in original_messages[2]["tool_calls"][0]
+
+    # 2. Anthropic models do NOT receive Gemini thought_signature fields; temperature=None omitted
+    seen_calls.clear()
+    anth_client = LiteLLMClient("anthropic/claude-haiku-4-5-20251001", temperature=None)
+    anth_resp = anth_client.generate(original_messages, tools=SAMPLE_TOOLS)
+    assert anth_resp.error is None
+    assert len(seen_calls) == 1
+    assert "temperature" not in seen_calls[0]
+    assert "provider_specific_fields" not in seen_calls[0]["messages"][2]["tool_calls"][0]
+
+    # 3. Provider HTTP exceptions preserve integer status_code in LLMResponse.metadata
+    class AuthError(Exception):
+        status_code = 401
+
+    def _fail_auth(**kwargs):
+        raise AuthError("invalid x-api-key")
+
+    _install_fake_litellm(monkeypatch, _fail_auth)
+    err_resp = LiteLLMClient("anthropic/claude-haiku-4-5-20251001").generate("hi")
+    assert err_resp.error == "invalid x-api-key"
+    assert err_resp.metadata["status_code"] == 401
+
+

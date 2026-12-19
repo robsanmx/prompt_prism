@@ -663,3 +663,11 @@ def test_edge_cases_empty_grid_invalid_repeats_lazy_workspace_and_multithreaded_
             on_cell_complete=_boom_callback,
         )
 
+    # 7. Gemini 3.x models resolve exact per-1M pricing instead of expensive fallback
+    from prompt_prism.agent.runner import _resolve_pricing
+
+    assert _resolve_pricing("gemini/gemini-3.5-flash-lite", None) == (0.30, 2.50)
+    assert _resolve_pricing("gemini/gemini-3.1-flash-lite", None) == (0.25, 1.50)
+    assert _resolve_pricing("gemini/gemini-3.8-flash", None) == (0.75, 3.75)
+
+
