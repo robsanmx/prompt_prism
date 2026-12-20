@@ -611,7 +611,7 @@ class PromptStabilityCertificate(BaseModel):
             integrity_reasons.append(
                 f"invalid_missing_cells:{self.missing_cells_count}"
             )
-        if self.n_items <= 0:
+        if self.n_items < 0 or (self.status == "PASS" and self.n_items == 0):
             integrity_reasons.append(f"invalid_n_items:{self.n_items}")
         if self.drift_events:
             integrity_reasons.extend(f"drift:{ev}" for ev in self.drift_events)

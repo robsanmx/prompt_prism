@@ -144,6 +144,8 @@ def register_subcommands(subparsers: Any) -> None:
     )
     diag_parser.add_argument(
         "--sign-flip",
+        "--n-sign-flip",
+        dest="sign_flip",
         type=int,
         default=2000,
         help="Rademacher sign-flip randomization draws (0 to disable; default: 2000)",

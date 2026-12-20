@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import yaml
@@ -19,9 +20,12 @@ from prompt_prism.core.llm import LLMResponse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_PATH = REPO_ROOT / "skills" / "prompt-prism" / "SKILL.md"
+AGENTS_SKILL_DIR = REPO_ROOT / ".agents" / "skills" / "prompt-prism"
 PLUGIN_JSON = REPO_ROOT / ".claude-plugin" / "plugin.json"
 MARKETPLACE_JSON = REPO_ROOT / ".claude-plugin" / "marketplace.json"
 EXAMPLE_DIR = REPO_ROOT / "examples" / "agent_skill_audit"
+FIXTURE_DIR = REPO_ROOT / "prompt_prism" / "agent" / "fixtures" / "warehouse_query"
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[A-Za-z0-9.+-]*)?$")
 
 
 def _agent_subcommand_flags() -> dict[str, set[str]]:
@@ -54,7 +58,11 @@ def _extract_skill_cli_flags(markdown: str) -> list[tuple[str, list[str]]]:
             if not line or line.startswith("#"):
                 continue
             tokens = shlex.split(line)
-            if len(tokens) >= 3 and tokens[0] == "prism" and tokens[1] == "agent":
+            if (
+                len(tokens) >= 3
+                and tokens[0] in ("prism", "prompt-prism")
+                and tokens[1] == "agent"
+            ):
                 subcmd = tokens[2]
                 flags = [t for t in tokens[3:] if t.startswith("--")]
                 found.append((subcmd, flags))
@@ -114,11 +122,19 @@ def plugin_smoke_mock_client(prompt, **kwargs) -> LLMResponse:
 
 
 def test_plugin_and_marketplace_manifests_valid():
+    pyproject = tomllib.loads(
+        (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    declared_version = pyproject["project"]["version"]
+    assert SEMVER_RE.match(
+        declared_version
+    ), f"Non-SemVer version: {declared_version!r}"
+
     plugin = json.loads(PLUGIN_JSON.read_text(encoding="utf-8"))
     marketplace = json.loads(MARKETPLACE_JSON.read_text(encoding="utf-8"))
 
     assert plugin["name"] == "prompt-prism"
-    assert plugin["version"] == prompt_prism.__version__ == "2.2.0"
+    assert plugin["version"] == prompt_prism.__version__ == declared_version
     assert isinstance(plugin["description"], str) and plugin["description"].strip()
     assert isinstance(plugin["repository"], str) and plugin["repository"].startswith(
         "https://"
@@ -129,14 +145,44 @@ def test_plugin_and_marketplace_manifests_valid():
         skill_dir = (REPO_ROOT / rel_skill).resolve()
         assert skill_dir.is_dir() and (skill_dir / "SKILL.md").is_file()
 
-    assert marketplace["version"] == "2.2.0"
+    assert marketplace["version"] == declared_version
     assert isinstance(marketplace["owner"], dict) and marketplace["owner"].get("name")
     assert isinstance(marketplace["plugins"], list) and len(marketplace["plugins"]) >= 1
     entry = next(p for p in marketplace["plugins"] if p["name"] == "prompt-prism")
-    assert entry["version"] == "2.2.0"
+    assert entry["version"] == declared_version
     assert (REPO_ROOT / entry["source"]).resolve().is_dir()
     for rel_skill in entry["skills"]:
         assert ((REPO_ROOT / rel_skill) / "SKILL.md").is_file()
+
+
+def test_unified_skills_and_demo_fixtures_byte_parity_and_no_stale_versions():
+    # Byte-equality between skills/prompt-prism/ and .agents/skills/prompt-prism/
+    for rel in ("SKILL.md", "references/classic_single_turn.md"):
+        src = REPO_ROOT / "skills" / "prompt-prism" / rel
+        mirror = AGENTS_SKILL_DIR / rel
+        assert src.is_file(), f"Missing canonical skill file: {src}"
+        assert mirror.is_file(), f"Missing mirrored .agents skill file: {mirror}"
+        assert (
+            src.read_bytes() == mirror.read_bytes()
+        ), f"Skill mirror drift between {src} and {mirror}"
+
+    # Byte-equality between packaged warehouse_query fixture and examples/agent_skill_audit
+    for fname in ("SKILL.md", "screen.jsonl", "holdout.jsonl"):
+        pkg_file = FIXTURE_DIR / fname
+        ex_file = EXAMPLE_DIR / fname
+        assert pkg_file.is_file(), f"Missing packaged fixture: {pkg_file}"
+        assert ex_file.is_file(), f"Missing example fixture: {ex_file}"
+        assert (
+            pkg_file.read_bytes() == ex_file.read_bytes()
+        ), f"Fixture mirror drift between {pkg_file} and {ex_file}"
+
+    # Zero stale 2.1.0 strings anywhere under skills/ or .agents/skills/
+    stale_hits: list[str] = []
+    for root_dir in (REPO_ROOT / "skills", REPO_ROOT / ".agents" / "skills"):
+        for path in sorted(root_dir.rglob("*")):
+            if path.is_file() and "2.1.0" in path.read_text(encoding="utf-8"):
+                stale_hits.append(str(path.relative_to(REPO_ROOT)))
+    assert stale_hits == [], f"Stale 2.1.0 references found in skills: {stale_hits}"
 
 
 def test_skill_md_frontmatter_context_firewall_and_verified_cli_flags():
@@ -255,7 +301,7 @@ def test_skill_workflow_smoke_init_plan_screen_stays_under_4kb(tmp_path: Path, c
     plan_out = json.loads(capsys.readouterr().out)
     assert plan_out["ok"] is True
     assert plan_out["num_arms"] >= 2
-    assert plan_out["n_screen_checkpoints"] == 16
+    assert plan_out["n_screen_checkpoints"] == 30
 
     # 3. prism agent screen (using deterministic zero-network mock client)
     cli_main(

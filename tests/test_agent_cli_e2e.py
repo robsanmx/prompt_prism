@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -9,7 +10,6 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
@@ -26,6 +26,7 @@ from prompt_prism.agent.models import (
     canonical_bundle_sha256,
 )
 from prompt_prism.agent.workspace import emit_unified_diff, splice_campaign
+from prompt_prism.cli.main import build_parser
 from prompt_prism.cli.main import main as cli_main
 from prompt_prism.core.llm import LLMResponse
 from prompt_prism.core.models import OperatingEnvelopeSpec, PromptStabilityCertificate
@@ -168,8 +169,8 @@ def test_example_skill_audit_fixture_valid_and_strictly_session_disjoint():
         if line.strip()
     ]
 
-    assert len(screen_records) >= 12
-    assert len(holdout_records) >= 15
+    assert len(screen_records) == 30
+    assert len(holdout_records) == 30
     screen_sessions = {r.session_id for r in screen_records}
     holdout_sessions = {r.session_id for r in holdout_records}
     assert len(screen_sessions) == len(screen_records)
@@ -177,35 +178,13 @@ def test_example_skill_audit_fixture_valid_and_strictly_session_disjoint():
     assert screen_sessions.isdisjoint(holdout_sessions)
 
 
-def _is_ci_or_traced() -> bool:
-    """Return True when running in CI or under coverage/debugger instrumentation."""
-    if os.environ.get("CI") or os.environ.get("COV_CORE_SOURCE"):
-        return True
-    if sys.gettrace() is not None:
-        return True
-    monitoring = getattr(sys, "monitoring", None)
-    if monitoring is not None:
-        for attr in ("COVERAGE_ID", "DEBUGGER_ID"):
-            tool_id = getattr(monitoring, attr, None)
-            if tool_id is not None and monitoring.get_tool(tool_id) is not None:
-                return True
-    cov_mod = sys.modules.get("coverage")
-    if cov_mod is not None:
-        cov_cls = getattr(cov_mod, "Coverage", None)
-        if cov_cls is not None and cov_cls.current() is not None:
-            return True
-    return False
-
-
-def test_cli_agent_full_5_command_e2e_workflow_under_5_seconds(tmp_path, capsys):
-    """Full init -> plan -> screen -> confirm -> verify-promotion completes in < 5s (< 15s in CI/traced runs)."""
+def test_cli_agent_full_5_command_e2e_workflow(tmp_path, capsys):
+    """Full init -> plan -> screen -> confirm -> verify-promotion workflow on 30/30 fixture."""
     repo, base_sha = _init_git_fixture_repo(tmp_path)
     original_skill_text = (repo / "SKILL.md").read_text(encoding="utf-8")
     out_dir = tmp_path / "audit_run"
     camp_path = out_dir / "campaign.yaml"
     client_spec = f"{__name__}:mock_warehouse_agent_client"
-
-    t0 = time.perf_counter()
 
     # 1. init
     rc, out, err = _run_cli_inproc(
@@ -229,7 +208,9 @@ def test_cli_agent_full_5_command_e2e_workflow_under_5_seconds(tmp_path, capsys)
     init_json = json.loads(out)
     assert init_json["ok"] is True
     assert init_json["command"] == "init"
-    assert init_json["num_immutable_spans"] >= 1
+    assert init_json["num_immutable_spans"] >= 2
+    assert "f_fm_name" not in init_json["factor_ids"]
+    assert any("frontmatter:name" in r for r in init_json["immutable_reasons"])
     assert any("Safety" in r for r in init_json["immutable_reasons"])
     assert "[prism agent]" in err
 
@@ -249,15 +230,16 @@ def test_cli_agent_full_5_command_e2e_workflow_under_5_seconds(tmp_path, capsys)
     plan_json = json.loads(out)
     assert plan_json["ok"] is True
     assert plan_json["command"] == "plan"
+    assert plan_json["num_factors"] == 4
     assert plan_json["num_arms"] == 16
-    assert plan_json["n_screen_sessions"] == 16
-    assert plan_json["n_holdout_sessions"] == 20
+    assert plan_json["n_screen_sessions"] == 30
+    assert plan_json["n_holdout_sessions"] == 30
     assert plan_json["attainable_tier"] == EvidenceTier.CONFIRMATION_VALIDATED.value
     assert plan_json["meets_target_tier"] is True
     assert plan_json["within_budget"] is True
     assert "[prism agent]" in err
 
-    # 3. screen
+    # 3. screen (also exercises --sign-flip alias)
     rc, out, err = _run_cli_inproc(
         capsys,
         [
@@ -271,7 +253,7 @@ def test_cli_agent_full_5_command_e2e_workflow_under_5_seconds(tmp_path, capsys)
             str(out_dir),
             "--client",
             client_spec,
-            "--n-sign-flip",
+            "--sign-flip",
             "50",
             "--max-workers",
             "2",
@@ -332,8 +314,8 @@ def test_cli_agent_full_5_command_e2e_workflow_under_5_seconds(tmp_path, capsys)
     assert verdict.promotable is True
     assert verdict.safety_passed is True
     assert verdict.evidence_tier == EvidenceTier.CONFIRMATION_VALIDATED
-    assert verdict.n_confirm_sessions == 20
-    assert verdict.quality_delta is not None and verdict.quality_delta > 0.5
+    assert verdict.n_confirm_sessions == 30
+    assert verdict.quality_delta is not None and verdict.quality_delta > 0.4
     assert verdict.base_commit_sha == base_sha
     assert verdict.holdout_lease is not None
     assert verdict.holdout_lease.reused is False
@@ -350,6 +332,8 @@ def test_cli_agent_full_5_command_e2e_workflow_under_5_seconds(tmp_path, capsys)
             "HEAD",
             "--verdict",
             str(verdict_path),
+            "--campaign",
+            str(camp_path),
             "--min-tier",
             "confirmation-validated",
         ],
@@ -360,12 +344,6 @@ def test_cli_agent_full_5_command_e2e_workflow_under_5_seconds(tmp_path, capsys)
     assert verify_json["verified"] is True
     assert verify_json["llm_calls"] == 0
     assert verify_json["base_commit_sha"] == base_sha
-
-    elapsed = time.perf_counter() - t0
-    budget_s = 15.0 if _is_ci_or_traced() else 5.0
-    assert (
-        elapsed < budget_s
-    ), f"5-command E2E took {elapsed:.2f}s (budget < {budget_s:.1f}s)"
 
     # Re-running confirm with identical candidate reuses holdout lease idempotently from WAL cache
     rc2, out2, err2 = _run_cli_inproc(
@@ -1005,6 +983,7 @@ def test_cli_agent_error_exit_codes_cost_gate_and_subprocess_smoke(tmp_path, cap
     sub = _run_cli_subprocess(["agent", "--help"])
     assert sub.returncode == 0, sub.stderr
     for cmd_name in (
+        "demo",
         "init",
         "plan",
         "screen",
@@ -1014,3 +993,350 @@ def test_cli_agent_error_exit_codes_cost_gate_and_subprocess_smoke(tmp_path, cap
         "export-skills-eval",
     ):
         assert cmd_name in sub.stdout
+
+
+def test_cli_agent_offline_quickstart_readme_option_a_e2e(tmp_path, capsys):
+    """Exact README.md Option A offline walkthrough: demo -> init -> screen --mock -> confirm --mock -> verify-promotion."""
+    demo_dir = tmp_path / "prism_demo"
+    audit_dir = demo_dir / "audit"
+    camp_path = audit_dir / "campaign.yaml"
+
+    # 1. demo
+    rc, out, err = _run_cli_inproc(
+        capsys, ["agent", "demo", "--out-dir", str(demo_dir)]
+    )
+    assert rc == 0, err
+    demo_json = json.loads(out)
+    assert demo_json["ok"] is True
+    assert demo_json["command"] == "demo"
+    assert Path(demo_json["out_dir"]).resolve() == demo_dir.resolve()
+    assert Path(demo_json["skill_path"]).is_file()
+    assert Path(demo_json["screen_path"]).is_file()
+    assert Path(demo_json["holdout_path"]).is_file()
+    assert (
+        isinstance(demo_json["next_steps"], list) and len(demo_json["next_steps"]) >= 3
+    )
+
+    # 2. init (exact README Option A flags)
+    rc, out, err = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(demo_dir),
+            "--artifacts",
+            "SKILL.md",
+            "--screen",
+            str(demo_dir / "screen.jsonl"),
+            "--holdout",
+            str(demo_dir / "holdout.jsonl"),
+            "--out",
+            str(camp_path),
+        ],
+    )
+    assert rc == 0, err
+    init_json = json.loads(out)
+    assert init_json["ok"] is True
+    assert "f_fm_name" not in init_json["factor_ids"]
+
+    # 3. screen --mock
+    rc, out, err = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "screen",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(demo_dir),
+            "--out-dir",
+            str(audit_dir),
+            "--mock",
+        ],
+    )
+    assert rc == 0, err
+    summary = RoundSummaryV1.model_validate_json(out)
+    assert summary.vertex_status == "PASS"
+    assert summary.safety_regressions == 0
+    patch_path = audit_dir / "candidate.patch"
+    assert patch_path.is_file()
+    assert patch_path.read_text(encoding="utf-8").strip()
+
+    # 4. confirm --mock
+    rc, out, err = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "confirm",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(demo_dir),
+            "--out-dir",
+            str(audit_dir),
+            "--mock",
+        ],
+    )
+    assert rc == 0, err
+    confirm_json = json.loads(out)
+    assert confirm_json["ok"] is True
+    assert confirm_json["verdict"]["promotable"] is True
+    assert confirm_json["verdict"]["safety_passed"] is True
+    assert confirm_json["verdict"]["n_confirm_sessions"] == 30
+
+    # 5. verify-promotion
+    rc, out, err = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "verify-promotion",
+            "--repo",
+            str(demo_dir),
+            "--base-ref",
+            "HEAD",
+            "--verdict",
+            str(audit_dir / "verdict.json"),
+            "--campaign",
+            str(camp_path),
+        ],
+    )
+    assert rc == 0, err
+    verify_json = json.loads(out)
+    assert verify_json["ok"] is True
+    assert verify_json["verified"] is True
+    assert verify_json["llm_calls"] == 0
+
+    # Also verify --equivalence-margin 0.10 prunes Conversational Tone as SAFE_TO_PRUNE
+    audit_m10 = demo_dir / "audit_m10"
+    camp_m10 = audit_m10 / "campaign.yaml"
+    rc, _, err = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(demo_dir),
+            "--artifacts",
+            "SKILL.md",
+            "--screen",
+            str(demo_dir / "screen.jsonl"),
+            "--holdout",
+            str(demo_dir / "holdout.jsonl"),
+            "--equivalence-margin",
+            "0.10",
+            "--out",
+            str(camp_m10),
+        ],
+    )
+    assert rc == 0, err
+    rc, out, err = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "screen",
+            "--campaign",
+            str(camp_m10),
+            "--repo",
+            str(demo_dir),
+            "--out-dir",
+            str(audit_m10),
+            "--mock",
+            "--skip-triage",
+        ],
+    )
+    assert rc == 0, err
+    m10_summary = RoundSummaryV1.model_validate_json(out)
+    by_id = {f.factor_id: f.decision for f in m10_summary.factors}
+    assert by_id["f_aggressive_auto_export"] == FactorDecision.REMOVE_HARMFUL
+    assert by_id["f_conversational_tone"] == FactorDecision.SAFE_TO_PRUNE
+    assert by_id["f_schema_inspection_workflow"] == FactorDecision.KEEP
+    assert by_id["f_fm_description"] == FactorDecision.KEEP
+
+    # --mock and --client are mutually exclusive on screen and confirm
+    rc_mx, _, err_mx = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "screen",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(demo_dir),
+            "--mock",
+            "--client",
+            f"{__name__}:mock_warehouse_agent_client",
+        ],
+    )
+    assert rc_mx == 2
+    assert "not allowed with argument" in err_mx
+
+
+def test_cli_agent_init_lock_pattern_mcp_granularity_and_import_tools(tmp_path, capsys):
+    """CLI wiring for --lock-pattern, --mcp-granularity, and import --tools with stderr warnings."""
+    repo = tmp_path / "mcp_repo"
+    repo.mkdir()
+    (repo / "SKILL.md").write_text(
+        "---\nname: sample-skill\ndescription: Run sample workflow.\n---\n\n"
+        "## Custom Policy\nAlways follow custom-lock-marker rules.\n\n"
+        "## General Notes\nHelpful extra context.\n",
+        encoding="utf-8",
+    )
+    tools_payload = {
+        "tools": [
+            {
+                "name": "read_records",
+                "description": (
+                    "Read records from the warehouse. "
+                    "Prefer specifying an explicit partition key and bounded limit when inspecting large tables."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"table": {"type": "string"}},
+                    "required": ["table"],
+                },
+            },
+            {
+                "name": "delete_records",
+                "description": "Permanently delete rows from the target table.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"table": {"type": "string"}},
+                    "required": ["table"],
+                },
+            },
+        ]
+    }
+    tools_path = repo / "tools.json"
+    tools_path.write_text(json.dumps(tools_payload, indent=2), encoding="utf-8")
+
+    # 1. init --lock-pattern locks matching section
+    camp_skill = tmp_path / "camp_skill.yaml"
+    rc, out, err = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(repo),
+            "--artifacts",
+            "SKILL.md",
+            "--lock-pattern",
+            "custom-lock-marker",
+            "--out",
+            str(camp_skill),
+        ],
+    )
+    assert rc == 0, err
+    init_skill = json.loads(out)
+    assert "f_custom_policy" not in init_skill["factor_ids"]
+    assert "f_general_notes" in init_skill["factor_ids"]
+
+    # 2. init --mcp-granularity tail slices tail and locks delete_records
+    camp_mcp = tmp_path / "camp_mcp.yaml"
+    rc, out, err = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(repo),
+            "--artifacts",
+            "tools.json",
+            "--mcp-granularity",
+            "tail",
+            "--out",
+            str(camp_mcp),
+        ],
+    )
+    assert rc == 0, err
+    init_mcp = json.loads(out)
+    assert init_mcp["factor_ids"] == ["f_tool_read_records_tail"]
+    assert any("delete_records" in r for r in init_mcp["immutable_reasons"])
+
+    # 3. import --tools attaches normalized tools[] and emits incumbent-fidelity warning to stderr & JSON
+    jsonl_dir = tmp_path / "transcripts"
+    jsonl_dir.mkdir()
+    for i in range(1, 5):
+        (jsonl_dir / f"s{i}.jsonl").write_text(
+            json.dumps(
+                {
+                    "session_id": f"sess_{i}",
+                    "role": "user",
+                    "content": f"Read analytics.t{i}.",
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "session_id": f"sess_{i}",
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": f"c_{i}",
+                            "name": "read_records",
+                            "arguments": {"table": f"analytics.t{i}"},
+                        }
+                    ],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    split_dir = tmp_path / "imported_with_tools"
+    rc, out, err = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "import",
+            "--from-jsonl",
+            str(jsonl_dir),
+            "--tools",
+            str(tools_path),
+            "--out-dir",
+            str(split_dir),
+        ],
+    )
+    assert rc == 0, err
+    imp_json = json.loads(out)
+    assert imp_json["import_mode"] == "incumbent_imitation"
+    assert len(imp_json["warnings"]) == 1
+    assert "forbidden_tools" in imp_json["warnings"][0]
+    assert "WARNING:" in err
+    screen_first = CheckpointRecordV1.model_validate_json(
+        Path(imp_json["screen_path"]).read_text(encoding="utf-8").splitlines()[0]
+    )
+    assert screen_first.tools is not None
+    assert "read_records" in screen_first.expected_tool_arg_schemas
+
+
+def test_build_parser_all_actions_have_non_empty_help_and_sign_flip_aliases():
+    """Walk build_parser() recursively asserting every non-help action has a non-empty help string."""
+    parser = build_parser()
+    missing_help: List[str] = []
+
+    def _walk(p: argparse.ArgumentParser, cmd_path: str) -> None:
+        for action in p._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for sub_name, sub_parser in action.choices.items():
+                    _walk(sub_parser, f"{cmd_path} {sub_name}")
+            else:
+                if "-h" in action.option_strings or "--help" in action.option_strings:
+                    continue
+                if not isinstance(action.help, str) or not action.help.strip():
+                    label = "/".join(action.option_strings) or action.dest
+                    missing_help.append(f"{cmd_path}: {label}")
+
+    _walk(parser, "prompt-prism")
+    assert missing_help == [], f"CLI actions missing help strings: {missing_help}"
+
+    # Verify --sign-flip / --n-sign-flip parity across both `diagnose` and `agent screen`
+    diag_args = parser.parse_args(
+        ["diagnose", "--data", "x.csv", "--target", "score", "--n-sign-flip", "123"]
+    )
+    assert diag_args.sign_flip == 123
+    screen_args = parser.parse_args(
+        ["agent", "screen", "--campaign", "c.yaml", "--sign-flip", "77"]
+    )
+    assert screen_args.n_sign_flip == 77

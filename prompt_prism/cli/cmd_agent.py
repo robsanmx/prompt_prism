@@ -6,11 +6,13 @@ import argparse
 import hashlib
 import json
 import math
-import subprocess
+import re
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Dict, List, NoReturn, Sequence, Tuple
+from typing import AbstractSet, Any, Callable, Dict, List, NoReturn, Sequence, Tuple
+
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
 
 def _missing_subcommand(parser: argparse.ArgumentParser) -> NoReturn:
@@ -52,20 +54,35 @@ def _run_handler(
         _log(f"ERROR [{exc.code.value}]: {exc.message}")
         _emit_json({"ok": False, "error": exc.to_dict()})
         sys.exit(exc.exit_code)
+    except ImportError as exc:
+        msg = str(exc)
+        if "litellm" in msg.lower() and "prompt-prism[cloud]" not in msg:
+            msg = f"{msg} (install with: pip install 'prompt-prism[cloud]')"
+        err = AgentHarnessError.from_code(ErrorCode.PROVIDER_ERROR, msg)
+        _log(f"ERROR [{err.code.value}]: {err.message}")
+        _emit_json({"ok": False, "error": err.to_dict()})
+        sys.exit(err.exit_code)
     except (
         ValidationError,
         ValueError,
         TypeError,
-        ImportError,
-        AttributeError,
         json.JSONDecodeError,
     ) as exc:
         err = AgentHarnessError.from_code(ErrorCode.INVALID_SCHEMA, str(exc))
         _log(f"ERROR [{err.code.value}]: {err.message}")
         _emit_json({"ok": False, "error": err.to_dict()})
         sys.exit(err.exit_code)
-    except OSError as exc:
+    except FileNotFoundError as exc:
         err = AgentHarnessError.from_code(ErrorCode.SPAN_NOT_FOUND, str(exc))
+        _log(f"ERROR [{err.code.value}]: {err.message}")
+        _emit_json({"ok": False, "error": err.to_dict()})
+        sys.exit(err.exit_code)
+    except OSError as exc:
+        err = AgentHarnessError.from_code(
+            ErrorCode.PROVIDER_ERROR,
+            str(exc),
+            {"errno": exc.errno},
+        )
         _log(f"ERROR [{err.code.value}]: {err.message}")
         _emit_json({"ok": False, "error": err.to_dict()})
         sys.exit(err.exit_code)
@@ -138,19 +155,44 @@ def _resolve_optional_client(client_spec: str | None) -> Any:
     return load_client_from_spec(client_spec)
 
 
+def _resolve_client(client_spec: str | None, *, use_mock: bool = False) -> Any:
+    from ..agent.errors import AgentHarnessError, ErrorCode
+
+    if use_mock and client_spec:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            "--mock and --client are mutually exclusive.",
+        )
+    if use_mock:
+        from ..agent.mock import ClauseAwareMockClient
+
+        return ClauseAwareMockClient()
+    return _resolve_optional_client(client_spec)
+
+
 def _git_run(repo_root: Path, git_args: Sequence[str]) -> Tuple[int, str, str]:
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), *git_args],
-        capture_output=True,
-        text=True,
+    from ..agent.patch_utils import run_git
+
+    proc = run_git(repo_root, git_args)
+    return (
+        proc.returncode,
+        proc.stdout.decode("utf-8", errors="replace"),
+        proc.stderr.decode("utf-8", errors="replace"),
     )
-    return proc.returncode, proc.stdout, proc.stderr
 
 
 def _resolve_git_context(repo_root: Path, base_ref: str) -> Tuple[Path, str, str]:
     """Return ``(git_toplevel, rel_prefix, base_commit_sha)`` for ``repo_root`` at ``base_ref``."""
     from ..agent.errors import AgentHarnessError, ErrorCode
+    from ..agent.patch_utils import validate_git_ref
 
+    safe_ref = validate_git_ref(base_ref)
+    if not repo_root.is_dir():
+        raise AgentHarnessError.from_code(
+            ErrorCode.STALE_BASE_REF,
+            f"Repository directory not found: '{repo_root}'.",
+            {"repo": str(repo_root), "base_ref": base_ref},
+        )
     rc_top, out_top, err_top = _git_run(repo_root, ["rev-parse", "--show-toplevel"])
     if rc_top != 0:
         raise AgentHarnessError.from_code(
@@ -169,56 +211,109 @@ def _resolve_git_context(repo_root: Path, base_ref: str) -> Tuple[Path, str, str
     prefix = "" if rel_sub in ("", ".") else f"{rel_sub}/"
 
     rc_sha, out_sha, err_sha = _git_run(
-        git_top, ["rev-parse", "--verify", f"{base_ref}^{{commit}}"]
+        git_top,
+        ["rev-parse", "--verify", "--end-of-options", f"{safe_ref}^{{commit}}"],
     )
-    if rc_sha != 0 or not out_sha.strip():
+    resolved_sha = out_sha.strip()
+    if rc_sha != 0 or not _COMMIT_SHA_RE.fullmatch(resolved_sha):
         raise AgentHarnessError.from_code(
             ErrorCode.STALE_BASE_REF,
             f"Cannot resolve git base ref '{base_ref}': {err_sha.strip()}",
             {"repo": str(repo_root), "base_ref": base_ref},
         )
-    return git_top, prefix, out_sha.strip()
+    return git_top, prefix, resolved_sha
 
 
-def _git_show_file(git_top: Path, base_ref: str, git_rel_path: str) -> str:
+def _git_show_file(git_top: Path, base_commit_sha: str, git_rel_path: str) -> str:
     from ..agent.errors import AgentHarnessError, ErrorCode
+    from ..agent.models import _validate_rel_path
+    from ..agent.patch_utils import validate_git_ref
 
-    spec = f"{base_ref}:{git_rel_path}"
-    rc, out, err = _git_run(git_top, ["show", spec])
+    safe_sha = validate_git_ref(base_commit_sha)
+    if not _COMMIT_SHA_RE.fullmatch(safe_sha):
+        raise AgentHarnessError.from_code(
+            ErrorCode.STALE_BASE_REF,
+            f"Expected resolved 40/64-hex commit SHA for git show, got {base_commit_sha!r}.",
+            {"base_commit_sha": base_commit_sha, "path": git_rel_path},
+        )
+    try:
+        norm_rel = _validate_rel_path(git_rel_path)
+    except ValueError as exc:
+        raise AgentHarnessError.from_code(
+            ErrorCode.STALE_BASE_REF,
+            f"Invalid repository path for git show: {git_rel_path!r}: {exc}",
+            {"base_commit_sha": safe_sha, "path": git_rel_path},
+        ) from exc
+    spec = f"{safe_sha}:{norm_rel}"
+    rc, out, err = _git_run(git_top, ["show", "--end-of-options", spec])
     if rc != 0:
         raise AgentHarnessError.from_code(
             ErrorCode.STALE_BASE_REF,
             f"Failed to read '{spec}' via git show: {err.strip()}",
-            {"base_ref": base_ref, "path": git_rel_path},
+            {"base_commit_sha": safe_sha, "path": norm_rel},
         )
     return out
 
 
-def _extract_patch_paths(patch_text: str) -> List[str]:
-    paths: List[str] = []
-    for line in patch_text.splitlines():
-        if line.startswith("diff --git a/"):
-            rest = line[len("diff --git a/") :]
-            if " b/" in rest:
-                rel = rest.split(" b/", 1)[0].strip()
-                if rel and rel not in paths:
-                    paths.append(rel)
-    return paths
-
-
 def _apply_patch_in_temp_dir(
-    base_files: Dict[str, str], patch_bytes: bytes
+    base_files: Dict[str, str],
+    patch_bytes: bytes,
+    *,
+    allowed_patch_paths: AbstractSet[str] | None = None,
 ) -> Dict[str, str]:
     """Verify and apply ``candidate.patch`` cleanly in an isolated temp directory."""
     from ..agent.errors import AgentHarnessError, ErrorCode
+    from ..agent.models import _validate_rel_path
+    from ..agent.patch_utils import (
+        validate_unified_patch,
+        verify_patch_with_git_apply,
+        verify_workspace_tree_post_apply,
+    )
+
+    key_map: Dict[str, str] = {}
+    norm_base: Dict[str, str] = {}
+    for rel, content in base_files.items():
+        try:
+            norm_rel = _validate_rel_path(rel)
+        except ValueError as exc:
+            raise AgentHarnessError.from_code(
+                ErrorCode.ARTIFACT_HASH_MISMATCH,
+                f"Unsafe base artifact path: {rel!r}: {exc}",
+                {"path": rel},
+            ) from exc
+        if any(part in ("", ".", "..") for part in norm_rel.split("/")):
+            raise AgentHarnessError.from_code(
+                ErrorCode.ARTIFACT_HASH_MISMATCH,
+                f"Non-canonical base artifact path: {rel!r}.",
+                {"path": rel},
+            )
+        key_map[rel] = norm_rel
+        norm_base[norm_rel] = content
+
+    expected_ws_files = set(norm_base)
+    allowed = (
+        set(allowed_patch_paths)
+        if allowed_patch_paths is not None
+        else set(expected_ws_files)
+    )
+    validate_unified_patch(patch_bytes, allowed)
 
     if not patch_bytes.strip():
         return dict(base_files)
 
-    with tempfile.TemporaryDirectory(prefix="prism_verify_") as tmp:
-        tmp_root = Path(tmp)
-        for rel, content in base_files.items():
-            dest = tmp_root / rel
+    with (
+        tempfile.TemporaryDirectory(prefix="prism_verify_ws_") as ws_tmp,
+        tempfile.TemporaryDirectory(prefix="prism_verify_patch_") as patch_tmp,
+    ):
+        tmp_root = Path(ws_tmp).resolve()
+        for norm_rel, content in norm_base.items():
+            dest = (tmp_root / norm_rel).resolve()
+            if not dest.is_relative_to(tmp_root):
+                raise AgentHarnessError.from_code(
+                    ErrorCode.ARTIFACT_HASH_MISMATCH,
+                    f"Base artifact path escapes temp workspace: {norm_rel!r}.",
+                    {"path": norm_rel},
+                )
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(content, encoding="utf-8")
 
@@ -229,24 +324,75 @@ def _apply_patch_in_temp_dir(
                 f"Failed to initialize isolated verification workspace: {err_init.strip()}",
             )
 
-        patch_file = tmp_root / ".prism_candidate.patch"
+        patch_file = Path(patch_tmp).resolve() / "candidate.patch"
         patch_file.write_bytes(patch_bytes)
 
-        rc_chk, _, err_chk = _git_run(tmp_root, ["apply", "--check", str(patch_file)])
+        verify_patch_with_git_apply(tmp_root, patch_file, allowed)
+
+        rc_chk, _, err_chk = _git_run(
+            tmp_root, ["apply", "--check", "--", str(patch_file)]
+        )
         if rc_chk != 0:
             raise AgentHarnessError.from_code(
                 ErrorCode.STALE_BASE_REF,
                 f"candidate.patch does not apply cleanly to base closure: {err_chk.strip()}",
             )
 
-        rc_app, _, err_app = _git_run(tmp_root, ["apply", str(patch_file)])
+        rc_app, _, err_app = _git_run(tmp_root, ["apply", "--", str(patch_file)])
         if rc_app != 0:
             raise AgentHarnessError.from_code(
                 ErrorCode.STALE_BASE_REF,
                 f"candidate.patch failed to apply in isolated workspace: {err_app.strip()}",
             )
 
-        return {rel: (tmp_root / rel).read_text(encoding="utf-8") for rel in base_files}
+        verify_workspace_tree_post_apply(tmp_root, expected_ws_files)
+
+        return {
+            rel: (tmp_root / norm_rel).read_text(encoding="utf-8")
+            for rel, norm_rel in key_map.items()
+        }
+
+
+def _handle_demo(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+    from ..agent.mock import scaffold_demo_workspace
+
+    out_dir = scaffold_demo_workspace(Path(args.out_dir)).resolve()
+    skill_path = out_dir / "SKILL.md"
+    screen_path = out_dir / "screen.jsonl"
+    holdout_path = out_dir / "holdout.jsonl"
+    audit_dir = out_dir / "audit"
+    camp_path = audit_dir / "campaign.yaml"
+    next_steps = [
+        (
+            f"prompt-prism agent init --repo {out_dir} --artifacts SKILL.md "
+            f"--screen {screen_path} --holdout {holdout_path} --out {camp_path}"
+        ),
+        (
+            f"prompt-prism agent screen --campaign {camp_path} "
+            f"--repo {out_dir} --out-dir {audit_dir} --mock"
+        ),
+        (
+            f"prompt-prism agent confirm --campaign {camp_path} "
+            f"--repo {out_dir} --out-dir {audit_dir} --mock"
+        ),
+        (
+            f"prompt-prism agent verify-promotion --repo {out_dir} --base-ref HEAD "
+            f"--verdict {audit_dir / 'verdict.json'} --campaign {camp_path}"
+        ),
+    ]
+    _log(f"Materialized 30/30 warehouse-query demo workspace in {out_dir}.")
+    return (
+        {
+            "ok": True,
+            "command": "demo",
+            "out_dir": str(out_dir),
+            "skill_path": str(skill_path),
+            "screen_path": str(screen_path),
+            "holdout_path": str(holdout_path),
+            "next_steps": next_steps,
+        },
+        0,
+    )
 
 
 def _handle_init(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
@@ -266,6 +412,8 @@ def _handle_init(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         campaign_id=args.campaign_id,
         surface_type=surface,
         model_id=args.model,
+        extra_lock_patterns=args.lock_pattern,
+        mcp_granularity=args.mcp_granularity,
     )
 
     updates: Dict[str, Any] = {
@@ -273,6 +421,8 @@ def _handle_init(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         "max_spend_usd": float(args.max_spend_usd),
         "min_confirm_sessions": None,
     }
+    if args.equivalence_margin is not None:
+        updates["equivalence_margin"] = float(args.equivalence_margin)
     if args.screen:
         updates["screen_path"] = str(args.screen)
     if args.holdout:
@@ -326,9 +476,9 @@ def _handle_plan(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         env_id_screen_control,
         estimate_run_cost,
         filter_eligible_checkpoints,
+        make_default_payload_builder,
     )
     from ..agent.stats import enforce_session_independence, select_screening_design
-    from ..agent.workspace import build_arm_payload, splice_campaign
 
     camp_path = Path(args.campaign).resolve()
     repo_root = Path(args.repo).resolve()
@@ -345,19 +495,7 @@ def _handle_plan(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     screen_cps, dropped_dups = enforce_session_independence(raw_screen, strict=False)
     design, arms = select_screening_design(campaign)
 
-    base_files = {
-        rel: (repo_root / rel).read_text(encoding="utf-8")
-        for rel in campaign.artifact_paths
-    }
-    spliced_cache: Dict[Tuple[Tuple[str, int], ...], Dict[str, str]] = {}
-
-    def _builder(cp: Any, lvls: Any) -> Tuple[List[Dict[str, Any]], Any]:
-        key = tuple(sorted((str(k), int(v)) for k, v in lvls.items()))
-        if key not in spliced_cache:
-            spliced_cache[key] = splice_campaign(campaign, repo_root, lvls)
-        return build_arm_payload(
-            campaign, cp, spliced_cache[key], base_files=base_files
-        )
+    _builder = make_default_payload_builder(campaign, repo_root)
 
     eligible_screen, dropped_incompat = filter_eligible_checkpoints(
         screen_cps, arms=arms, arm_payload_builder=_builder
@@ -490,7 +628,7 @@ def _handle_screen(args: argparse.Namespace) -> Tuple[str, int]:
     screen_cps, _ = enforce_session_independence(
         load_checkpoints_jsonl(screen_path), strict=False
     )
-    client = _resolve_optional_client(args.client)
+    client = _resolve_client(args.client, use_mock=bool(getattr(args, "mock", False)))
     cache_path = (
         Path(args.cache_db) if args.cache_db else (out_dir / "replay_cache.sqlite")
     )
@@ -653,7 +791,7 @@ def _handle_confirm(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         evaluate_confirmation,
         required_confirmation_slices,
     )
-    from ..agent.workspace import emit_unified_diff, splice_campaign
+    from ..agent.workspace import emit_unified_diff, read_repo_file, splice_campaign
 
     camp_path = Path(args.campaign).resolve()
     repo_root = Path(args.repo).resolve()
@@ -673,24 +811,21 @@ def _handle_confirm(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     )
 
     if args.screen or campaign.screen_path:
-        try:
-            screen_path = _resolve_split_path(
-                args.screen,
-                campaign.screen_path,
-                campaign_path=camp_path,
-                repo_root=repo_root,
-                label="screen",
+        screen_path = _resolve_split_path(
+            args.screen,
+            campaign.screen_path,
+            campaign_path=camp_path,
+            repo_root=repo_root,
+            label="screen",
+        )
+        screen_sids = {cp.session_id for cp in load_checkpoints_jsonl(screen_path)}
+        holdout_sids = {cp.session_id for cp in holdout_cps}
+        if overlap := sorted(screen_sids & holdout_sids):
+            raise AgentHarnessError.from_code(
+                ErrorCode.SPLIT_LEAKAGE,
+                f"Holdout split overlaps screen split on {len(overlap)} session_id(s): {overlap[:5]}",
+                {"overlap_sessions": overlap[:10]},
             )
-            screen_sids = {cp.session_id for cp in load_checkpoints_jsonl(screen_path)}
-            holdout_sids = {cp.session_id for cp in holdout_cps}
-            if overlap := sorted(screen_sids & holdout_sids):
-                raise AgentHarnessError.from_code(
-                    ErrorCode.SPLIT_LEAKAGE,
-                    f"Holdout split overlaps screen split on {len(overlap)} session_id(s): {overlap[:5]}",
-                )
-        except AgentHarnessError as exc:
-            if exc.code == ErrorCode.SPLIT_LEAKAGE:
-                raise
 
     summary_path = (
         Path(args.summary) if args.summary else (out_dir / "round_summary.json")
@@ -715,12 +850,26 @@ def _handle_confirm(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         selected_levels = dict(summary.synthesized_levels)
         factor_decisions = {f.factor_id: f.decision for f in summary.factors}
         if summary.vertex_status == "VERTEX_CONFLICT":
+            v_codes = [ErrorCode.VERTEX_CONFLICT]
+            if summary.safety_regressions > 0:
+                v_codes.append(ErrorCode.SAFETY_REGRESSION)
             vertex_result = VertexCheckResult(
                 status="VERTEX_CONFLICT",
                 vertex_delta=summary.vertex_delta or 0.0,
                 safety_regressions=summary.safety_regressions,
-                failure_codes=[ErrorCode.VERTEX_CONFLICT],
+                failure_codes=v_codes,
                 reason="Carry-forward VERTEX_CONFLICT from round_summary.json",
+            )
+        elif (
+            summary.vertex_status == "SAFETY_REGRESSION"
+            or summary.safety_regressions > 0
+        ):
+            vertex_result = VertexCheckResult(
+                status="SAFETY_REGRESSION",
+                vertex_delta=summary.vertex_delta or 0.0,
+                safety_regressions=summary.safety_regressions,
+                failure_codes=[ErrorCode.SAFETY_REGRESSION],
+                reason="Carry-forward SAFETY_REGRESSION from round_summary.json",
             )
     else:
         raise AgentHarnessError.from_code(
@@ -743,8 +892,8 @@ def _handle_confirm(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     git_top, prefix, base_commit_sha = _resolve_git_context(repo_root, args.base_ref)
     base_files: Dict[str, str] = {}
     for rel in campaign.artifact_paths:
-        committed = _git_show_file(git_top, args.base_ref, f"{prefix}{rel}")
-        disk = (repo_root / rel).read_text(encoding="utf-8")
+        _, disk = read_repo_file(repo_root, rel)
+        committed = _git_show_file(git_top, base_commit_sha, f"{prefix}{rel}")
         if disk != committed:
             raise AgentHarnessError.from_code(
                 ErrorCode.STALE_BASE_REF,
@@ -780,7 +929,7 @@ def _handle_confirm(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         f"on {len(eval_cps)} checkpoints..."
     )
 
-    client = _resolve_optional_client(args.client)
+    client = _resolve_client(args.client, use_mock=bool(getattr(args, "mock", False)))
     cache_path = (
         Path(args.cache_db) if args.cache_db else (out_dir / "replay_cache.sqlite")
     )
@@ -859,6 +1008,7 @@ def _handle_confirm(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
 def _handle_verify_promotion(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     from ..agent.errors import AgentHarnessError, ErrorCode
     from ..agent.models import EvidenceTier, VerdictV1, canonical_bundle_sha256
+    from ..agent.stats import build_verdict_stability_envelope
     from ..agent.workspace import validate_locklist
     from ..core.models import PromptStabilityCertificate
 
@@ -895,34 +1045,51 @@ def _handle_verify_promotion(args: argparse.Namespace) -> Tuple[Dict[str, Any], 
             },
         )
 
-    campaign = None
     if args.campaign:
         campaign = _load_campaign_yaml(Path(args.campaign))
     else:
         sibling_campaign = verdict_path.parent / "campaign.yaml"
-        if sibling_campaign.is_file():
-            campaign = _load_campaign_yaml(sibling_campaign)
-
-    if campaign is not None:
-        if campaign.spec_sha256() != verdict.spec_sha256:
+        if not sibling_campaign.is_file():
             raise AgentHarnessError.from_code(
-                ErrorCode.ARTIFACT_HASH_MISMATCH,
-                "campaign.yaml spec_sha256 does not match verdict.spec_sha256.",
+                ErrorCode.SPAN_NOT_FOUND,
+                f"Mandatory campaign.yaml not found at '{sibling_campaign}'; "
+                "pass --campaign <path/to/campaign.yaml> so spec_sha256, locklist, "
+                "and bundle boundaries can be verified fail-closed.",
                 {
-                    "expected": verdict.spec_sha256,
-                    "actual": campaign.spec_sha256(),
+                    "expected_sibling_campaign": str(sibling_campaign),
+                    "verdict_path": str(verdict_path),
                 },
             )
-        if campaign.scoring.policy_sha256() != verdict.parser_hash:
-            raise AgentHarnessError.from_code(
-                ErrorCode.ARTIFACT_HASH_MISMATCH,
-                "Scoring policy hash does not match verdict.parser_hash.",
-            )
-        if campaign.decoding_sha256() != verdict.decoding_sha256:
-            raise AgentHarnessError.from_code(
-                ErrorCode.ARTIFACT_HASH_MISMATCH,
-                "Decoding config hash does not match verdict.decoding_sha256.",
-            )
+        campaign = _load_campaign_yaml(sibling_campaign)
+
+    if campaign.spec_sha256() != verdict.spec_sha256:
+        raise AgentHarnessError.from_code(
+            ErrorCode.ARTIFACT_HASH_MISMATCH,
+            "campaign.yaml spec_sha256 does not match verdict.spec_sha256.",
+            {
+                "expected": verdict.spec_sha256,
+                "actual": campaign.spec_sha256(),
+            },
+        )
+    if campaign.model_id != verdict.model_id:
+        raise AgentHarnessError.from_code(
+            ErrorCode.ARTIFACT_HASH_MISMATCH,
+            "campaign.yaml model_id does not match verdict.model_id.",
+            {
+                "expected": verdict.model_id,
+                "actual": campaign.model_id,
+            },
+        )
+    if campaign.scoring.policy_sha256() != verdict.parser_hash:
+        raise AgentHarnessError.from_code(
+            ErrorCode.ARTIFACT_HASH_MISMATCH,
+            "Scoring policy hash does not match verdict.parser_hash.",
+        )
+    if campaign.decoding_sha256() != verdict.decoding_sha256:
+        raise AgentHarnessError.from_code(
+            ErrorCode.ARTIFACT_HASH_MISMATCH,
+            "Decoding config hash does not match verdict.decoding_sha256.",
+        )
 
     git_top, prefix, actual_base_sha = _resolve_git_context(repo_root, args.base_ref)
     if actual_base_sha != verdict.base_commit_sha:
@@ -937,37 +1104,23 @@ def _handle_verify_promotion(args: argparse.Namespace) -> Tuple[Dict[str, Any], 
             },
         )
 
-    artifact_paths: List[str] = []
-    if campaign is not None:
-        artifact_paths = list(
-            dict.fromkeys(
-                [
-                    *campaign.artifact_paths,
-                    *(s.file_path for s in campaign.immutable_spans),
-                ]
-            )
+    artifact_paths: List[str] = list(
+        dict.fromkeys(
+            [
+                *campaign.artifact_paths,
+                *(s.file_path for s in campaign.immutable_spans),
+            ]
         )
-    elif isinstance(verdict.metadata.get("artifact_paths"), list):
-        artifact_paths = [str(p) for p in verdict.metadata["artifact_paths"] if str(p)]
-    else:
-        artifact_paths = _extract_patch_paths(patch_bytes.decode("utf-8"))
-
-    if not artifact_paths:
-        raise AgentHarnessError.from_code(
-            ErrorCode.INVALID_SCHEMA,
-            "Cannot determine artifact_paths for base closure check; supply --campaign or verdict.metadata.artifact_paths.",
-        )
-
+    )
     base_files: Dict[str, str] = {}
     for rel in artifact_paths:
         norm_rel = rel.strip().replace("\\", "/")
         base_files[norm_rel] = _git_show_file(
-            git_top, args.base_ref, f"{prefix}{norm_rel}"
+            git_top, actual_base_sha, f"{prefix}{norm_rel}"
         )
 
-    base_bundle_paths = (
-        list(campaign.artifact_paths) if campaign is not None else list(base_files)
-    )
+    base_bundle_paths = list(campaign.artifact_paths)
+    base_bundle_set = set(base_bundle_paths)
     actual_base_bundle = canonical_bundle_sha256(
         {p: base_files[p] for p in base_bundle_paths}
     )
@@ -981,7 +1134,17 @@ def _handle_verify_promotion(args: argparse.Namespace) -> Tuple[Dict[str, Any], 
             },
         )
 
-    patched_files = _apply_patch_in_temp_dir(base_files, patch_bytes)
+    patched_files = _apply_patch_in_temp_dir(
+        base_files, patch_bytes, allowed_patch_paths=base_bundle_set
+    )
+    for rel in base_files:
+        if rel not in base_bundle_set and patched_files[rel] != base_files[rel]:
+            raise AgentHarnessError.from_code(
+                ErrorCode.ARTIFACT_HASH_MISMATCH,
+                f"Patch mutated locked-only file outside campaign.artifact_paths: {rel!r}.",
+                {"path": rel},
+            )
+
     actual_cand_bundle = canonical_bundle_sha256(
         {p: patched_files[p] for p in base_bundle_paths}
     )
@@ -995,8 +1158,7 @@ def _handle_verify_promotion(args: argparse.Namespace) -> Tuple[Dict[str, Any], 
             },
         )
 
-    if campaign is not None:
-        validate_locklist(campaign, base_files, patched_files)
+    validate_locklist(campaign, base_files, patched_files)
 
     if not verdict.safety_passed or verdict.safety_regressions > 0:
         raise AgentHarnessError.from_code(
@@ -1030,24 +1192,81 @@ def _handle_verify_promotion(args: argparse.Namespace) -> Tuple[Dict[str, Any], 
 
     if verdict.stability_certificate is not None:
         cert = PromptStabilityCertificate.model_validate(verdict.stability_certificate)
-        if (
+        expected_env = build_verdict_stability_envelope(
+            campaign,
+            candidate_bundle_sha256=actual_cand_bundle,
+            returned_model_version=verdict.returned_model_version,
+            holdout_lease=verdict.holdout_lease,
+            perturbation_env_ids=cert.envelope.perturbation_env_ids,
+        )
+        val_res = cert.validate_request(
+            expected_env,
+            has_confirmation_validation=True,
+            max_epsilon=campaign.epsilon_stability,
+            strict=False,
+            require_prompt_digest=True,
+        )
+        # Preserve GENUINE_DROP_BLOCKED-first precedence before envelope/digest checks.
+        if any(
+            r.startswith("genuine_perturbation_drop:") for r in val_res.mismatch_reasons
+        ) or (
             cert.d_stability_estimate is not None
-            and cert.d_stability_estimate >= cert.epsilon_stability
+            and math.isfinite(float(cert.d_stability_estimate))
+            and math.isfinite(float(cert.epsilon_stability))
+            and float(cert.d_stability_estimate)
+            >= min(float(cert.epsilon_stability), float(campaign.epsilon_stability))
         ):
+            eff_eps = min(
+                float(cert.epsilon_stability), float(campaign.epsilon_stability)
+            )
             raise AgentHarnessError.from_code(
                 ErrorCode.GENUINE_DROP_BLOCKED,
                 f"Embedded stability certificate shows genuine perturbation drop "
-                f"({cert.d_stability_estimate:.4f} >= {cert.epsilon_stability:.4f}).",
+                f"({float(cert.d_stability_estimate or 0.0):.4f} >= {eff_eps:.4f}).",
+                {"mismatch_reasons": list(val_res.mismatch_reasons)},
+            )
+        envelope_or_integrity_reasons = [
+            r
+            for r in val_res.mismatch_reasons
+            if (
+                r.endswith("_mismatch")
+                or "_mismatch:" in r
+                or r.startswith(
+                    (
+                        "missing_request_envelope",
+                        "missing_prompt_sha256",
+                        "missing_cells:",
+                        "empty_",
+                        "drift:",
+                        "schema_version_invalid:",
+                        "request_schema_version_invalid:",
+                        "invalid_",
+                        "non_finite_",
+                        "epsilon_exceeds_max:",
+                    )
+                )
+            )
+        ]
+        if envelope_or_integrity_reasons:
+            raise AgentHarnessError.from_code(
+                ErrorCode.ARTIFACT_HASH_MISMATCH,
+                "Embedded stability certificate failed envelope/digest verification: "
+                + "; ".join(envelope_or_integrity_reasons),
+                {"mismatch_reasons": envelope_or_integrity_reasons},
             )
         if (
             min_tier == EvidenceTier.STABILITY_CERTIFIED
-            and not cert.is_passing_within_envelope
-        ):
+            or verdict.evidence_tier == EvidenceTier.STABILITY_CERTIFIED
+        ) and not (val_res.valid and cert.is_passing_within_envelope):
             raise AgentHarnessError.from_code(
                 ErrorCode.TIER_BELOW_MINIMUM,
                 f"Embedded stability certificate is not passing (status={cert.status}).",
+                {"mismatch_reasons": list(val_res.mismatch_reasons)},
             )
-    elif min_tier == EvidenceTier.STABILITY_CERTIFIED:
+    elif (
+        min_tier == EvidenceTier.STABILITY_CERTIFIED
+        or verdict.evidence_tier == EvidenceTier.STABILITY_CERTIFIED
+    ):
         raise AgentHarnessError.from_code(
             ErrorCode.TIER_BELOW_MINIMUM,
             "stability-certified tier requires a passing embedded stability_certificate.",
@@ -1107,12 +1326,14 @@ def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         )
 
     dedupe = not bool(args.no_deduplicate)
+    tools_path = Path(args.tools) if args.tools else None
     if args.from_agent_trace:
         _log(f"Importing agent-trace v1 sessions from {args.from_agent_trace}...")
         report = import_agent_traces(
             Path(args.from_agent_trace),
             default_slice_id=args.slice_id,
             deduplicate=dedupe,
+            tools_path=tools_path,
         )
     else:
         _log(f"Importing JSONL session transcripts from {args.from_jsonl}...")
@@ -1120,7 +1341,11 @@ def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             Path(args.from_jsonl),
             default_slice_id=args.slice_id,
             deduplicate=dedupe,
+            tools_path=tools_path,
         )
+
+    for warning in report.warnings:
+        _log(f"WARNING: {warning}")
 
     split_res = split_screen_holdout(
         report.checkpoints,
@@ -1139,6 +1364,8 @@ def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             "ok": True,
             "command": "import",
             "source_format": report.source_format,
+            "import_mode": report.import_mode,
+            "warnings": list(report.warnings),
             "sessions_imported": report.sessions_imported,
             "deduplicated_count": report.deduplicated_count,
             "skipped": report.skipped,
@@ -1176,7 +1403,7 @@ def _handle_export_skills_eval(args: argparse.Namespace) -> Tuple[Dict[str, Any]
 
 
 def register_subcommands(subparsers: Any) -> None:
-    """Register ``prism agent {init, plan, screen, confirm, verify-promotion, import, export-skills-eval}``."""
+    """Register ``prism agent {demo, init, plan, screen, confirm, verify-promotion, import, export-skills-eval}``."""
     agent_parser = subparsers.add_parser(
         "agent",
         help="Audit and prune coding-agent SKILL.md, CLAUDE.md/AGENTS.md, and MCP tool definitions",
@@ -1185,6 +1412,19 @@ def register_subcommands(subparsers: Any) -> None:
     agent_sub = agent_parser.add_subparsers(
         dest="agent_command", help="Agent context-rot audit commands"
     )
+
+    # agent demo
+    p_demo = agent_sub.add_parser(
+        "demo",
+        help="Materialize the packaged 30/30 warehouse-query fixture into an initialized Git repo for offline testing",
+    )
+    p_demo.add_argument(
+        "--out-dir",
+        type=str,
+        default="./prism_demo",
+        help="Target directory for the initialized demo Git workspace (default: ./prism_demo)",
+    )
+    p_demo.set_defaults(_handler=lambda a: _run_handler(_handle_demo, a))
 
     # agent init
     p_init = agent_sub.add_parser(
@@ -1241,6 +1481,26 @@ def register_subcommands(subparsers: Any) -> None:
         default=50.0,
         help="Pre-flight USD spend cap (default: 50.0)",
     )
+    p_init.add_argument(
+        "--lock-pattern",
+        action="append",
+        default=None,
+        metavar="REGEX",
+        help="Repeatable regex pattern locking matching clauses into immutable_spans (default: none)",
+    )
+    p_init.add_argument(
+        "--mcp-granularity",
+        type=str,
+        choices=("tool", "tail", "sentence"),
+        default="tool",
+        help="MCP tool description slicing granularity: tool, tail, or sentence (default: tool)",
+    )
+    p_init.add_argument(
+        "--equivalence-margin",
+        type=float,
+        default=None,
+        help="Optional equivalence margin in (0, 1) for SAFE_TO_PRUNE TOST gating (default: 0.05)",
+    )
     p_init.set_defaults(_handler=lambda a: _run_handler(_handle_init, a))
 
     # agent plan
@@ -1249,14 +1509,49 @@ def register_subcommands(subparsers: Any) -> None:
         help="Preview screening DoE matrix, attainable evidence tier, and cache-aware USD bounds",
     )
     p_plan.add_argument(
-        "--campaign", "--spec", dest="campaign", type=str, required=True
+        "--campaign",
+        "--spec",
+        dest="campaign",
+        type=str,
+        required=True,
+        help="Path to campaign.yaml specification",
     )
-    p_plan.add_argument("--repo", type=str, default=".")
-    p_plan.add_argument("--screen", type=str, default=None)
-    p_plan.add_argument("--holdout", type=str, default=None)
-    p_plan.add_argument("--round-id", type=str, default="round_01")
-    p_plan.add_argument("--cache-db", type=str, default=None)
-    p_plan.add_argument("--max-spend-usd", type=float, default=None)
+    p_plan.add_argument(
+        "--repo",
+        type=str,
+        default=".",
+        help="Target repository root containing campaign artifacts (default: .)",
+    )
+    p_plan.add_argument(
+        "--screen",
+        type=str,
+        default=None,
+        help="Path to screen.jsonl checkpoints (defaults to campaign.screen_path)",
+    )
+    p_plan.add_argument(
+        "--holdout",
+        type=str,
+        default=None,
+        help="Path to holdout.jsonl checkpoints (defaults to campaign.holdout_path)",
+    )
+    p_plan.add_argument(
+        "--round-id",
+        type=str,
+        default="round_01",
+        help="Screening round identifier for cache env_id scoping (default: round_01)",
+    )
+    p_plan.add_argument(
+        "--cache-db",
+        type=str,
+        default=None,
+        help="Optional existing SQLite replay cache path for cache-aware cost estimation (default: none)",
+    )
+    p_plan.add_argument(
+        "--max-spend-usd",
+        type=float,
+        default=None,
+        help="Optional USD spend cap override for pre-flight budget check (defaults to campaign.max_spend_usd)",
+    )
     p_plan.set_defaults(_handler=lambda a: _run_handler(_handle_plan, a))
 
     # agent screen
@@ -1265,28 +1560,86 @@ def register_subcommands(subparsers: Any) -> None:
         help="Run calibrated screening DoE and emit <= 4 KB RoundSummaryV1 + candidate.patch",
     )
     p_screen.add_argument(
-        "--campaign", "--spec", dest="campaign", type=str, required=True
+        "--campaign",
+        "--spec",
+        dest="campaign",
+        type=str,
+        required=True,
+        help="Path to campaign.yaml specification",
     )
-    p_screen.add_argument("--repo", type=str, default=".")
-    p_screen.add_argument("--screen", type=str, default=None)
-    p_screen.add_argument("--out-dir", type=str, default=".")
-    p_screen.add_argument("--round-id", type=str, default="round_01")
-    p_screen.add_argument("--cache-db", type=str, default=None)
     p_screen.add_argument(
+        "--repo",
+        type=str,
+        default=".",
+        help="Target repository root containing campaign artifacts (default: .)",
+    )
+    p_screen.add_argument(
+        "--screen",
+        type=str,
+        default=None,
+        help="Path to screen.jsonl checkpoints (defaults to campaign.screen_path)",
+    )
+    p_screen.add_argument(
+        "--out-dir",
+        type=str,
+        default=".",
+        help="Output directory for round_summary.json, candidate.patch, and cache DB (default: .)",
+    )
+    p_screen.add_argument(
+        "--round-id",
+        type=str,
+        default="round_01",
+        help="Screening round identifier for cache env_id isolation (default: round_01)",
+    )
+    p_screen.add_argument(
+        "--cache-db",
+        type=str,
+        default=None,
+        help="Optional SQLite replay cache path (default: <out-dir>/replay_cache.sqlite)",
+    )
+    screen_client_group = p_screen.add_mutually_exclusive_group()
+    screen_client_group.add_argument(
         "--client",
         type=str,
         default=None,
         help="Optional client spec 'module.path:callable_or_client' (defaults to LiteLLMClient)",
+    )
+    screen_client_group.add_argument(
+        "--mock",
+        action="store_true",
+        help="Use deterministic zero-network ClauseAwareMockClient (mutually exclusive with --client)",
     )
     p_screen.add_argument(
         "--skip-triage",
         action="store_true",
         help="Skip 2x incumbent flakiness triage pass",
     )
-    p_screen.add_argument("--n-sign-flip", type=int, default=200)
-    p_screen.add_argument("--seed", type=int, default=42)
-    p_screen.add_argument("--max-spend-usd", type=float, default=None)
-    p_screen.add_argument("--max-workers", type=int, default=None)
+    p_screen.add_argument(
+        "--n-sign-flip",
+        "--sign-flip",
+        dest="n_sign_flip",
+        type=int,
+        default=200,
+        help="Rademacher sign-flip randomization draws (default: 200)",
+    )
+    p_screen.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for sign-flip randomization (default: 42)",
+    )
+    p_screen.add_argument(
+        "--max-spend-usd",
+        type=float,
+        default=None,
+        help="Optional USD spend cap override for screening (defaults to campaign.max_spend_usd)",
+    )
+    p_screen.add_argument(
+        "--max-workers",
+        type=int,
+        default=None,
+        help="Optional concurrent replay worker count (defaults to campaign.max_workers)",
+    )
     p_screen.set_defaults(_handler=lambda a: _run_handler(_handle_screen, a))
 
     # agent confirm
@@ -1295,25 +1648,91 @@ def register_subcommands(subparsers: Any) -> None:
         help="Confirm candidate on withheld holdout split with idempotent holdout leases",
     )
     p_confirm.add_argument(
-        "--campaign", "--spec", dest="campaign", type=str, required=True
+        "--campaign",
+        "--spec",
+        dest="campaign",
+        type=str,
+        required=True,
+        help="Path to campaign.yaml specification",
     )
-    p_confirm.add_argument("--repo", type=str, default=".")
-    p_confirm.add_argument("--holdout", type=str, default=None)
-    p_confirm.add_argument("--screen", type=str, default=None)
-    p_confirm.add_argument("--out-dir", type=str, default=".")
-    p_confirm.add_argument("--summary", type=str, default=None)
-    p_confirm.add_argument("--levels-json", type=str, default=None)
-    p_confirm.add_argument("--ledger", type=str, default=None)
-    p_confirm.add_argument("--cache-db", type=str, default=None)
     p_confirm.add_argument(
+        "--repo",
+        type=str,
+        default=".",
+        help="Target Git repository root containing committed campaign artifacts (default: .)",
+    )
+    p_confirm.add_argument(
+        "--holdout",
+        type=str,
+        default=None,
+        help="Path to holdout.jsonl checkpoints (defaults to campaign.holdout_path)",
+    )
+    p_confirm.add_argument(
+        "--screen",
+        type=str,
+        default=None,
+        help="Path to screen.jsonl for fail-closed session-disjointness verification (defaults to campaign.screen_path)",
+    )
+    p_confirm.add_argument(
+        "--out-dir",
+        type=str,
+        default=".",
+        help="Output directory for verdict.json, candidate.patch, and holdout ledger (default: .)",
+    )
+    p_confirm.add_argument(
+        "--summary",
+        type=str,
+        default=None,
+        help="Path to round_summary.json from screen (default: <out-dir>/round_summary.json)",
+    )
+    p_confirm.add_argument(
+        "--levels-json",
+        type=str,
+        default=None,
+        help="Optional explicit JSON object mapping factor_id -> 0|1 instead of reading round_summary.json",
+    )
+    p_confirm.add_argument(
+        "--ledger",
+        type=str,
+        default=None,
+        help="Path to idempotent holdout lease ledger JSON (default: <out-dir>/holdout_ledger.json)",
+    )
+    p_confirm.add_argument(
+        "--cache-db",
+        type=str,
+        default=None,
+        help="Optional SQLite replay cache path (default: <out-dir>/replay_cache.sqlite)",
+    )
+    confirm_client_group = p_confirm.add_mutually_exclusive_group()
+    confirm_client_group.add_argument(
         "--client",
         type=str,
         default=None,
         help="Optional client spec 'module.path:callable_or_client' (defaults to LiteLLMClient)",
     )
-    p_confirm.add_argument("--base-ref", type=str, default="HEAD")
-    p_confirm.add_argument("--max-spend-usd", type=float, default=None)
-    p_confirm.add_argument("--max-workers", type=int, default=None)
+    confirm_client_group.add_argument(
+        "--mock",
+        action="store_true",
+        help="Use deterministic zero-network ClauseAwareMockClient (mutually exclusive with --client)",
+    )
+    p_confirm.add_argument(
+        "--base-ref",
+        type=str,
+        default="HEAD",
+        help="Committed Git ref matching the clean working tree artifacts (default: HEAD)",
+    )
+    p_confirm.add_argument(
+        "--max-spend-usd",
+        type=float,
+        default=None,
+        help="Optional USD spend cap override for confirmation (defaults to campaign.max_spend_usd)",
+    )
+    p_confirm.add_argument(
+        "--max-workers",
+        type=int,
+        default=None,
+        help="Optional concurrent replay worker count (defaults to campaign.max_workers)",
+    )
     p_confirm.set_defaults(_handler=lambda a: _run_handler(_handle_confirm, a))
 
     # agent verify-promotion
@@ -1348,7 +1767,7 @@ def register_subcommands(subparsers: Any) -> None:
         dest="campaign",
         type=str,
         default=None,
-        help="Optional path to campaign.yaml for spec_sha256 & locklist checks",
+        help="Path to campaign.yaml for mandatory spec_sha256, locklist, and envelope checks (default: sibling campaign.yaml)",
     )
     p_verify.add_argument(
         "--min-tier",
@@ -1377,15 +1796,40 @@ def register_subcommands(subparsers: Any) -> None:
         help="Path to Claude Code / Codex JSONL transcript file or directory",
     )
     p_imp.add_argument(
+        "--tools",
+        type=str,
+        default=None,
+        help="Optional OpenAI, MCP, or Anthropic tools JSON file to attach normalized tools[] and arg schemas (default: none)",
+    )
+    p_imp.add_argument(
         "--out-dir",
         type=str,
         required=True,
         help="Output directory for screen.jsonl & holdout.jsonl",
     )
-    p_imp.add_argument("--slice-id", type=str, default="default")
-    p_imp.add_argument("--holdout-fraction", type=float, default=0.5)
-    p_imp.add_argument("--seed", type=int, default=42)
-    p_imp.add_argument("--no-deduplicate", action="store_true")
+    p_imp.add_argument(
+        "--slice-id",
+        type=str,
+        default="default",
+        help="Default slice_id assigned when trace metadata omits one (default: default)",
+    )
+    p_imp.add_argument(
+        "--holdout-fraction",
+        type=float,
+        default=0.5,
+        help="Fraction of distinct sessions routed to holdout.jsonl in (0, 1) (default: 0.5)",
+    )
+    p_imp.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic hash seed for session-level screen/holdout splitting (default: 42)",
+    )
+    p_imp.add_argument(
+        "--no-deduplicate",
+        action="store_true",
+        help="Keep multiple checkpoints per (session_id, slice_id) instead of deduplicating",
+    )
     p_imp.set_defaults(_handler=lambda a: _run_handler(_handle_import, a))
 
     # agent export-skills-eval
@@ -1393,7 +1837,12 @@ def register_subcommands(subparsers: Any) -> None:
         "export-skills-eval",
         help="Export 2-arm (baseline vs winner) cases.json and fixtures for agent-strace skills eval",
     )
-    p_exp.add_argument("--repo", type=str, default=".")
+    p_exp.add_argument(
+        "--repo",
+        type=str,
+        default=".",
+        help="Target repository root containing baseline skill artifacts (default: .)",
+    )
     p_exp.add_argument(
         "--patch", type=str, required=True, help="Path to candidate.patch"
     )
@@ -1406,7 +1855,12 @@ def register_subcommands(subparsers: Any) -> None:
         required=True,
         help="Output directory for cases.json + baseline/ + winner/",
     )
-    p_exp.add_argument("--skill-name", type=str, default=None)
+    p_exp.add_argument(
+        "--skill-name",
+        type=str,
+        default=None,
+        help="Optional default skill_name metadata written into cases.json (default: inferred per checkpoint)",
+    )
     p_exp.set_defaults(_handler=lambda a: _run_handler(_handle_export_skills_eval, a))
 
 

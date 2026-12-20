@@ -6,9 +6,8 @@ import copy
 import hashlib
 import json
 import os
-import re
 import shutil
-import subprocess
+import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Mapping, Sequence
 
@@ -16,6 +15,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .errors import AgentHarnessError, ErrorCode
 from .models import CheckpointRecordV1, canonical_partition_sha256
+from .patch_utils import (
+    run_git,
+    validate_unified_patch,
+    verify_patch_with_git_apply,
+    verify_workspace_tree_post_apply,
+)
 
 _SKILL_TOOLS = frozenset(
     {"skill", "activate_skill", "use_skill", "load_skill", "read_skill"}
@@ -24,7 +29,6 @@ _READ_TOOLS = frozenset({"read", "read_file", "view_file", "cat", "open_file"})
 _SKIP_COPY_DIRS = frozenset(
     {".git", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache"}
 )
-_DIFF_HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)\s*$", re.MULTILINE)
 
 
 class ImportReport(BaseModel):
@@ -886,6 +890,68 @@ def split_screen_holdout(
     )
 
 
+def _collect_export_repo_files(
+    src_root: Path,
+    *,
+    dest: Path,
+    skip_root: Path,
+) -> set[str]:
+    """Walk ``src_root`` rejecting symlinks (especially external escapes) and collecting relative paths."""
+    rel_files: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+        cur = Path(dirpath).resolve()
+        kept_dirs: list[str] = []
+        for dname in list(dirnames):
+            dpath = cur / dname
+            if dname in _SKIP_COPY_DIRS:
+                continue
+            if dpath.is_symlink():
+                rel = dpath.relative_to(src_root).as_posix()
+                resolved = dpath.resolve()
+                kind = (
+                    "external symlink directory"
+                    if not resolved.is_relative_to(src_root)
+                    else "symlink directory"
+                )
+                raise AgentHarnessError.from_code(
+                    ErrorCode.IMPORT_ERROR,
+                    f"Source repo contains forbidden {kind}: {rel!r}.",
+                    {"path": rel},
+                )
+            if dpath.resolve() in (dest, skip_root):
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in filenames:
+            fpath = cur / fname
+            rel = fpath.relative_to(src_root).as_posix()
+            if fpath.is_symlink():
+                resolved = fpath.resolve()
+                kind = (
+                    "external symlink file"
+                    if not resolved.is_relative_to(src_root)
+                    else "symlink file"
+                )
+                raise AgentHarnessError.from_code(
+                    ErrorCode.IMPORT_ERROR,
+                    f"Source repo contains forbidden {kind}: {rel!r}.",
+                    {"path": rel},
+                )
+            if fpath.is_file():
+                rel_files.add(rel)
+    return rel_files
+
+
+def _wrap_patch_validation_error(exc: AgentHarnessError) -> AgentHarnessError:
+    if exc.code == ErrorCode.ARTIFACT_HASH_MISMATCH:
+        return AgentHarnessError.from_code(
+            ErrorCode.IMPORT_ERROR,
+            f"Unsafe or invalid candidate.patch: {exc.message}",
+            exc.details,
+        )
+    return exc
+
+
 def export_skills_eval(
     repo_root: Path,
     candidate_patch: str | Path,
@@ -911,26 +977,9 @@ def export_skills_eval(
             raise AgentHarnessError.from_code(
                 ErrorCode.IMPORT_ERROR, f"Patch file not found: {candidate_patch}"
             )
-        patch_text = candidate_patch.read_text(encoding="utf-8")
+        patch_bytes = candidate_patch.read_bytes()
     else:
-        patch_text = candidate_patch
-
-    if patch_text.strip():
-        headers = _DIFF_HEADER_RE.findall(patch_text)
-        if not headers:
-            raise AgentHarnessError.from_code(
-                ErrorCode.IMPORT_ERROR,
-                "Invalid candidate.patch: missing diff --git headers.",
-            )
-        for old_p, new_p in headers:
-            if any(
-                PurePosixPath(p).is_absolute() or ".." in PurePosixPath(p).parts
-                for p in (old_p, new_p)
-            ):
-                raise AgentHarnessError.from_code(
-                    ErrorCode.IMPORT_ERROR,
-                    f"Unsafe path in candidate.patch: {old_p!r}.",
-                )
+        patch_bytes = candidate_patch.encode("utf-8")
 
     dest = Path(out_dir).resolve()
     skip_root = dest
@@ -939,8 +988,14 @@ def export_skills_eval(
         while probe.parent != src_root and not probe.parent.exists():
             probe = probe.parent
         skip_root = probe
-    dest.mkdir(parents=True, exist_ok=True)
-    baseline_dir, winner_dir = dest / "baseline", dest / "winner"
+
+    expected_files = _collect_export_repo_files(
+        src_root, dest=dest, skip_root=skip_root
+    )
+    try:
+        validate_unified_patch(patch_bytes, allowed_paths=expected_files)
+    except AgentHarnessError as exc:
+        raise _wrap_patch_validation_error(exc) from exc
 
     def _ignore(cur_dir: str, names: list[str]) -> list[str]:
         cur = Path(cur_dir).resolve()
@@ -950,28 +1005,64 @@ def export_skills_eval(
             if n in _SKIP_COPY_DIRS or (cur / n).resolve() in (dest, skip_root)
         ]
 
-    for target in (baseline_dir, winner_dir):
-        if target.exists():
-            shutil.rmtree(target)
-        shutil.copytree(src_root, target, ignore=_ignore)
+    baseline_dir, winner_dir = dest / "baseline", dest / "winner"
 
-    if patch_text.strip():
-        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(dest)}
-        for cmd in (["git", "apply", "--check", "-"], ["git", "apply", "-"]):
-            proc = subprocess.run(
-                cmd,
-                input=patch_text,
-                cwd=winner_dir,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            if proc.returncode != 0:
-                shutil.rmtree(winner_dir, ignore_errors=True)
+    if patch_bytes.strip():
+        with tempfile.TemporaryDirectory(prefix="prism_export_") as tmp_dir:
+            tmp_path = Path(tmp_dir).resolve()
+            patch_file = tmp_path / "candidate.patch"
+            patch_file.write_bytes(patch_bytes)
+            stage_dir = tmp_path / "winner_stage"
+            shutil.copytree(src_root, stage_dir, ignore=_ignore, symlinks=True)
+
+            init_proc = run_git(stage_dir, ["init", "-q"], timeout=30.0)
+            if init_proc.returncode != 0:
+                err_msg = init_proc.stderr.decode("utf-8", errors="replace").strip()
                 raise AgentHarnessError.from_code(
                     ErrorCode.IMPORT_ERROR,
-                    f"candidate.patch failed {' '.join(cmd[:3])}: {proc.stderr.strip()}",
+                    f"Failed to initialize isolated export workspace: {err_msg}",
                 )
+
+            try:
+                verify_patch_with_git_apply(stage_dir, patch_file, expected_files)
+            except AgentHarnessError as exc:
+                raise _wrap_patch_validation_error(exc) from exc
+
+            for git_args in (
+                ["apply", "--check", "--", str(patch_file)],
+                ["apply", "--", str(patch_file)],
+            ):
+                proc = run_git(stage_dir, git_args, timeout=30.0)
+                if proc.returncode != 0:
+                    err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.IMPORT_ERROR,
+                        f"candidate.patch failed git {' '.join(git_args[:2])}: {err_msg}",
+                    )
+
+            try:
+                verify_workspace_tree_post_apply(stage_dir, expected_files)
+            except AgentHarnessError as exc:
+                raise _wrap_patch_validation_error(exc) from exc
+
+            shutil.rmtree(stage_dir / ".git")
+
+            dest.mkdir(parents=True, exist_ok=True)
+            for target in (baseline_dir, winner_dir):
+                if target.exists():
+                    shutil.rmtree(target)
+            shutil.copytree(src_root, baseline_dir, ignore=_ignore, symlinks=True)
+            shutil.copytree(stage_dir, winner_dir, symlinks=True)
+    else:
+        dest.mkdir(parents=True, exist_ok=True)
+        for target in (baseline_dir, winner_dir):
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(src_root, target, ignore=_ignore, symlinks=True)
+        try:
+            verify_workspace_tree_post_apply(winner_dir, expected_files)
+        except AgentHarnessError as exc:
+            raise _wrap_patch_validation_error(exc) from exc
 
     cases = []
     for ckpt in checkpoints:
@@ -1003,7 +1094,7 @@ def export_skills_eval(
             }
         )
 
-    patch_sha = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()
+    patch_sha = hashlib.sha256(patch_bytes).hexdigest()
     manifest: dict[str, Any] = {
         "schema_version": "1.0.0",
         "skill_name": skill_name,
