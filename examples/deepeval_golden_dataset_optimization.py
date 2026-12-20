@@ -1,6 +1,6 @@
 """
 Tutorial: Optimizing LLM Prompts with DeepEval LLM-as-a-Judge and Golden Datasets
-(PromptPrism 2.1).
+(PromptPrism).
 
 Demonstrates:
 1. Reference-based G-Eval (``evaluation_steps`` + explicit ``evaluation_params``)
@@ -27,6 +27,7 @@ import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+import prompt_prism
 from prompt_prism import (
     CustomMetric,
     Experiment,
@@ -314,7 +315,10 @@ def _item_unit_hash(text: str) -> float:
 
 def main(output_dir: Optional[str] = None) -> Dict[str, Any]:
     print("=" * 80)
-    print(" PromptPrism 2.1 Tutorial: DeepEval LLM Judge with Golden Datasets")
+    print(
+        f" PromptPrism {prompt_prism.__version__} Tutorial: "
+        "DeepEval LLM Judge with Golden Datasets"
+    )
     print("=" * 80)
 
     # -----------------------------------------------------------------------
@@ -564,7 +568,8 @@ def main(output_dir: Optional[str] = None) -> Dict[str, Any]:
             # -----------------------------------------------------------------------
             # Step 6: Primary Calibrated Attribution & TOST Pruning Audit (v2.1)
             # -----------------------------------------------------------------------
-            audit = exp.diagnose(equivalence_margin=0.05)
+            # N=20 >= N_min(0.05, 0.18) = 16 so dead clauses pass exact Gaffke TOST
+            audit = exp.diagnose(equivalence_margin=0.18)
             print("\n" + audit.to_markdown())
             print("\n" + generate_ascii_pareto(audit))
 

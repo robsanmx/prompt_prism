@@ -11,9 +11,12 @@ Run it:
     python examples/napkin_math_demo.py
 """
 
+import importlib
+
 import numpy as np
 import pandas as pd
 
+import prompt_prism
 from prompt_prism.analysis.anova import ANOVAEngine
 from prompt_prism.design.aliasing import AliasStructure
 from prompt_prism.design.generators import FractionalFactorialGenerator
@@ -56,7 +59,25 @@ def build_dataset() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _require_legacy_statsmodels() -> None:
+    """Verify optional legacy `statsmodels` is available before running legacy ANOVA."""
+    try:
+        importlib.import_module("statsmodels")
+    except ImportError as exc:
+        raise ImportError(
+            "examples/napkin_math_demo.py demonstrates the deprecated legacy ANOVA "
+            "engine and requires 'statsmodels'. Install it with: "
+            "pip install 'prompt-prism[legacy]'"
+        ) from exc
+
+
 def main() -> None:
+    print("=" * 76)
+    print(
+        f"Napkin Math Demo — Legacy RCBD ANOVA (PromptPrism {prompt_prism.__version__})"
+    )
+    print("=" * 76)
+    _require_legacy_statsmodels()
     df = build_dataset()
     alias = AliasStructure(["E=ABCD"])
     print(f"observations: {len(df)}   design resolution: {alias.resolution}")

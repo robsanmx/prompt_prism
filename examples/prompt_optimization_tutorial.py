@@ -1,6 +1,6 @@
 """
 End-to-End Tutorial: Optimizing an E-commerce Extraction Prompt using
-Fractional Factorial DoE and Calibrated Clause Attribution (PromptPrism 2.1).
+Fractional Factorial DoE and Calibrated Clause Attribution (PromptPrism).
 
 Demonstrates:
 - Defining 5 binary prompt factors and a Resolution V 2^(5-1)V design (16 runs).
@@ -24,6 +24,7 @@ import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+import prompt_prism
 from prompt_prism import (
     ExactMatch,
     Experiment,
@@ -275,7 +276,10 @@ def _has_optional_module(module_name: str) -> bool:
 
 def main(output_dir: Optional[str] = None) -> Dict[str, Any]:
     print("=" * 74)
-    print("PROMPT OPTIMIZATION VIA FRACTIONAL FACTORIAL DESIGN (PromptPrism 2.1)")
+    print(
+        f"PROMPT OPTIMIZATION VIA FRACTIONAL FACTORIAL DESIGN "
+        f"(PromptPrism {prompt_prism.__version__})"
+    )
     print("=" * 74)
 
     # Step 1: Define the 5 Candidate Factors
@@ -423,7 +427,8 @@ def main(output_dir: Optional[str] = None) -> Dict[str, Any]:
     print("\n" + "=" * 74)
     print("CALIBRATED CLAUSE ATTRIBUTION & TOKEN-PRUNING AUDIT")
     print("=" * 74)
-    audit = exp.diagnose(equivalence_margin=0.05)
+    # N=20 >= N_min(0.05, 0.18) = 16 so dead clauses pass exact Gaffke TOST
+    audit = exp.diagnose(equivalence_margin=0.18)
     print(audit.to_markdown())
     print("\n" + generate_ascii_pareto(audit))
 

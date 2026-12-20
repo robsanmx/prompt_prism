@@ -1,10 +1,11 @@
+> [!WARNING]
+> **Historical v1.x Archive:** This draft documents the original PromptPrism v1.x release. Several APIs and recommendations shown below have been superseded in **v2.2.1** — notably pooled fixed-block RCBD `exp.analyze()` (deprecated; requires `prompt-prism[legacy]` and inflates FDR to `18.4%`), dropping clauses on `p >= 0.05` (replaced by exact Gaffke TOST equivalence + targeted non-inferiority via `exp.diagnose()`), `optimal_template.render()` (replaced by `exp.build_prompt_template(audit)`), and legacy metric name `"json_validation"`. For current usage, see [`README.md`](../README.md), [`docs/methodology.md`](methodology.md), [`examples/v2_1_clause_attribution_and_pruning.py`](../examples/v2_1_clause_attribution_and_pruning.py), or run `prompt-prism agent demo`.
+
 # Stop Guessing Your Prompts: How 100-Year-Old Statistics Shrank 1,024 Prompt Experiments to 16
 
 ### A story about a +9% experiment that proved nothing, and the math that finally told us what was going on.
 
 ---
-
-![PromptPrism Banner](https://raw.githubusercontent.com/robsanmx/prompt_prism/main/main_effects_plot.png)
 
 ## The +9% that told us nothing
 
