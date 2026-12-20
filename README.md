@@ -28,7 +28,8 @@ prompt-prism agent demo --out-dir ./prism_demo
 # 2. Auto-slice SKILL.md into campaign.yaml (frontmatter name: & safety heading auto-locked)
 prompt-prism agent init --repo ./prism_demo --artifacts SKILL.md \
   --screen ./prism_demo/screen.jsonl \
-  --holdout ./prism_demo/holdout.jsonl --out ./prism_demo/audit/campaign.yaml
+  --holdout ./prism_demo/holdout.jsonl \
+  --equivalence-margin 0.10 --out ./prism_demo/audit/campaign.yaml
 
 # 3. Screen clauses offline with --mock -> <= 4 KB RoundSummaryV1 JSON + candidate.patch
 prompt-prism agent screen --campaign ./prism_demo/audit/campaign.yaml \
@@ -54,7 +55,8 @@ export GEMINI_API_KEY="your-key"
 # Note: Target artifacts must be committed cleanly in Git (`--base-ref HEAD`) before running `confirm` or `verify-promotion`.
 prompt-prism agent init --repo examples/agent_skill_audit --artifacts SKILL.md \
   --screen examples/agent_skill_audit/screen.jsonl \
-  --holdout examples/agent_skill_audit/holdout.jsonl --out audit/campaign.yaml
+  --holdout examples/agent_skill_audit/holdout.jsonl \
+  --equivalence-margin 0.10 --out audit/campaign.yaml
 prompt-prism agent screen --campaign audit/campaign.yaml --repo examples/agent_skill_audit --out-dir audit
 prompt-prism agent confirm --campaign audit/campaign.yaml --repo examples/agent_skill_audit --out-dir audit && \
   prompt-prism agent verify-promotion --repo examples/agent_skill_audit --base-ref HEAD \
@@ -206,7 +208,7 @@ Antigravity discovers [`skills/prompt-prism/SKILL.md`](skills/prompt-prism/SKILL
 | Command | Purpose | Key Verified Flags |
 |:---|:---|:---|
 | `prompt-prism agent demo` | Materialize packaged 30/30 `warehouse-query` fixture into an initialized Git repo for offline walkthroughs | `--out-dir` |
-| `prompt-prism agent init` | Slice `SKILL.md`, `CLAUDE.md`/`AGENTS.md`, or MCP `tools.json` into `campaign.yaml` (locks `SKILL.md` `name:` & destructive MCP tools) | `--repo`, `--artifacts <rel...>`, `--out`, `--surface {skill_md,instructions_md,mcp_tools}`, `--model`, `--screen`, `--holdout`, `--target-tier`, `--max-spend-usd`, `--lock-pattern`, `--mcp-granularity {tool,tail,sentence}` |
+| `prompt-prism agent init` | Slice `SKILL.md`, `CLAUDE.md`/`AGENTS.md`, or MCP `tools.json` into `campaign.yaml` (locks `SKILL.md` `name:` & destructive MCP tools) | `--repo`, `--artifacts <rel...>`, `--out`, `--campaign-id`, `--surface {skill_md,instructions_md,mcp_tools}`, `--model`, `--screen`, `--holdout`, `--target-tier`, `--max-spend-usd`, `--lock-pattern`, `--mcp-granularity {tool,tail,sentence}`, `--equivalence-margin` |
 | `prompt-prism agent plan` | Preview DoE matrix, attainable evidence tier (`contract-verified` / `confirmation-validated` / `stability-certified`), and cache-aware USD bounds | `--campaign`, `--repo`, `--screen`, `--holdout`, `--round-id`, `--cache-db`, `--max-spend-usd` |
 | `prompt-prism agent screen` | Run WAL-cached screening DoE + active 1-arm vertex check; emit `<= 4 KB` `round_summary.json` + `candidate.patch` | `--campaign`, `--repo`, `--screen`, `--out-dir`, `--round-id`, `--cache-db`, `--client`, `--mock`, `--skip-triage`, `--sign-flip` / `--n-sign-flip`, `--seed`, `--max-spend-usd`, `--max-workers` |
 | `prompt-prism agent confirm` | Evaluate incumbent vs. candidate on withheld `holdout.jsonl` under an exclusive-locked idempotent lease; emit `verdict.json` | `--campaign`, `--repo`, `--holdout`, `--screen`, `--out-dir`, `--summary`, `--levels-json '<json>'`, `--ledger`, `--cache-db`, `--client`, `--mock`, `--base-ref`, `--max-spend-usd`, `--max-workers` |

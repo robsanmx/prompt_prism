@@ -176,6 +176,7 @@ def test_diagnostics_tost_method_modes_and_feasibility_warnings():
         audit_st.inference_method == "item_clustered_contrast_t_test_with_bh_and_tost"
     )
     assert any("tost_method='student_t'" in w for w in audit_st.warnings)
+    assert not any("feasibility warning" in w.lower() for w in audit_st.warnings)
 
     # Explicit student_t fails closed to 1.0 when se == 0 even on bounded data
     df_zero = _make_binary_contrast_df(n_items=400, n_flips=0)

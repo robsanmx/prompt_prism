@@ -365,7 +365,8 @@ def _handle_demo(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     next_steps = [
         (
             f"prompt-prism agent init --repo {out_dir} --artifacts SKILL.md "
-            f"--screen {screen_path} --holdout {holdout_path} --out {camp_path}"
+            f"--screen {screen_path} --holdout {holdout_path} "
+            f"--equivalence-margin 0.10 --out {camp_path}"
         ),
         (
             f"prompt-prism agent screen --campaign {camp_path} "

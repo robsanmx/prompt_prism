@@ -64,7 +64,7 @@ prism agent init \
   --out /tmp/prism_audit/campaign.yaml
 ```
 
-Inspect `campaign.yaml` and confirm locked `immutable_spans` before proceeding (optional flags: `--campaign-id <id>`, repeatable `--lock-pattern <regex>`, `--mcp-granularity {tool,tail,sentence}`).
+Inspect `campaign.yaml` and confirm locked `immutable_spans` before proceeding (optional flags: `--campaign-id <id>`, repeatable `--lock-pattern <regex>`, `--mcp-granularity {tool,tail,sentence}`, `--equivalence-margin <float>`).
 
 ### 3. Dry-Run Design & Pre-Flight Cost Gate (`plan`)
 

@@ -1216,7 +1216,7 @@ def run_calibrated_attribution_audit(
                 "mild discrete-skewness inflation; re-run with n_sign_flip >= 1000 for randomization bounds or collect >=100 items."
             )
 
-    if is_bounded_unit:
+    if use_gaffke_paired:
         n_min_eq = min_bounded_items_for_margin(alpha, equivalence_margin)
         if n_items_min < n_min_eq:
             warnings_list.append(

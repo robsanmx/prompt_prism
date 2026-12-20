@@ -26,6 +26,7 @@ prompt-prism agent demo --out-dir /tmp/prism_demo
 prompt-prism agent init --repo /tmp/prism_demo --artifacts SKILL.md \
   --screen /tmp/prism_demo/screen.jsonl \
   --holdout /tmp/prism_demo/holdout.jsonl \
+  --equivalence-margin 0.10 \
   --out /tmp/prism_demo/audit/campaign.yaml
 
 # 3. Preview DoE matrix, attainable tier, and pre-flight cost bounds
@@ -54,6 +55,7 @@ export GEMINI_API_KEY="your-key"  # or OPENAI_API_KEY / ANTHROPIC_API_KEY + --mo
 prompt-prism agent init --repo examples/agent_skill_audit --artifacts SKILL.md \
   --screen examples/agent_skill_audit/screen.jsonl \
   --holdout examples/agent_skill_audit/holdout.jsonl \
+  --equivalence-margin 0.10 \
   --out /tmp/warehouse_audit/campaign.yaml
 
 prompt-prism agent plan --campaign /tmp/warehouse_audit/campaign.yaml \

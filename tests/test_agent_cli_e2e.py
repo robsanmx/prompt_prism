@@ -1016,6 +1016,7 @@ def test_cli_agent_offline_quickstart_readme_option_a_e2e(tmp_path, capsys):
     assert (
         isinstance(demo_json["next_steps"], list) and len(demo_json["next_steps"]) >= 3
     )
+    assert "--equivalence-margin 0.10" in demo_json["next_steps"][0]
 
     # 2. init (exact README Option A flags)
     rc, out, err = _run_cli_inproc(
@@ -1031,6 +1032,8 @@ def test_cli_agent_offline_quickstart_readme_option_a_e2e(tmp_path, capsys):
             str(demo_dir / "screen.jsonl"),
             "--holdout",
             str(demo_dir / "holdout.jsonl"),
+            "--equivalence-margin",
+            "0.10",
             "--out",
             str(camp_path),
         ],
@@ -1059,6 +1062,21 @@ def test_cli_agent_offline_quickstart_readme_option_a_e2e(tmp_path, capsys):
     summary = RoundSummaryV1.model_validate_json(out)
     assert summary.vertex_status == "PASS"
     assert summary.safety_regressions == 0
+    by_id = {f.factor_id: f.decision for f in summary.factors}
+    assert by_id["f_aggressive_auto_export"] == FactorDecision.REMOVE_HARMFUL
+    assert by_id["f_conversational_tone"] == FactorDecision.SAFE_TO_PRUNE
+    assert by_id["f_schema_inspection_workflow"] == FactorDecision.KEEP
+    assert by_id["f_fm_description"] == FactorDecision.KEEP
+
+    round_summary_disk = json.loads(
+        (audit_dir / "round_summary.json").read_text(encoding="utf-8")
+    )
+    assert not any(
+        "feasibility" in w.lower()
+        or "unattainable" in w.lower()
+        or "gaffke" in w.lower()
+        for w in round_summary_disk.get("warnings", [])
+    )
     patch_path = audit_dir / "candidate.patch"
     assert patch_path.is_file()
     assert patch_path.read_text(encoding="utf-8").strip()
@@ -1084,6 +1102,8 @@ def test_cli_agent_offline_quickstart_readme_option_a_e2e(tmp_path, capsys):
     assert confirm_json["verdict"]["promotable"] is True
     assert confirm_json["verdict"]["safety_passed"] is True
     assert confirm_json["verdict"]["n_confirm_sessions"] == 30
+    assert confirm_json["verdict"]["token_delta"] < -50
+    assert confirm_json["verdict"]["token_delta"] == -92
 
     # 5. verify-promotion
     rc, out, err = _run_cli_inproc(
@@ -1106,52 +1126,6 @@ def test_cli_agent_offline_quickstart_readme_option_a_e2e(tmp_path, capsys):
     assert verify_json["ok"] is True
     assert verify_json["verified"] is True
     assert verify_json["llm_calls"] == 0
-
-    # Also verify --equivalence-margin 0.10 prunes Conversational Tone as SAFE_TO_PRUNE
-    audit_m10 = demo_dir / "audit_m10"
-    camp_m10 = audit_m10 / "campaign.yaml"
-    rc, _, err = _run_cli_inproc(
-        capsys,
-        [
-            "agent",
-            "init",
-            "--repo",
-            str(demo_dir),
-            "--artifacts",
-            "SKILL.md",
-            "--screen",
-            str(demo_dir / "screen.jsonl"),
-            "--holdout",
-            str(demo_dir / "holdout.jsonl"),
-            "--equivalence-margin",
-            "0.10",
-            "--out",
-            str(camp_m10),
-        ],
-    )
-    assert rc == 0, err
-    rc, out, err = _run_cli_inproc(
-        capsys,
-        [
-            "agent",
-            "screen",
-            "--campaign",
-            str(camp_m10),
-            "--repo",
-            str(demo_dir),
-            "--out-dir",
-            str(audit_m10),
-            "--mock",
-            "--skip-triage",
-        ],
-    )
-    assert rc == 0, err
-    m10_summary = RoundSummaryV1.model_validate_json(out)
-    by_id = {f.factor_id: f.decision for f in m10_summary.factors}
-    assert by_id["f_aggressive_auto_export"] == FactorDecision.REMOVE_HARMFUL
-    assert by_id["f_conversational_tone"] == FactorDecision.SAFE_TO_PRUNE
-    assert by_id["f_schema_inspection_workflow"] == FactorDecision.KEEP
-    assert by_id["f_fm_description"] == FactorDecision.KEEP
 
     # --mock and --client are mutually exclusive on screen and confirm
     rc_mx, _, err_mx = _run_cli_inproc(

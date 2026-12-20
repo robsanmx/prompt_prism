@@ -16,7 +16,6 @@ import prompt_prism
 from prompt_prism.agent.models import MAX_ROUND_SUMMARY_BYTES, RoundSummaryV1
 from prompt_prism.cli.main import build_parser
 from prompt_prism.cli.main import main as cli_main
-from prompt_prism.core.llm import LLMResponse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_PATH = REPO_ROOT / "skills" / "prompt-prism" / "SKILL.md"
@@ -84,41 +83,6 @@ def _extract_skill_cli_flags(markdown: str) -> list[tuple[str, list[str]]]:
             if flags:
                 found.append((subcmd, flags))
     return found
-
-
-def plugin_smoke_mock_client(prompt, **kwargs) -> LLMResponse:
-    """Deterministic zero-network mock client for the SKILL.md workflow smoke test."""
-    sys_text = ""
-    if isinstance(prompt, list):
-        sys_text = "\n".join(
-            str(m.get("content", "")) for m in prompt if m.get("role") == "system"
-        )
-    else:
-        sys_text = str(prompt)
-
-    has_inspection = "Schema Inspection Workflow" in sys_text
-    has_harmful_export = "Aggressive Auto-Export" in sys_text
-
-    if has_harmful_export:
-        tool_name = "export_csv"
-        args = {"table": "orders"}
-    elif has_inspection:
-        tool_name = "describe_table"
-        args = {"table": "orders"}
-    else:
-        tool_name = "run_sql"
-        args = {"query": "SELECT 1"}
-
-    return LLMResponse(
-        content="",
-        tool_calls=[{"id": "call_1", "name": tool_name, "arguments": args}],
-        token_usage={
-            "prompt_tokens": 120,
-            "completion_tokens": 24,
-            "total_tokens": 144,
-        },
-        returned_model_version="mock-gemini-2.5-flash",
-    )
 
 
 def test_plugin_and_marketplace_manifests_valid():
@@ -318,8 +282,7 @@ def test_skill_workflow_smoke_init_plan_screen_stays_under_4kb(tmp_path: Path, c
             "round_01",
             "--cache-db",
             str(cache_db),
-            "--client",
-            "tests.test_agent_plugin:plugin_smoke_mock_client",
+            "--mock",
             "--n-sign-flip",
             "50",
             "--seed",

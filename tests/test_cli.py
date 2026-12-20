@@ -1138,15 +1138,18 @@ def test_cli_import_purity_and_slim_main_entrypoint(tmp_path):
     """cli/main.py stays slim (<250 lines) and --version / verify-cert import zero heavy scientific/plotting libraries."""
     from pathlib import Path
 
-    main_py = Path(__file__).resolve().parents[1] / "prompt_prism" / "cli" / "main.py"
+    import prompt_prism
+
+    pkg_dir = str(Path(prompt_prism.__file__).resolve().parent)
+    main_py = Path(pkg_dir) / "cli" / "main.py"
     assert len(main_py.read_text(encoding="utf-8").splitlines()) < 250
 
     probe = """
-import os, sys, types
+import sys, types
 
 # Isolate CLI + core import purity from root package __init__.py
 pkg = types.ModuleType("prompt_prism")
-pkg.__path__ = [os.path.abspath("prompt_prism")]
+pkg.__path__ = [__PKG_DIR__]
 sys.modules["prompt_prism"] = pkg
 
 FORBIDDEN = ("pandas", "numpy", "scipy", "statsmodels", "matplotlib")
@@ -1199,10 +1202,11 @@ main([
 
 leaked_vc = [m for m in FORBIDDEN if m in sys.modules]
 assert not leaked_vc, f"verify-cert leaked: {leaked_vc}"
-"""
+""".replace("__PKG_DIR__", repr(pkg_dir))
     cert_file = tmp_path / "purity_cert.json"
     res = subprocess.run(
         [sys.executable, "-c", probe, str(cert_file)],
+        cwd=str(tmp_path),
         capture_output=True,
         text=True,
     )
