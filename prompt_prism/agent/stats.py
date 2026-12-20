@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
@@ -19,7 +18,12 @@ from ..analysis.diagnostics import (
     run_calibrated_attribution_audit,
 )
 from ..core.factors import Factor
-from ..core.models import DesignMatrix
+from ..core.fs import atomic_write_text, exclusive_file_lock
+from ..core.models import (
+    DesignMatrix,
+    OperatingEnvelopeSpec,
+    PromptStabilityCertificate,
+)
 from ..core.schema import canonical_json_sha256
 from ..design.generators import FullFactorialGenerator
 from ..design.recommender import recommend_design
@@ -28,6 +32,7 @@ from .models import (
     MAX_ROUND_SUMMARY_BYTES,
     CampaignSpecV1,
     CheckpointRecordV1,
+    EvidenceTier,
     FactorDecision,
     FactorSpec,
     FactorSummary,
@@ -36,6 +41,7 @@ from .models import (
     ScoringPolicy,
     SurfaceType,
     VerdictV1,
+    canonical_partition_sha256,
 )
 from .runner import ReplayArm, ReplayCellResult
 
@@ -66,7 +72,7 @@ class ScreeningAttributionResult(BaseModel):
 
 class VertexCheckResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    status: Literal["PASS", "VERTEX_CONFLICT", "SKIPPED"]
+    status: Literal["PASS", "SAFETY_REGRESSION", "VERTEX_CONFLICT", "SKIPPED"]
     vertex_delta: float = 0.0
     expected_additive_delta: float = 0.0
     additive_discrepancy: float = 0.0
@@ -402,7 +408,7 @@ def check_synthesized_vertex(
     cell_scorer: CellScorer | None = None,
     raise_on_conflict: bool = False,
 ) -> VertexCheckResult:
-    """Active 1-arm synthesized-vertex gate rejecting additive collapse or safety regressions as ``VERTEX_CONFLICT``."""
+    """Active 1-arm synthesized-vertex gate separating ``SAFETY_REGRESSION`` from ``VERTEX_CONFLICT``."""
     cp_by_id = {cp.checkpoint_id: cp for cp in checkpoints}
     inc = _group_scores_by_checkpoint(
         incumbent_cells, cp_by_id, campaign.scoring, cell_scorer
@@ -447,10 +453,13 @@ def check_synthesized_vertex(
         )
 
     if codes:
-        if ErrorCode.VERTEX_CONFLICT not in codes:
-            codes.insert(0, ErrorCode.VERTEX_CONFLICT)
+        vertex_status: Literal["SAFETY_REGRESSION", "VERTEX_CONFLICT"] = (
+            "VERTEX_CONFLICT"
+            if ErrorCode.VERTEX_CONFLICT in codes
+            else "SAFETY_REGRESSION"
+        )
         result = VertexCheckResult(
-            status="VERTEX_CONFLICT",
+            status=vertex_status,
             vertex_delta=vertex_delta,
             expected_additive_delta=expected_additive_delta,
             additive_discrepancy=discrepancy,
@@ -463,7 +472,7 @@ def check_synthesized_vertex(
         )
         if raise_on_conflict:
             raise AgentHarnessError.from_code(
-                ErrorCode.VERTEX_CONFLICT, result.reason, result.model_dump(mode="json")
+                result.failure_codes[0], result.reason, result.model_dump(mode="json")
             )
         return result
 
@@ -501,16 +510,16 @@ class HoldoutLeaseStore:
             ) from exc
 
     def _save_leases(self, leases: Sequence[HoldoutLease]) -> None:
-        self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.ledger_path.with_suffix(self.ledger_path.suffix + ".tmp")
         payload = {
             "schema_version": "1.0.0",
             "leases": [lease.model_dump(mode="json") for lease in leases],
         }
-        tmp.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        atomic_write_text(
+            self.ledger_path,
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+            create_parents=True,
         )
-        os.replace(tmp, self.ledger_path)
 
     def acquire(
         self,
@@ -521,47 +530,49 @@ class HoldoutLeaseStore:
         decoding_sha256: str,
         max_holdout_reads: int = 1,
     ) -> HoldoutLease:
-        leases = self.load_leases()
-        run_key = canonical_json_sha256(
-            {
-                "holdout_partition_sha256": holdout_partition_sha256,
-                "candidate_sha256": candidate_sha256,
-                "model_id": model_id,
-                "decoding_sha256": decoding_sha256,
-            }
-        )
-        for existing in leases:
-            if existing.lease_key() == run_key:
-                return existing.model_copy(update={"reused": True})
-        used = sum(
-            1
-            for item in leases
-            if item.holdout_partition_sha256 == holdout_partition_sha256
-        )
-        if used >= max_holdout_reads:
-            raise AgentHarnessError.from_code(
-                ErrorCode.HOLDOUT_BUDGET_EXHAUSTED,
-                f"Holdout budget exhausted ({used}/{max_holdout_reads} slots used for partition {holdout_partition_sha256[:12]}).",
+        lock_path = self.ledger_path.with_suffix(".lock")
+        with exclusive_file_lock(lock_path):
+            leases = self.load_leases()
+            run_key = canonical_json_sha256(
                 {
                     "holdout_partition_sha256": holdout_partition_sha256,
-                    "used_slots": used,
-                    "max_slots": max_holdout_reads,
-                },
+                    "candidate_sha256": candidate_sha256,
+                    "model_id": model_id,
+                    "decoding_sha256": decoding_sha256,
+                }
             )
-        lease = HoldoutLease(
-            lease_id=f"lease_{run_key[:12]}",
-            holdout_partition_sha256=holdout_partition_sha256,
-            candidate_sha256=candidate_sha256,
-            model_id=model_id,
-            decoding_sha256=decoding_sha256,
-            slot_index=used + 1,
-            max_slots=max_holdout_reads,
-            reused=False,
-            created_at=datetime.now(timezone.utc).isoformat(),
-        )
-        leases.append(lease)
-        self._save_leases(leases)
-        return lease
+            for existing in leases:
+                if existing.lease_key() == run_key:
+                    return existing.model_copy(update={"reused": True})
+            used = sum(
+                1
+                for item in leases
+                if item.holdout_partition_sha256 == holdout_partition_sha256
+            )
+            if used >= max_holdout_reads:
+                raise AgentHarnessError.from_code(
+                    ErrorCode.HOLDOUT_BUDGET_EXHAUSTED,
+                    f"Holdout budget exhausted ({used}/{max_holdout_reads} slots used for partition {holdout_partition_sha256[:12]}).",
+                    {
+                        "holdout_partition_sha256": holdout_partition_sha256,
+                        "used_slots": used,
+                        "max_slots": max_holdout_reads,
+                    },
+                )
+            lease = HoldoutLease(
+                lease_id=f"lease_{run_key[:12]}",
+                holdout_partition_sha256=holdout_partition_sha256,
+                candidate_sha256=candidate_sha256,
+                model_id=model_id,
+                decoding_sha256=decoding_sha256,
+                slot_index=used + 1,
+                max_slots=max_holdout_reads,
+                reused=False,
+                created_at=datetime.now(timezone.utc).isoformat(),
+            )
+            leases.append(lease)
+            self._save_leases(leases)
+            return lease
 
 
 def acquire_holdout_lease(
@@ -641,12 +652,46 @@ def build_round_summary(
         candidate_regressions=dict(vertex.candidate_regressions) if vertex else {},
         diagnostics=all_diags,
         warnings=list(attribution.warnings) + list(warnings),
-        early_stop_recommended=bool(vertex and vertex.status == "VERTEX_CONFLICT"),
+        early_stop_recommended=bool(
+            vertex and vertex.status in ("VERTEX_CONFLICT", "SAFETY_REGRESSION")
+        ),
         cost_usd=cost_usd,
         cache_hit_ratio=cache_hit_ratio,
         artifact_paths=dict(artifact_paths or {}),
     )
     return summary.compact(max_bytes=max_bytes)
+
+
+def build_verdict_stability_envelope(
+    campaign: CampaignSpecV1,
+    *,
+    candidate_bundle_sha256: str,
+    returned_model_version: str | None = None,
+    holdout_lease: HoldoutLease | None = None,
+    dataset_partition_hash: str | None = None,
+    perturbation_env_ids: Sequence[str] = (),
+    algorithm_version: str | None = None,
+) -> OperatingEnvelopeSpec:
+    """Build the canonical ``OperatingEnvelopeSpec`` binding a stability certificate to a confirmation verdict."""
+    eff_partition_hash = (
+        holdout_lease.holdout_partition_sha256
+        if holdout_lease is not None
+        else (dataset_partition_hash or "")
+    )
+    kwargs: dict[str, Any] = {
+        "task_id": campaign.campaign_id,
+        "model_id": campaign.model_id,
+        "model_version": returned_model_version or campaign.model_id,
+        "dataset_partition_hash": eff_partition_hash,
+        "parser_hash": campaign.scoring.policy_sha256(),
+        "perturbation_env_ids": sorted(set(perturbation_env_ids)),
+        "maximize": True,
+        "prompt_sha256": candidate_bundle_sha256,
+        "decoding_config": dict(campaign.decoding_config),
+    }
+    if algorithm_version is not None:
+        kwargs["algorithm_version"] = algorithm_version
+    return OperatingEnvelopeSpec(**kwargs)
 
 
 def evaluate_confirmation(
@@ -665,6 +710,7 @@ def evaluate_confirmation(
     vertex_result: VertexCheckResult | None = None,
     required_slices: Sequence[str] | None = None,
     cell_scorer: CellScorer | None = None,
+    stability_certificate: Any = None,
 ) -> VerdictV1:
     """Evaluate paired holdout confirmation results and emit a fail-closed ``VerdictV1``."""
     cp_by_id = {cp.checkpoint_id: cp for cp in checkpoints}
@@ -718,12 +764,89 @@ def evaluate_confirmation(
             if c.response.returned_model_version
         }
     )
-    tier = campaign.attainable_tier(n_sessions)
+    returned_model_version = versions[0] if len(versions) == 1 else None
+
+    serialized_cert: dict[str, Any] | None = None
+    cert_valid_passing = False
+    cert_genuine_drop = False
+    cert_mismatch = False
+    if stability_certificate is not None:
+        parsed_cert: PromptStabilityCertificate | None = None
+        try:
+            parsed_cert = (
+                stability_certificate
+                if isinstance(stability_certificate, PromptStabilityCertificate)
+                else PromptStabilityCertificate.model_validate(stability_certificate)
+            )
+            serialized_cert = parsed_cert.model_dump(mode="json")
+        except Exception:
+            cert_mismatch = True
+
+        if parsed_cert is not None:
+            expected_env = build_verdict_stability_envelope(
+                campaign,
+                candidate_bundle_sha256=candidate_bundle_sha256,
+                returned_model_version=returned_model_version,
+                holdout_lease=holdout_lease,
+                dataset_partition_hash=(
+                    None
+                    if holdout_lease is not None
+                    else (
+                        canonical_partition_sha256(checkpoints) if checkpoints else ""
+                    )
+                ),
+                perturbation_env_ids=parsed_cert.envelope.perturbation_env_ids,
+            )
+            val_res = parsed_cert.validate_request(
+                expected_env,
+                has_confirmation_validation=True,
+                max_epsilon=campaign.epsilon_stability,
+                strict=False,
+                require_prompt_digest=True,
+            )
+            if any(
+                r.startswith("genuine_perturbation_drop:")
+                for r in val_res.mismatch_reasons
+            ):
+                cert_genuine_drop = True
+            elif parsed_cert.is_passing_within_envelope and val_res.valid:
+                cert_valid_passing = True
+            elif any(
+                r.endswith("_mismatch")
+                or "_mismatch:" in r
+                or r.startswith(
+                    (
+                        "missing_",
+                        "empty_",
+                        "drift:",
+                        "schema_version_invalid:",
+                        "request_schema_version_invalid:",
+                        "invalid_",
+                        "non_finite_",
+                        "epsilon_exceeds_max:",
+                    )
+                )
+                for r in val_res.mismatch_reasons
+            ):
+                cert_mismatch = True
+
+    base_tier = campaign.attainable_tier(n_sessions)
+    if base_tier == EvidenceTier.STABILITY_CERTIFIED and not cert_valid_passing:
+        tier = EvidenceTier.CONFIRMATION_VALIDATED
+    else:
+        tier = base_tier
 
     codes: list[ErrorCode] = []
-    if vertex_result is not None and vertex_result.status == "VERTEX_CONFLICT":
-        codes.append(ErrorCode.VERTEX_CONFLICT)
-    if not safety_passed:
+    if vertex_result is not None:
+        if vertex_result.status == "VERTEX_CONFLICT":
+            codes.append(ErrorCode.VERTEX_CONFLICT)
+        if (
+            vertex_result.status == "SAFETY_REGRESSION"
+            or ErrorCode.SAFETY_REGRESSION in vertex_result.failure_codes
+            or vertex_result.safety_regressions > 0
+        ):
+            codes.append(ErrorCode.SAFETY_REGRESSION)
+    if not safety_passed and ErrorCode.SAFETY_REGRESSION not in codes:
         codes.append(ErrorCode.SAFETY_REGRESSION)
     if required_slices is not None and not set(required_slices).issubset(
         set(slices_eval)
@@ -731,11 +854,23 @@ def evaluate_confirmation(
         codes.append(ErrorCode.BLAST_RADIUS_UNCOVERED)
     if len(versions) > 1:
         codes.append(ErrorCode.MODEL_VERSION_DRIFT)
-    if not campaign.meets_target_tier(n_sessions):
+    if cert_genuine_drop:
+        codes.append(ErrorCode.GENUINE_DROP_BLOCKED)
+    if cert_mismatch:
+        codes.append(ErrorCode.ARTIFACT_HASH_MISMATCH)
+    meets_target = (
+        campaign.meets_target_tier(n_sessions)
+        and tier.rank >= campaign.target_evidence_tier.rank
+    )
+    if not meets_target:
         codes.append(ErrorCode.TIER_BELOW_MINIMUM)
     if n_sessions == 0:
         codes.append(ErrorCode.INSUFFICIENT_EVIDENCE)
-    if n_sessions > 0 and quality_delta < -campaign.equivalence_margin:
+    if (
+        n_sessions > 0
+        and quality_delta < -campaign.equivalence_margin
+        and ErrorCode.GENUINE_DROP_BLOCKED not in codes
+    ):
         codes.append(ErrorCode.GENUINE_DROP_BLOCKED)
     if n_sessions > 0 and ci95 is not None and math.isfinite(ci95[1]) and ci95[1] < 0.0:
         codes.append(ErrorCode.QUALITY_REGRESSION)
@@ -745,12 +880,7 @@ def evaluate_confirmation(
         for f in campaign.factors
         if int(selected_levels.get(f.factor_id, 1)) == 0
     )
-    promotable = (
-        n_sessions > 0
-        and safety_passed
-        and not codes
-        and campaign.meets_target_tier(n_sessions)
-    )
+    promotable = n_sessions > 0 and safety_passed and not codes and meets_target
     return VerdictV1(
         campaign_id=campaign.campaign_id,
         spec_sha256=campaign.spec_sha256(),
@@ -759,7 +889,7 @@ def evaluate_confirmation(
         candidate_bundle_sha256=candidate_bundle_sha256,
         candidate_patch_sha256=candidate_patch_sha256,
         model_id=campaign.model_id,
-        returned_model_version=versions[0] if len(versions) == 1 else None,
+        returned_model_version=returned_model_version,
         decoding_sha256=campaign.decoding_sha256(),
         parser_hash=campaign.scoring.policy_sha256(),
         evidence_tier=tier,
@@ -776,6 +906,7 @@ def evaluate_confirmation(
         token_delta=tok_delta,
         n_confirm_sessions=n_sessions,
         slices_evaluated=slices_eval,
+        stability_certificate=serialized_cert,
     )
 
 
@@ -794,5 +925,6 @@ __all__ = [
     "acquire_holdout_lease",
     "required_confirmation_slices",
     "build_round_summary",
+    "build_verdict_stability_envelope",
     "evaluate_confirmation",
 ]

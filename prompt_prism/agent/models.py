@@ -65,14 +65,21 @@ class FactorDecision(StrEnum):
     INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
 
 
-def cert_min_n_zero_flip(alpha: float = 0.05, epsilon_stability: float = 0.04) -> int:
+def cert_min_n_zero_flip(
+    alpha: float = 0.05,
+    epsilon_stability: float = 0.04,
+    n_envs: int = 1,
+) -> int:
     if not (math.isfinite(alpha) and 0.0 < alpha < 0.5):
         raise ValueError(f"alpha must be finite in (0, 0.5), got {alpha!r}.")
     if not (math.isfinite(epsilon_stability) and 0.0 < epsilon_stability < 1.0):
         raise ValueError(
             f"epsilon_stability must be finite in (0, 1), got {epsilon_stability!r}."
         )
-    return math.ceil(math.log(alpha) / math.log(1.0 - epsilon_stability))
+    if isinstance(n_envs, bool) or not isinstance(n_envs, int) or n_envs < 1:
+        raise ValueError(f"n_envs must be an int >= 1, got {n_envs!r}.")
+    alpha_eff = alpha / n_envs
+    return math.ceil(math.log(alpha_eff) / math.log(1.0 - epsilon_stability))
 
 
 def classify_attainable_tier(
@@ -82,6 +89,7 @@ def classify_attainable_tier(
     epsilon_stability: float = 0.04,
     tier1_min_sessions: int = TIER1_MIN_SESSIONS,
     tier2_min_sessions: int = TIER2_MIN_SESSIONS,
+    n_envs: int = 1,
 ) -> EvidenceTier:
     if isinstance(n_sessions, bool) or n_sessions < 0:
         raise ValueError(f"n_sessions must be a non-negative int, got {n_sessions!r}.")
@@ -96,7 +104,7 @@ def classify_attainable_tier(
     tier2_floor = max(
         tier2_min_sessions,
         tier1_min_sessions,
-        cert_min_n_zero_flip(alpha, epsilon_stability),
+        cert_min_n_zero_flip(alpha, epsilon_stability, n_envs=n_envs),
     )
     if n_sessions >= tier2_floor:
         return EvidenceTier.STABILITY_CERTIFIED
@@ -450,7 +458,9 @@ class RoundSummaryV1(_VersionedModel):
     item_flaky_count: int = Field(default=0, ge=0)
     factors: list[FactorSummary] = Field(default_factory=list)
     synthesized_levels: BinaryLevels = Field(default_factory=dict)
-    vertex_status: Literal["PASS", "VERTEX_CONFLICT", "SKIPPED"] = "SKIPPED"
+    vertex_status: Literal[
+        "PASS", "SAFETY_REGRESSION", "VERTEX_CONFLICT", "SKIPPED"
+    ] = "SKIPPED"
     vertex_delta: float | None = Field(default=None, allow_inf_nan=False)
     safety_regressions: int = Field(default=0, ge=0)
     incumbent_failures: dict[str, int] = Field(default_factory=dict)
@@ -581,6 +591,22 @@ class HoldoutLease(BaseModel):
         )
 
 
+def _is_passing_stability_certificate(raw_cert: Any) -> bool:
+    if raw_cert is None:
+        return False
+    from ..core.models import PromptStabilityCertificate
+
+    try:
+        cert = (
+            raw_cert
+            if isinstance(raw_cert, PromptStabilityCertificate)
+            else PromptStabilityCertificate.model_validate(raw_cert)
+        )
+    except Exception:
+        return False
+    return bool(cert.is_passing_within_envelope)
+
+
 class VerdictV1(_VersionedModel):
     """Hash-bound confirmation verdict verified offline by ``prism agent verify-promotion``."""
 
@@ -610,6 +636,17 @@ class VerdictV1(_VersionedModel):
     slices_evaluated: list[str] = Field(default_factory=list)
     stability_certificate: dict[str, Any] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("stability_certificate", mode="before")
+    @classmethod
+    def _coerce_stability_certificate(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        from ..core.models import PromptStabilityCertificate
+
+        if isinstance(value, PromptStabilityCertificate):
+            return value.model_dump(mode="json")
+        return value
 
     @field_validator("quality_ci95")
     @classmethod
@@ -644,6 +681,13 @@ class VerdictV1(_VersionedModel):
                 raise ValueError(
                     f"promotable {self.evidence_tier.value} verdict requires n_confirm_sessions >= {min_n}."
                 )
+            if (
+                self.evidence_tier == EvidenceTier.STABILITY_CERTIFIED
+                and not _is_passing_stability_certificate(self.stability_certificate)
+            ):
+                raise ValueError(
+                    "promotable stability-certified verdict requires a valid passing stability_certificate."
+                )
         return self
 
     def meets_min_tier(self, min_tier: EvidenceTier) -> bool:
@@ -652,12 +696,18 @@ class VerdictV1(_VersionedModel):
             and math.isfinite(self.quality_ci95[1])
             and self.quality_ci95[1] < 0.0
         )
+        cert_ok = (
+            True
+            if min_tier != EvidenceTier.STABILITY_CERTIFIED
+            else _is_passing_stability_certificate(self.stability_certificate)
+        )
         return (
             self.promotable
             and self.safety_passed
             and self.safety_regressions == 0
             and not self.failure_codes
             and not ci_negative
+            and cert_ok
             and self.evidence_tier.rank >= min_tier.rank
         )
 

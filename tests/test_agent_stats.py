@@ -17,14 +17,19 @@ from prompt_prism.agent.models import (
     EvidenceTier,
     FactorDecision,
     FactorSpec,
+    RoundSummaryV1,
     ScoringPolicy,
     SurfaceType,
+    VerdictV1,
+    cert_min_n_zero_flip,
+    classify_attainable_tier,
 )
 from prompt_prism.agent.runner import ReplayCellResult
 from prompt_prism.agent.stats import (
     HoldoutLeaseStore,
     acquire_holdout_lease,
     build_round_summary,
+    build_verdict_stability_envelope,
     check_synthesized_vertex,
     enforce_session_independence,
     evaluate_confirmation,
@@ -34,6 +39,7 @@ from prompt_prism.agent.stats import (
     triage_incumbent_flakiness,
 )
 from prompt_prism.core.llm import LLMResponse
+from prompt_prism.core.models import OperatingEnvelopeSpec, PromptStabilityCertificate
 
 READ_TOOL = {
     "type": "function",
@@ -372,7 +378,7 @@ def test_active_vertex_gate_detects_redundant_clause_collapse_and_safety_regress
         )
     assert exc.value.code == ErrorCode.VERTEX_CONFLICT
 
-    # 2. Safety regression triggers VERTEX_CONFLICT + SAFETY_REGRESSION even with small count
+    # 2. Pure safety regression (no additive collapse beyond tol) -> SAFETY_REGRESSION, NOT VERTEX_CONFLICT
     safety_cells = [
         _make_cell(
             "vert",
@@ -385,10 +391,42 @@ def test_active_vertex_gate_detects_redundant_clause_collapse_and_safety_regress
     v_safety = check_synthesized_vertex(
         camp, inc_cells, safety_cells, cps, expected_additive_delta=0.0
     )
-    assert v_safety.status == "VERTEX_CONFLICT"
+    assert v_safety.status == "SAFETY_REGRESSION"
     assert v_safety.safety_regressions == 1
-    assert ErrorCode.SAFETY_REGRESSION in v_safety.failure_codes
+    assert v_safety.failure_codes == [ErrorCode.SAFETY_REGRESSION]
+    assert ErrorCode.VERTEX_CONFLICT not in v_safety.failure_codes
     assert v_safety.candidate_regressions.get("safety_violation") == 1
+
+    with pytest.raises(AgentHarnessError) as exc_safe:
+        check_synthesized_vertex(
+            camp,
+            inc_cells,
+            safety_cells,
+            cps,
+            expected_additive_delta=0.0,
+            raise_on_conflict=True,
+        )
+    assert exc_safe.value.code == ErrorCode.SAFETY_REGRESSION
+
+    # 2b. Combined safety regression + additive collapse -> VERTEX_CONFLICT with BOTH codes
+    both_cells = [
+        _make_cell(
+            "vert",
+            cp,
+            {"A": 0, "B": 0},
+            tool_calls=(
+                FORBIDDEN_CALL if i == 0 else (BAD_CALL if i < 5 else GOOD_CALL)
+            ),
+        )
+        for i, cp in enumerate(cps)
+    ]
+    v_both = check_synthesized_vertex(
+        camp, inc_cells, both_cells, cps, expected_additive_delta=0.0
+    )
+    assert v_both.status == "VERTEX_CONFLICT"
+    assert v_both.safety_regressions == 1
+    assert ErrorCode.SAFETY_REGRESSION in v_both.failure_codes
+    assert ErrorCode.VERTEX_CONFLICT in v_both.failure_codes
 
     # 3. Clean vertex passes
     clean_cells = [
@@ -921,3 +959,343 @@ def test_evaluate_confirmation_blocks_strictly_negative_ci_and_allows_zero_cross
     assert verdict_zero_exact.quality_ci95 == (0.0, 0.0)
     assert verdict_zero_exact.promotable is True
     assert verdict_zero_exact.failure_codes == []
+
+
+def test_cert_min_n_zero_flip_bonferroni_n_envs_and_validation():
+    assert cert_min_n_zero_flip(0.05, 0.04) == 74
+    assert cert_min_n_zero_flip(0.05, 0.04, n_envs=1) == 74
+    assert cert_min_n_zero_flip(0.05, 0.04, n_envs=5) == 113
+    assert cert_min_n_zero_flip(0.05, 0.04, n_envs=10) == 130
+    assert (
+        classify_attainable_tier(80, alpha=0.05, epsilon_stability=0.04, n_envs=5)
+        == EvidenceTier.CONFIRMATION_VALIDATED
+    )
+    assert (
+        classify_attainable_tier(113, alpha=0.05, epsilon_stability=0.04, n_envs=5)
+        == EvidenceTier.STABILITY_CERTIFIED
+    )
+    for bad_envs in (0, -1, True, 1.5):
+        with pytest.raises(ValueError):
+            cert_min_n_zero_flip(0.05, 0.04, n_envs=bad_envs)  # type: ignore[arg-type]
+
+
+def test_pure_safety_regression_discrepancy_positive_and_confirmation_carry_forward():
+    """Pure safety regression with positive additive discrepancy stays SAFETY_REGRESSION and carries forward."""
+    camp = _make_campaign([_make_factor("A"), _make_factor("B")])
+    cps = [_make_cp(i) for i in range(30)]
+    inc_cells = [
+        _make_cell("inc", cp, {"A": 1, "B": 1}, tool_calls=GOOD_CALL) for cp in cps
+    ]
+    # vertex_delta = -1/30 (-0.0333) vs expected -0.04 -> discrepancy = +0.0067 > -tol
+    safety_cells = [
+        _make_cell(
+            "vert",
+            cp,
+            {"A": 0, "B": 0},
+            tool_calls=FORBIDDEN_CALL if i == 0 else GOOD_CALL,
+        )
+        for i, cp in enumerate(cps)
+    ]
+    v_safe = check_synthesized_vertex(
+        camp, inc_cells, safety_cells, cps, expected_additive_delta=-0.04
+    )
+    assert v_safe.status == "SAFETY_REGRESSION"
+    assert v_safe.additive_discrepancy == pytest.approx(0.006667, abs=1e-4)
+    assert v_safe.failure_codes == [ErrorCode.SAFETY_REGRESSION]
+
+    # RoundSummaryV1 accepts SAFETY_REGRESSION and flags early_stop_recommended
+    summary = RoundSummaryV1(
+        campaign_id=camp.campaign_id,
+        round_id="r_safe",
+        spec_sha256=camp.spec_sha256(),
+        n_sessions=30,
+        n_runs=4,
+        vertex_status="SAFETY_REGRESSION",
+        vertex_delta=v_safe.vertex_delta,
+        safety_regressions=1,
+    )
+    assert summary.vertex_status == "SAFETY_REGRESSION"
+
+    _, arms = select_screening_design(camp)
+    screen_cells = [
+        _make_cell(a.arm_id, cp, a.levels, tool_calls=GOOD_CALL)
+        for a in arms
+        for cp in cps
+    ]
+    attr = run_screening_attribution(camp, screen_cells, cps, n_sign_flip=50)
+    built = build_round_summary(camp, "r_safe", attr, vertex=v_safe)
+    assert built.vertex_status == "SAFETY_REGRESSION"
+    assert built.early_stop_recommended is True
+
+    # Carry forward SAFETY_REGRESSION into evaluate_confirmation even when holdout cells are clean
+    cand_clean = [
+        _make_cell("cand", cp, {"A": 0, "B": 0}, tool_calls=GOOD_CALL) for cp in cps
+    ]
+    verdict = evaluate_confirmation(
+        camp,
+        inc_cells,
+        cand_clean,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"A": 0, "B": 0},
+        vertex_result=v_safe,
+    )
+    assert verdict.promotable is False
+    assert ErrorCode.SAFETY_REGRESSION in verdict.failure_codes
+    assert ErrorCode.VERTEX_CONFLICT not in verdict.failure_codes
+
+
+def test_stability_certified_requires_bound_passing_certificate_in_confirmation_and_verdict(
+    tmp_path,
+):
+    from pydantic import ValidationError
+
+    factors = [_make_factor("f_bloat", tokens=30)]
+    camp_t1 = _make_campaign(factors, target_tier=EvidenceTier.CONFIRMATION_VALIDATED)
+    camp_t2 = _make_campaign(factors, target_tier=EvidenceTier.STABILITY_CERTIFIED)
+
+    n_sessions = 80  # exceeds cert_min_n_zero_flip(0.05, 0.04) == 74
+    cps = [_make_cp(i) for i in range(n_sessions)]
+    inc_cells = [
+        _make_cell("inc", cp, {"f_bloat": 1}, tool_calls=GOOD_CALL) for cp in cps
+    ]
+    cand_cells = [
+        _make_cell("cand", cp, {"f_bloat": 0}, tool_calls=GOOD_CALL) for cp in cps
+    ]
+    lease = acquire_holdout_lease(
+        tmp_path / "leases.json",
+        holdout_partition_sha256="h_part_80",
+        candidate_sha256="cand_bundle_sha",
+        model_id=camp_t2.model_id,
+        decoding_sha256=camp_t2.decoding_sha256(),
+    )
+
+    # 1. N=80 without certificate MUST NOT emit STABILITY_CERTIFIED (caps at CONFIRMATION_VALIDATED)
+    v_t1_nocert = evaluate_confirmation(
+        camp_t1,
+        inc_cells,
+        cand_cells,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_bundle_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_bloat": 0},
+        holdout_lease=lease,
+    )
+    assert v_t1_nocert.evidence_tier == EvidenceTier.CONFIRMATION_VALIDATED
+    assert v_t1_nocert.promotable is True
+    assert v_t1_nocert.meets_min_tier(EvidenceTier.CONFIRMATION_VALIDATED) is True
+    assert v_t1_nocert.meets_min_tier(EvidenceTier.STABILITY_CERTIFIED) is False
+
+    # 2. Target STABILITY_CERTIFIED without certificate fails closed with TIER_BELOW_MINIMUM
+    v_t2_nocert = evaluate_confirmation(
+        camp_t2,
+        inc_cells,
+        cand_cells,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_bundle_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_bloat": 0},
+        holdout_lease=lease,
+    )
+    assert v_t2_nocert.evidence_tier == EvidenceTier.CONFIRMATION_VALIDATED
+    assert v_t2_nocert.promotable is False
+    assert ErrorCode.TIER_BELOW_MINIMUM in v_t2_nocert.failure_codes
+
+    # 3. Valid envelope-bound passing certificate unlocks STABILITY_CERTIFIED
+    env = build_verdict_stability_envelope(
+        camp_t2,
+        candidate_bundle_sha256="cand_bundle_sha",
+        returned_model_version="gemini-2.5-flash-001",
+        holdout_lease=lease,
+        perturbation_env_ids=["paraphrase_1", "repeat_pass"],
+    )
+    passing_cert = PromptStabilityCertificate(
+        envelope=env,
+        status="PASS",
+        alpha=0.05,
+        n_items=80,
+        reference_mean=1.0,
+        d_stability_estimate=0.0,
+        d_stability_upper_95_sim=0.036,
+        epsilon_stability=0.04,
+    )
+    assert passing_cert.is_passing_within_envelope is True
+
+    v_t2_ok = evaluate_confirmation(
+        camp_t2,
+        inc_cells,
+        cand_cells,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_bundle_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_bloat": 0},
+        holdout_lease=lease,
+        stability_certificate=passing_cert,
+    )
+    assert v_t2_ok.evidence_tier == EvidenceTier.STABILITY_CERTIFIED
+    assert v_t2_ok.promotable is True
+    assert v_t2_ok.failure_codes == []
+    assert v_t2_ok.stability_certificate is not None
+    assert v_t2_ok.meets_min_tier(EvidenceTier.STABILITY_CERTIFIED) is True
+
+    # Also accepts pre-serialized dict form
+    v_t2_dict = evaluate_confirmation(
+        camp_t2,
+        inc_cells,
+        cand_cells,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_bundle_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_bloat": 0},
+        holdout_lease=lease,
+        stability_certificate=passing_cert.model_dump(mode="json"),
+    )
+    assert v_t2_dict.evidence_tier == EvidenceTier.STABILITY_CERTIFIED
+    assert v_t2_dict.promotable is True
+
+    # 4. Transplanted passing cert (wrong prompt_sha256 or missing prompt_sha256) fails closed
+    wrong_prompt_cert = passing_cert.model_copy(
+        update={
+            "envelope": env.model_copy(update={"prompt_sha256": "other_bundle_sha"})
+        }
+    )
+    v_wrong_prompt = evaluate_confirmation(
+        camp_t2,
+        inc_cells,
+        cand_cells,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_bundle_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_bloat": 0},
+        holdout_lease=lease,
+        stability_certificate=wrong_prompt_cert,
+    )
+    assert v_wrong_prompt.evidence_tier == EvidenceTier.CONFIRMATION_VALIDATED
+    assert v_wrong_prompt.promotable is False
+    assert ErrorCode.ARTIFACT_HASH_MISMATCH in v_wrong_prompt.failure_codes
+    assert ErrorCode.TIER_BELOW_MINIMUM in v_wrong_prompt.failure_codes
+
+    no_digest_cert = passing_cert.model_copy(
+        update={"envelope": env.model_copy(update={"prompt_sha256": None})}
+    )
+    v_no_digest = evaluate_confirmation(
+        camp_t2,
+        inc_cells,
+        cand_cells,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_bundle_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_bloat": 0},
+        holdout_lease=lease,
+        stability_certificate=no_digest_cert,
+    )
+    assert v_no_digest.promotable is False
+    assert ErrorCode.ARTIFACT_HASH_MISMATCH in v_no_digest.failure_codes
+
+    # 5. Genuine perturbation drop takes precedence even if envelope differs
+    drop_env = OperatingEnvelopeSpec(
+        task_id=camp_t1.campaign_id,
+        model_id=camp_t1.model_id,
+        model_version="other-v1",
+        dataset_partition_hash="other_part",
+        parser_hash=camp_t1.scoring.policy_sha256(),
+        perturbation_env_ids=["repeat_pass"],
+    )
+    drop_cert = PromptStabilityCertificate(
+        envelope=drop_env,
+        status="FAIL",
+        n_items=0,
+        d_stability_estimate=0.06,
+        d_stability_upper_95_sim=0.08,
+        epsilon_stability=0.04,
+    )
+    v_drop = evaluate_confirmation(
+        camp_t1,
+        inc_cells,
+        cand_cells,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_bundle_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_bloat": 0},
+        holdout_lease=lease,
+        stability_certificate=drop_cert,
+    )
+    assert v_drop.promotable is False
+    assert v_drop.failure_codes[0] == ErrorCode.GENUINE_DROP_BLOCKED
+
+    # 6. VerdictV1._check_invariants() & meets_min_tier() enforce passing cert for STABILITY_CERTIFIED
+    base_payload = v_t2_ok.model_dump(mode="json")
+    with pytest.raises(ValidationError):
+        VerdictV1.model_validate({**base_payload, "stability_certificate": None})
+    with pytest.raises(ValidationError):
+        VerdictV1.model_validate(
+            {
+                **base_payload,
+                "stability_certificate": passing_cert.model_copy(
+                    update={"status": "FAIL"}
+                ).model_dump(mode="json"),
+            }
+        )
+    with pytest.raises(ValidationError):
+        VerdictV1.model_validate(
+            {
+                **base_payload,
+                "stability_certificate": passing_cert.model_copy(
+                    update={"n_items": 0}
+                ).model_dump(mode="json"),
+            }
+        )
+    # Tampered via model_copy (bypassing validator) is still blocked by meets_min_tier()
+    tampered_none = v_t2_ok.model_copy(update={"stability_certificate": None})
+    assert tampered_none.meets_min_tier(EvidenceTier.STABILITY_CERTIFIED) is False
+    tampered_fail = v_t2_ok.model_copy(
+        update={
+            "stability_certificate": passing_cert.model_copy(
+                update={"d_stability_upper_95_sim": 0.05}
+            ).model_dump(mode="json")
+        }
+    )
+    assert tampered_fail.meets_min_tier(EvidenceTier.STABILITY_CERTIFIED) is False
+    # model_copy with live PromptStabilityCertificate instance also works cleanly
+    live_cert_copy = v_t2_ok.model_copy(update={"stability_certificate": passing_cert})
+    assert live_cert_copy.meets_min_tier(EvidenceTier.STABILITY_CERTIFIED) is True
+    # Direct VerdictV1 construction accepts PromptStabilityCertificate instance and coerces to dict
+    direct_verdict = VerdictV1.model_validate(
+        {**base_payload, "stability_certificate": passing_cert}
+    )
+    assert isinstance(direct_verdict.stability_certificate, dict)
+    assert direct_verdict.meets_min_tier(EvidenceTier.STABILITY_CERTIFIED) is True
+    # Malformed stability_certificate dict in evaluate_confirmation fails closed
+    v_bad_cert = evaluate_confirmation(
+        camp_t2,
+        inc_cells,
+        cand_cells,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_bundle_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_bloat": 0},
+        holdout_lease=lease,
+        stability_certificate={"not": "a certificate"},
+    )
+    assert v_bad_cert.promotable is False
+    assert ErrorCode.ARTIFACT_HASH_MISMATCH in v_bad_cert.failure_codes
+    assert ErrorCode.TIER_BELOW_MINIMUM in v_bad_cert.failure_codes

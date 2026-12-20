@@ -250,7 +250,33 @@ def _resolve_pricing(
     return FALLBACK_PRICING_PER_1M
 
 
-def _make_default_payload_builder(
+def _read_repo_file_safe(repo_root: Path, rel_path: str) -> tuple[str, str]:
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    norm = rel_path.strip().replace("\\", "/")
+    if (
+        not norm
+        or PurePosixPath(norm).is_absolute()
+        or PureWindowsPath(rel_path.strip()).is_absolute()
+        or ".." in PurePosixPath(norm).parts
+    ):
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA, f"Unsafe artifact path: {rel_path!r}."
+        )
+    root = Path(repo_root).resolve()
+    target = (root / norm).resolve()
+    if not target.is_relative_to(root):
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA, f"Artifact escapes repo_root: {rel_path!r}."
+        )
+    if not target.is_file():
+        raise AgentHarnessError.from_code(
+            ErrorCode.SPAN_NOT_FOUND, f"Artifact file not found: {norm!r}."
+        )
+    return norm, target.read_text(encoding="utf-8")
+
+
+def make_default_payload_builder(
     campaign: CampaignSpecV1, repo_root: Path | None
 ) -> ArmPayloadBuilder:
     if repo_root is None:
@@ -258,14 +284,22 @@ def _make_default_payload_builder(
             ErrorCode.INVALID_SCHEMA,
             "repo_root is required when arm_payload_builder is not supplied.",
         )
+    import sys
+
     from .workspace import (  # Lazy decouple from Task 5
         build_arm_payload,
         splice_campaign,
     )
 
+    _ws = sys.modules.get(f"{__package__}.workspace")
+    read_repo_file = (
+        getattr(_ws, "read_repo_file", None)
+        or getattr(_ws, "_read_repo_file", None)
+        or _read_repo_file_safe
+    )
+
     base_files = {
-        rel: (repo_root / rel).read_text(encoding="utf-8")
-        for rel in campaign.artifact_paths
+        rel: read_repo_file(repo_root, rel)[1] for rel in campaign.artifact_paths
     }
     spliced: dict[tuple[tuple[str, int], ...], dict[str, str]] = {}
 
@@ -278,6 +312,9 @@ def _make_default_payload_builder(
         return build_arm_payload(campaign, cp, spliced[key], base_files=base_files)
 
     return _build
+
+
+_make_default_payload_builder = make_default_payload_builder
 
 
 def _cache_io(op: str, fn: Callable[[], Any]) -> Any:
@@ -393,7 +430,7 @@ def estimate_run_cost(
     enforce_budget: bool = False,
 ) -> CostEstimate:
     """Probe WAL ``ResponseCache`` read-only and compute cache-aware USD cost bounds."""
-    builder = arm_payload_builder or _make_default_payload_builder(campaign, repo_root)
+    builder = arm_payload_builder or make_default_payload_builder(campaign, repo_root)
     specs = _build_cell_specs(
         campaign, _normalize_arms(arms), checkpoints, repeats, env_id, builder
     )
@@ -515,7 +552,7 @@ def run_replay_matrix(
 ) -> ReplayRunResult:
     """Execute a balanced Mode-A replay grid with WAL crash-resume, cost gate, and bounded tail retry."""
     norm_arms = _normalize_arms(arms)
-    builder = arm_payload_builder or _make_default_payload_builder(campaign, repo_root)
+    builder = arm_payload_builder or make_default_payload_builder(campaign, repo_root)
     eligible, dropped = filter_eligible_checkpoints(
         checkpoints,
         disabled_tools=disabled_tools,
@@ -681,6 +718,7 @@ __all__ = [
     "ReplayCellResult",
     "ReplayRunResult",
     "filter_eligible_checkpoints",
+    "make_default_payload_builder",
     "estimate_run_cost",
     "run_replay_matrix",
 ]
