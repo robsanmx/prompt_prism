@@ -1126,3 +1126,31 @@ def test_end_to_end_experiment_agent_messages_deterministic_scorers_and_diagnose
     assert by_factor["A"].pruning_verdict == "KEEP"
     assert by_factor["B"].effect_delta == pytest.approx(0.0)
     assert by_factor["B"].pruning_verdict == "SAFE_TO_PRUNE"
+
+
+def test_json_schema_validator_cache_isolates_mutations_and_preserves_validation():
+    import jsonschema
+
+    from prompt_prism.evaluation.metrics import (
+        _compile_json_schema_validator,
+        _compile_json_schema_validator_cached,
+    )
+
+    schema = {
+        "type": "object",
+        "properties": {"table": {"type": "string", "minLength": 1}},
+        "required": ["table"],
+    }
+    _compile_json_schema_validator_cached.cache_clear()
+    v1 = _compile_json_schema_validator(schema)
+    v2 = _compile_json_schema_validator(dict(schema))
+    assert v1 is v2
+    assert _compile_json_schema_validator_cached.cache_info().hits >= 1
+
+    # Mutating caller dict does not corrupt cached validator
+    schema["required"].append("extra")
+    assert v1.is_valid({"table": "analytics.orders"}) is True
+
+    # Non-JSON tuple is not silently coerced to JSON array
+    with pytest.raises(jsonschema.exceptions.SchemaError):
+        _compile_json_schema_validator({"type": "object", "required": ("table",)})

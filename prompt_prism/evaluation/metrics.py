@@ -9,6 +9,7 @@ import inspect
 import json
 import re
 from collections import Counter
+from functools import lru_cache
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from ..core.llm import LLMResponse
@@ -748,10 +749,41 @@ def _extract_schemas_from_tools(
     return out
 
 
+def _is_pure_json_value(obj: Any) -> bool:
+    """Return True iff ``obj`` consists solely of exact JSON primitives, lists, and str-keyed dicts."""
+    if obj is None or type(obj) in (str, bool, int, float):
+        return True
+    if type(obj) is list:
+        return all(_is_pure_json_value(v) for v in obj)
+    if type(obj) is dict:
+        return all(type(k) is str and _is_pure_json_value(v) for k, v in obj.items())
+    return False
+
+
+@lru_cache(maxsize=512)
+def _compile_json_schema_validator_cached(canonical_schema_json: str) -> Any:
+    """Validate and compile a canonical JSON Schema string into a cached validator."""
+    import jsonschema
+
+    schema_copy = json.loads(canonical_schema_json)
+    validator_cls = jsonschema.validators.validator_for(schema_copy)
+    validator_cls.check_schema(schema_copy)
+    return validator_cls(schema_copy)
+
+
 def _compile_json_schema_validator(schema: Dict[str, Any]) -> Any:
     """Validate and compile a JSON Schema dict into a ``jsonschema`` validator instance."""
     if not isinstance(schema, dict):
         raise TypeError(f"JSON Schema must be a dict, got {type(schema).__name__}.")
+    if _is_pure_json_value(schema):
+        try:
+            canonical = json.dumps(
+                schema, sort_keys=True, separators=(",", ":"), allow_nan=False
+            )
+        except (TypeError, ValueError):
+            canonical = None
+        if canonical is not None:
+            return _compile_json_schema_validator_cached(canonical)
     import jsonschema
 
     validator_cls = jsonschema.validators.validator_for(schema)

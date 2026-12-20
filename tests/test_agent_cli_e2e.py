@@ -177,8 +177,28 @@ def test_example_skill_audit_fixture_valid_and_strictly_session_disjoint():
     assert screen_sessions.isdisjoint(holdout_sessions)
 
 
+def _is_ci_or_traced() -> bool:
+    """Return True when running in CI or under coverage/debugger instrumentation."""
+    if os.environ.get("CI") or os.environ.get("COV_CORE_SOURCE"):
+        return True
+    if sys.gettrace() is not None:
+        return True
+    monitoring = getattr(sys, "monitoring", None)
+    if monitoring is not None:
+        for attr in ("COVERAGE_ID", "DEBUGGER_ID"):
+            tool_id = getattr(monitoring, attr, None)
+            if tool_id is not None and monitoring.get_tool(tool_id) is not None:
+                return True
+    cov_mod = sys.modules.get("coverage")
+    if cov_mod is not None:
+        cov_cls = getattr(cov_mod, "Coverage", None)
+        if cov_cls is not None and cov_cls.current() is not None:
+            return True
+    return False
+
+
 def test_cli_agent_full_5_command_e2e_workflow_under_5_seconds(tmp_path, capsys):
-    """Full init -> plan -> screen -> confirm -> verify-promotion completes in < 5s."""
+    """Full init -> plan -> screen -> confirm -> verify-promotion completes in < 5s (< 15s in CI/traced runs)."""
     repo, base_sha = _init_git_fixture_repo(tmp_path)
     original_skill_text = (repo / "SKILL.md").read_text(encoding="utf-8")
     out_dir = tmp_path / "audit_run"
@@ -342,7 +362,10 @@ def test_cli_agent_full_5_command_e2e_workflow_under_5_seconds(tmp_path, capsys)
     assert verify_json["base_commit_sha"] == base_sha
 
     elapsed = time.perf_counter() - t0
-    assert elapsed < 5.0, f"5-command E2E took {elapsed:.2f}s (budget < 5.0s)"
+    budget_s = 15.0 if _is_ci_or_traced() else 5.0
+    assert (
+        elapsed < budget_s
+    ), f"5-command E2E took {elapsed:.2f}s (budget < {budget_s:.1f}s)"
 
     # Re-running confirm with identical candidate reuses holdout lease idempotently from WAL cache
     rc2, out2, err2 = _run_cli_inproc(
