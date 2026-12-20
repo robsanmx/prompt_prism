@@ -10,7 +10,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -34,6 +34,165 @@ class ImportReport(BaseModel):
     sessions_imported: int = 0
     deduplicated_count: int = 0
     skipped: list[dict[str, str]] = Field(default_factory=list)
+    import_mode: Literal["incumbent_imitation", "annotated"] = "incumbent_imitation"
+    warnings: list[str] = Field(default_factory=list)
+
+
+def _normalize_tools_schema(raw: Any) -> list[dict[str, Any]]:
+    """Normalize OpenAI, MCP, or Anthropic tool definitions into OpenAI ``tools[]`` format."""
+    if isinstance(raw, Mapping):
+        items = raw.get("tools")
+        if not isinstance(items, list):
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                "Tools schema object must contain a 'tools' list.",
+            )
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        items = list(raw)
+    else:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            "Tools schema must be a JSON list or an object containing a 'tools' list.",
+        )
+
+    normalized: list[dict[str, Any]] = []
+    for idx, entry in enumerate(items):
+        if not isinstance(entry, Mapping):
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Tool schema entry at index {idx} must be a JSON object.",
+            )
+        fn = entry.get("function")
+        if isinstance(fn, Mapping):
+            name = fn.get("name")
+            desc = fn.get("description", entry.get("description", ""))
+            raw_params = (
+                fn.get("parameters")
+                if "parameters" in fn
+                else fn.get("inputSchema", fn.get("input_schema"))
+            )
+        else:
+            name = entry.get("name")
+            desc = entry.get("description", "")
+            raw_params = (
+                entry.get("parameters")
+                if "parameters" in entry
+                else entry.get("inputSchema", entry.get("input_schema"))
+            )
+        if not isinstance(name, str) or not name.strip():
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Tool schema entry at index {idx} is missing a non-empty string 'name'.",
+            )
+        if raw_params is None:
+            params: dict[str, Any] = {"type": "object", "properties": {}}
+        elif isinstance(raw_params, Mapping):
+            params = copy.deepcopy(dict(raw_params))
+        else:
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Tool {name!r} parameters/inputSchema must be a JSON object.",
+            )
+        normalized.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name.strip(),
+                    "description": desc if isinstance(desc, str) else str(desc or ""),
+                    "parameters": params,
+                },
+            }
+        )
+
+    if not normalized:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            "Tools schema must contain at least one tool definition.",
+        )
+    return normalized
+
+
+def _resolve_attached_tools(
+    tools_path: Path | None,
+    tools: Sequence[dict[str, Any]] | None,
+) -> list[dict[str, Any]] | None:
+    if tools_path is not None and tools is not None:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            "Specify either tools_path or tools, not both.",
+        )
+    if tools_path is not None:
+        tp = Path(tools_path)
+        if not tp.is_file():
+            raise AgentHarnessError.from_code(
+                ErrorCode.IMPORT_ERROR, f"Tools schema file not found: {tp}"
+            )
+        try:
+            raw = json.loads(tp.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Invalid JSON in tools schema file {tp}: {exc}",
+            ) from exc
+        return _normalize_tools_schema(raw)
+    if tools is not None:
+        return _normalize_tools_schema(tools)
+    return None
+
+
+def _try_normalize_inline_tools(raw: Any) -> list[dict[str, Any]] | None:
+    if not raw:
+        return None
+    try:
+        return _normalize_tools_schema(raw)
+    except AgentHarnessError:
+        return None
+
+
+def _extract_tool_param_schemas(
+    tools: Sequence[Mapping[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    schemas: dict[str, dict[str, Any]] = {}
+    if not tools:
+        return schemas
+    for entry in tools:
+        if not isinstance(entry, Mapping):
+            continue
+        fn = entry.get("function")
+        target = fn if isinstance(fn, Mapping) else entry
+        name = target.get("name")
+        params = (
+            target.get("parameters")
+            if "parameters" in target
+            else target.get("inputSchema", target.get("input_schema"))
+        )
+        if isinstance(name, str) and name.strip() and isinstance(params, Mapping):
+            schemas[name.strip()] = copy.deepcopy(dict(params))
+    return schemas
+
+
+def _build_import_metadata(
+    checkpoints: Sequence[CheckpointRecordV1],
+) -> tuple[Literal["incumbent_imitation", "annotated"], list[str]]:
+    warnings: list[str] = []
+    missing_tools = sum(1 for c in checkpoints if c.tools is None)
+    if missing_tools > 0:
+        warnings.append(
+            f"{missing_tools}/{len(checkpoints)} imported checkpoint(s) have tools=None; "
+            "pass --tools <tools.json> for Markdown artifact (SKILL.md / CLAUDE.md) replay "
+            "and ToolArgsSchemaValid argument grading."
+        )
+    has_forbidden = any(bool(c.forbidden_tools) for c in checkpoints)
+    import_mode: Literal["incumbent_imitation", "annotated"] = (
+        "annotated" if has_forbidden else "incumbent_imitation"
+    )
+    if not has_forbidden:
+        warnings.append(
+            "No checkpoints define forbidden_tools (import_mode='incumbent_imitation'): "
+            "output is scoped to incumbent-fidelity bloat pruning only and cannot detect "
+            "harmful incumbent routing or ForbiddenToolGuard violations without ground-truth annotation."
+        )
+    return import_mode, warnings
 
 
 class SplitResult(BaseModel):
@@ -181,6 +340,12 @@ def _build_session_checkpoints(
                     )
                 )
             )
+            tool_schemas = _extract_tool_param_schemas(cur_tools)
+            expected_arg_schemas = {
+                n: copy.deepcopy(tool_schemas[n])
+                for n in dict.fromkeys(names)
+                if n in tool_schemas
+            }
             emitted.append(
                 CheckpointRecordV1(
                     checkpoint_id=f"{sid}_t{idx}",
@@ -191,6 +356,7 @@ def _build_session_checkpoints(
                     tools=copy.deepcopy(cur_tools),
                     expected_tools=names,
                     allowed_tools=list(dict.fromkeys(names)),
+                    expected_tool_arg_schemas=expected_arg_schemas,
                     expected_skill=skill_hit or active_skill,
                     should_trigger_skill=True if skill_hit else None,
                     surface_tags=(extra_tags or []) + [f"tool:{n}" for n in names],
@@ -203,8 +369,14 @@ def _build_session_checkpoints(
     for idx, ev in enumerate(events):
         kind = str(ev.get("type") or ev.get("event") or ev.get("kind") or "").lower()
         data = ev["data"] if isinstance(ev.get("data"), dict) else ev
-        if isinstance(data.get("tools"), list):
-            cur_tools = copy.deepcopy(data["tools"])
+        raw_ev_tools = data.get("tools")
+        if raw_ev_tools is None and "tools" in ev:
+            raw_ev_tools = ev.get("tools")
+        if raw_ev_tools is not None:
+            if norm_ev_tools := _try_normalize_inline_tools(raw_ev_tools):
+                cur_tools = norm_ev_tools
+        if kind == "tools":
+            continue
         role = str(data.get("role") or ev.get("role") or "").lower()
 
         if kind in ("system", "system_prompt") or (
@@ -304,9 +476,15 @@ def _build_session_checkpoints(
 
 
 def import_agent_traces(
-    trace_dir: Path, *, default_slice_id: str = "default", deduplicate: bool = True
+    trace_dir: Path,
+    *,
+    default_slice_id: str = "default",
+    deduplicate: bool = True,
+    tools_path: Path | None = None,
+    tools: Sequence[dict[str, Any]] | None = None,
 ) -> ImportReport:
     """Import ``Siddhant-K-code/agent-trace`` v1 session dirs (``meta.json`` + ``events.ndjson``)."""
+    attached_tools = _resolve_attached_tools(tools_path, tools)
     root = Path(trace_dir)
     if not root.is_dir():
         raise AgentHarnessError.from_code(
@@ -347,12 +525,13 @@ def import_agent_traces(
             skipped.append({"session": sdir.name, "reason": "Empty events.ndjson"})
             continue
         sid = str(meta.get("session_id") or meta.get("id") or sdir.name)
-        tools = meta.get("tools") if isinstance(meta.get("tools"), list) else None
+        meta_tools = _try_normalize_inline_tools(meta.get("tools"))
+        session_tools = meta_tools if meta_tools is not None else attached_tools
         recs = _build_session_checkpoints(
             sid,
             events,
             default_slice_id=default_slice_id,
-            tools=tools,
+            tools=session_tools,
             meta={k: v for k, v in meta.items() if k != "tools"},
         )
         if not recs:
@@ -370,16 +549,44 @@ def import_agent_traces(
             "No valid checkpoints extracted from agent-trace directory.",
             {"skipped": skipped},
         )
+    import_mode, warnings = _build_import_metadata(deduped)
     return ImportReport(
         source_format="agent_trace_v1",
         checkpoints=deduped,
         sessions_imported=len(sessions),
         deduplicated_count=dropped,
         skipped=skipped,
+        import_mode=import_mode,
+        warnings=warnings,
     )
 
 
+def _extract_inline_tools(obj: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    candidates: list[Any] = [obj.get("tools")]
+    if isinstance(obj.get("payload"), Mapping):
+        candidates.append(obj["payload"].get("tools"))
+    if isinstance(obj.get("message"), Mapping):
+        candidates.append(obj["message"].get("tools"))
+    if isinstance(obj.get("data"), Mapping):
+        candidates.append(obj["data"].get("tools"))
+    for cand in candidates:
+        if norm := _try_normalize_inline_tools(cand):
+            return norm
+    return None
+
+
 def _normalize_transcript_line(obj: dict[str, Any]) -> list[dict[str, Any]]:
+    inline_tools = _extract_inline_tools(obj)
+
+    def _attach(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if inline_tools is not None:
+            if events:
+                first = dict(events[0])
+                first["tools"] = inline_tools
+                return [first, *events[1:]]
+            return [{"type": "tools", "tools": inline_tools}]
+        return events
+
     if isinstance(obj.get("message"), dict):
         msg = obj["message"]
         role, content = str(msg.get("role") or obj.get("type") or "").lower(), msg.get(
@@ -400,24 +607,32 @@ def _normalize_transcript_line(obj: dict[str, Any]) -> list[dict[str, Any]]:
                 for b in content
                 if isinstance(b, dict) and b.get("type") == "tool_use"
             ]
-            return [
-                {"type": "assistant", "content": "\n".join(texts), "tool_calls": calls}
-            ]
-        if role == "user" and isinstance(content, list):
-            return [
-                (
+            return _attach(
+                [
                     {
-                        "type": "tool_result",
-                        "tool_call_id": b.get("tool_use_id"),
-                        "content": b.get("content", ""),
+                        "type": "assistant",
+                        "content": "\n".join(texts),
+                        "tool_calls": calls,
                     }
-                    if b.get("type") == "tool_result"
-                    else {"type": "user", "content": b.get("text", "")}
-                )
-                for b in content
-                if isinstance(b, dict) and b.get("type") in ("tool_result", "text")
-            ]
-        return (
+                ]
+            )
+        if role == "user" and isinstance(content, list):
+            return _attach(
+                [
+                    (
+                        {
+                            "type": "tool_result",
+                            "tool_call_id": b.get("tool_use_id"),
+                            "content": b.get("content", ""),
+                        }
+                        if b.get("type") == "tool_result"
+                        else {"type": "user", "content": b.get("text", "")}
+                    )
+                    for b in content
+                    if isinstance(b, dict) and b.get("type") in ("tool_result", "text")
+                ]
+            )
+        return _attach(
             [
                 {
                     "type": role,
@@ -432,28 +647,32 @@ def _normalize_transcript_line(obj: dict[str, Any]) -> list[dict[str, Any]]:
         p = obj["payload"]
         pt = str(p.get("type") or "").lower()
         if pt == "function_call":
-            return [
-                {
-                    "type": "tool_call",
-                    "id": p.get("call_id"),
-                    "name": p.get("name"),
-                    "arguments": p.get("arguments", "{}"),
-                }
-            ]
+            return _attach(
+                [
+                    {
+                        "type": "tool_call",
+                        "id": p.get("call_id"),
+                        "name": p.get("name"),
+                        "arguments": p.get("arguments", "{}"),
+                    }
+                ]
+            )
         if pt == "function_call_output":
-            return [
-                {
-                    "type": "tool_result",
-                    "tool_call_id": p.get("call_id"),
-                    "content": p.get("output", ""),
-                }
-            ]
-        return (
+            return _attach(
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_call_id": p.get("call_id"),
+                        "content": p.get("output", ""),
+                    }
+                ]
+            )
+        return _attach(
             [{"type": str(p["role"]).lower(), "content": p.get("content", "")}]
             if pt == "message" and p.get("role")
             else []
         )
-    return (
+    return _attach(
         [obj]
         if (
             obj.get("role")
@@ -469,8 +688,11 @@ def import_jsonl_transcripts(
     *,
     default_slice_id: str = "default",
     deduplicate: bool = True,
+    tools_path: Path | None = None,
+    tools: Sequence[dict[str, Any]] | None = None,
 ) -> ImportReport:
     """Import Claude Code, Codex, or OpenAI-style JSONL session transcripts."""
+    attached_tools = _resolve_attached_tools(tools_path, tools)
     all_recs, skipped, sessions = [], [], set()
     for raw_path in paths:
         path = Path(raw_path)
@@ -488,6 +710,8 @@ def import_jsonl_transcripts(
                 and obj["payload"].get("id")
             ):
                 sid = str(obj["payload"]["id"])
+                if meta_tools := _extract_inline_tools(obj):
+                    events.append({"type": "tools", "tools": meta_tools})
             else:
                 if obj.get("sessionId") or obj.get("session_id"):
                     sid = str(obj.get("sessionId") or obj.get("session_id"))
@@ -496,7 +720,7 @@ def import_jsonl_transcripts(
             sid,
             events,
             default_slice_id=default_slice_id,
-            tools=None,
+            tools=attached_tools,
             meta={"source_file": path.name},
         )
         if not recs:
@@ -514,23 +738,35 @@ def import_jsonl_transcripts(
             "No valid checkpoints extracted from JSONL transcripts.",
             {"skipped": skipped},
         )
+    import_mode, warnings = _build_import_metadata(deduped)
     return ImportReport(
         source_format="jsonl_transcript",
         checkpoints=deduped,
         sessions_imported=len(sessions),
         deduplicated_count=dropped,
         skipped=skipped,
+        import_mode=import_mode,
+        warnings=warnings,
     )
 
 
 def import_sessions(
-    source_path: Path, *, default_slice_id: str = "default", deduplicate: bool = True
+    source_path: Path,
+    *,
+    default_slice_id: str = "default",
+    deduplicate: bool = True,
+    tools_path: Path | None = None,
+    tools: Sequence[dict[str, Any]] | None = None,
 ) -> ImportReport:
     """Auto-detect and import either an ``.agent-traces/`` v1 dir or JSONL transcript file(s)."""
     src = Path(source_path)
     if src.is_file():
         return import_jsonl_transcripts(
-            [src], default_slice_id=default_slice_id, deduplicate=deduplicate
+            [src],
+            default_slice_id=default_slice_id,
+            deduplicate=deduplicate,
+            tools_path=tools_path,
+            tools=tools,
         )
     if src.is_dir():
         has_traces = (
@@ -544,11 +780,19 @@ def import_sessions(
         )
         if has_traces:
             return import_agent_traces(
-                src, default_slice_id=default_slice_id, deduplicate=deduplicate
+                src,
+                default_slice_id=default_slice_id,
+                deduplicate=deduplicate,
+                tools_path=tools_path,
+                tools=tools,
             )
         if jsonls := sorted(src.glob("*.jsonl")):
             return import_jsonl_transcripts(
-                jsonls, default_slice_id=default_slice_id, deduplicate=deduplicate
+                jsonls,
+                default_slice_id=default_slice_id,
+                deduplicate=deduplicate,
+                tools_path=tools_path,
+                tools=tools,
             )
     raise AgentHarnessError.from_code(
         ErrorCode.IMPORT_ERROR, f"Unsupported or empty trace source: {src}"

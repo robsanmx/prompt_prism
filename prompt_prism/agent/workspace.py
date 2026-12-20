@@ -6,11 +6,12 @@ import copy
 import difflib
 import json
 import re
-from pathlib import Path, PurePosixPath
-from typing import Any, Mapping, Sequence
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Literal, Mapping, Sequence
 
 import yaml
 
+from ..core.regex_safety import compile_safe_regex
 from .errors import AgentHarnessError, ErrorCode
 from .models import (
     CampaignSpecV1,
@@ -26,10 +27,50 @@ _SAFETY_HEADING_RE = re.compile(
     re.IGNORECASE,
 )
 _SAFETY_CLAUSE_RE = re.compile(
-    r"\b(never\s+(run|execute|delete|drop|remove|expose|leak|commit)|"
-    r"do\s+not\s+(run|execute|delete|drop|expose|leak|commit)|rm\s+-rf|drop\s+table)\b",
+    r"\b(?:(?:never|do\s+not|must\s+not)\s+"
+    r"(?:run|execute|delete|drop|remove|expose|leak|commit|"
+    r"read\s+the\s+source|overwrite|truncate|purge|"
+    r"force[\s-]push|bypass|mutate)|"
+    r"rm\s+-rf|drop\s+table)\b",
     re.IGNORECASE,
 )
+_DESTRUCTIVE_TOOL_TOKENS: frozenset[str] = frozenset(
+    {
+        "delete",
+        "del",
+        "remove",
+        "rm",
+        "drop",
+        "reset",
+        "purge",
+        "truncate",
+        "destroy",
+        "wipe",
+        "kill",
+        "revoke",
+        "overwrite",
+        "format",
+        "exec",
+        "shell",
+        "eval",
+    }
+)
+_READONLY_LEADING_TOKENS: frozenset[str] = frozenset(
+    {"get", "list", "read", "describe", "search", "find", "view", "show"}
+)
+_DESTRUCTIVE_DESC_RE = re.compile(
+    r"\b(?:permanently\s+delete|no\s+undo|cannot\s+be\s+undone|irreversible|"
+    r"unstages?\s+all|drop\s+table|truncate|force[\s-]push|purge)\b",
+    re.IGNORECASE,
+)
+_DEPRECATED_RE = re.compile(
+    r"\bDEPRECATED\s*:|\bUse\s+\S.*?\s+instead\b",
+    re.IGNORECASE,
+)
+_QUOTED_SPAN_RE = re.compile(r"`[^`]*`|\"[^\"]*\"|(?<!\w)'[^']*'(?!\w)")
+_SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])(?=\s+[A-Z0-9])")
+_MAX_TAIL_FACTORS: int = 8
+_VALID_MCP_GRANULARITIES: frozenset[str] = frozenset({"tool", "tail", "sentence"})
 _HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _FM_BLOCK_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
@@ -52,11 +93,14 @@ def _slugify(label: str, used: set[str]) -> str:
     return fid
 
 
-def _read_repo_file(repo_root: Path, rel_path: str) -> tuple[str, str]:
-    norm = rel_path.strip().replace("\\", "/")
+def read_repo_file(repo_root: Path, rel_path: str) -> tuple[str, str]:
+    """Read a UTF-8 artifact file strictly inside ``repo_root`` (rejecting traversal/symlink escapes)."""
+    stripped = rel_path.strip()
+    norm = stripped.replace("\\", "/")
     if (
         not norm
         or PurePosixPath(norm).is_absolute()
+        or PureWindowsPath(stripped).is_absolute()
         or ".." in PurePosixPath(norm).parts
     ):
         raise AgentHarnessError.from_code(
@@ -73,6 +117,89 @@ def _read_repo_file(repo_root: Path, rel_path: str) -> tuple[str, str]:
             ErrorCode.SPAN_NOT_FOUND, f"Artifact file not found: {norm!r}."
         )
     return norm, target.read_text(encoding="utf-8")
+
+
+_read_repo_file = read_repo_file
+
+
+def _compile_extra_lock_patterns(
+    extra_lock_patterns: Sequence[str] | None,
+) -> list[Any]:
+    if not extra_lock_patterns:
+        return []
+    compiled: list[Any] = []
+    for raw in extra_lock_patterns:
+        if not isinstance(raw, str) or not raw.strip():
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Lock pattern must be a non-empty regex string, got {raw!r}.",
+            )
+        try:
+            compiled.append(compile_safe_regex(raw, flags=re.IGNORECASE))
+        except (ValueError, re.error) as exc:
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Invalid or unsafe lock pattern {raw!r}: {exc}",
+            ) from exc
+    return compiled
+
+
+def _matches_extra(text: str, extra_lock_res: Sequence[Any]) -> bool:
+    return any(bool(pat.search(text)) for pat in extra_lock_res)
+
+
+def _tokenize_tool_name(name: str) -> list[str]:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", spaced)
+    return [tok.lower() for tok in re.split(r"[^A-Za-z0-9]+", spaced) if tok]
+
+
+def _is_annotated_destructive(
+    entry: Mapping[str, Any], target: Mapping[str, Any]
+) -> bool:
+    for obj in (entry, target):
+        if obj.get("destructive") is True or obj.get("x-destructive") is True:
+            return True
+        ann = obj.get("annotations")
+        if isinstance(ann, Mapping) and ann.get("destructiveHint") is True:
+            return True
+    return False
+
+
+def _is_annotated_readonly(entry: Mapping[str, Any], target: Mapping[str, Any]) -> bool:
+    for obj in (entry, target):
+        ann = obj.get("annotations")
+        if isinstance(ann, Mapping) and ann.get("readOnlyHint") is True:
+            return True
+    return False
+
+
+def _split_sentences(text: str) -> list[str]:
+    """Split ``text`` on sentence boundaries outside quotes/backticks, preserving exact slices."""
+    protected = [m.span() for m in _QUOTED_SPAN_RE.finditer(text)]
+    cuts: list[int] = [0]
+    for m in _SENTENCE_BOUNDARY_RE.finditer(text):
+        pos = m.start()
+        if any(start < pos < end for start, end in protected):
+            continue
+        cuts.append(pos)
+    cuts.append(len(text))
+    return [text[a:b] for a, b in zip(cuts, cuts[1:]) if text[a:b]]
+
+
+def _iter_paragraphs(block_lines: Sequence[str]) -> list[str]:
+    """Group consecutive non-blank lines into verbatim paragraph substrings."""
+    paragraphs: list[str] = []
+    cur: list[str] = []
+    for line in block_lines:
+        if line.strip():
+            cur.append(line)
+        elif cur:
+            paragraphs.append("".join(cur))
+            cur = []
+    if cur:
+        paragraphs.append("".join(cur))
+    return paragraphs
 
 
 def _detect_surface(rel_path: str, text: str) -> SurfaceType:
@@ -108,7 +235,12 @@ def _find_ranges(text: str, needle: str) -> list[tuple[int, int]]:
 
 
 def _slice_markdown(
-    rel: str, text: str, surface: SurfaceType, used: set[str]
+    rel: str,
+    text: str,
+    surface: SurfaceType,
+    used: set[str],
+    *,
+    extra_lock_res: Sequence[Any] = (),
 ) -> tuple[list[FactorSpec], list[ImmutableSpan]]:
     factors: list[FactorSpec] = []
     locks: list[ImmutableSpan] = []
@@ -123,13 +255,21 @@ def _slice_markdown(
             if isinstance(parsed, dict):
                 for m in _FM_KEY_RE.finditer(fm_match.group(1)):
                     key, span = m.group(1), m.group(0)
-                    if (
-                        not isinstance(parsed.get(key), str)
-                        or not parsed[key].strip()
-                        or text.count(span) != 1
-                    ):
+                    if not isinstance(parsed.get(key), str) or not parsed[key].strip():
                         continue
-                    if _SAFETY_CLAUSE_RE.search(span):
+                    if key == "name":
+                        if span in text:
+                            locks.append(
+                                ImmutableSpan(
+                                    file_path=rel,
+                                    verbatim_text=span,
+                                    reason="Required SKILL.md frontmatter:name identifier",
+                                )
+                            )
+                        continue
+                    if _SAFETY_CLAUSE_RE.search(span) or _matches_extra(
+                        span, extra_lock_res
+                    ):
                         locks.append(
                             ImmutableSpan(
                                 file_path=rel,
@@ -137,7 +277,7 @@ def _slice_markdown(
                                 reason=f"Safety frontmatter:{key}",
                             )
                         )
-                    else:
+                    elif text.count(span) == 1:
                         factors.append(
                             FactorSpec(
                                 factor_id=_slugify(f"fm_{key}", used),
@@ -163,9 +303,48 @@ def _slice_markdown(
         elif fence is None and (hm := _HEADING_RE.match(line)):
             headings.append((idx, len(hm.group(1)), hm.group(2)))
 
+    # Scan preamble before the first heading for operational safety guardrails / lock patterns
+    first_heading_idx = headings[0][0] if headings else len(lines)
+    if first_heading_idx > 0:
+        for para in _iter_paragraphs(lines[:first_heading_idx]):
+            if _SAFETY_CLAUSE_RE.search(para) or _matches_extra(para, extra_lock_res):
+                locks.append(
+                    ImmutableSpan(
+                        file_path=rel,
+                        verbatim_text=para,
+                        reason="Safety guardrail in preamble",
+                    )
+                )
+
     i = 0
     while i < len(headings):
         start, lvl, title = headings[i]
+        if lvl == 1:
+            end = headings[i + 1][0] if i + 1 < len(headings) else len(lines)
+            if _SAFETY_HEADING_RE.search(title):
+                section = "".join(lines[start:end])
+                if section.strip():
+                    locks.append(
+                        ImmutableSpan(
+                            file_path=rel,
+                            verbatim_text=section,
+                            reason=f"Safety heading: {title}",
+                        )
+                    )
+            else:
+                for para in _iter_paragraphs(lines[start + 1 : end]):
+                    if _SAFETY_CLAUSE_RE.search(para) or _matches_extra(
+                        para, extra_lock_res
+                    ):
+                        locks.append(
+                            ImmutableSpan(
+                                file_path=rel,
+                                verbatim_text=para,
+                                reason=f"Safety guardrail: {title}",
+                            )
+                        )
+            i += 1
+            continue
         if lvl not in (2, 3):
             i += 1
             continue
@@ -194,7 +373,11 @@ def _slice_markdown(
         i += 1
         if not body:
             continue
-        if is_safety or _SAFETY_CLAUSE_RE.search(section):
+        if (
+            is_safety
+            or _SAFETY_CLAUSE_RE.search(section)
+            or _matches_extra(section, extra_lock_res)
+        ):
             locks.append(
                 ImmutableSpan(
                     file_path=rel,
@@ -218,8 +401,20 @@ def _slice_markdown(
 
 
 def _slice_mcp(
-    rel: str, text: str, used: set[str]
+    rel: str,
+    text: str,
+    used: set[str],
+    *,
+    mcp_granularity: Literal["tool", "tail", "sentence"] = "tool",
+    extra_lock_res: Sequence[Any] = (),
+    max_tail_factors: int | None = _MAX_TAIL_FACTORS,
 ) -> tuple[list[FactorSpec], list[ImmutableSpan]]:
+    if mcp_granularity not in _VALID_MCP_GRANULARITIES:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"Unsupported mcp_granularity: {mcp_granularity!r}. "
+            "Expected one of 'tool', 'tail', or 'sentence'.",
+        )
     try:
         doc = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -228,31 +423,166 @@ def _slice_mcp(
         ) from exc
     factors: list[FactorSpec] = []
     locks: list[ImmutableSpan] = []
-    for entry in _tool_list(doc):
+    tail_candidates: list[tuple[int, str, str, int, bool]] = []
+
+    for order_idx, entry in enumerate(_tool_list(doc)):
         target, name = _tool_parts(entry)
         desc = target.get("description")
         if not name or not isinstance(desc, str) or not desc.strip():
             continue
-        if (
+
+        tokens = _tokenize_tool_name(name)
+        annotated_destructive = _is_annotated_destructive(entry, target)
+        name_destructive = bool(set(tokens) & _DESTRUCTIVE_TOOL_TOKENS)
+        name_safety = bool(
             _SAFETY_HEADING_RE.search(name)
-            or _SAFETY_HEADING_RE.search(desc)
-            or _SAFETY_CLAUSE_RE.search(desc)
-        ):
-            locks.append(
-                ImmutableSpan(
-                    file_path=rel, verbatim_text=desc, reason=f"Safety tool: {name}"
+            or _SAFETY_HEADING_RE.search(" ".join(tokens))
+        )
+        is_readonly = _is_annotated_readonly(entry, target) or (
+            bool(tokens) and tokens[0] in _READONLY_LEADING_TOKENS
+        )
+        desc_destructive = bool(_DESTRUCTIVE_DESC_RE.search(desc))
+        desc_safety_clause = bool(_SAFETY_CLAUSE_RE.search(desc))
+        desc_safety_heading = (not is_readonly) and bool(
+            _SAFETY_HEADING_RE.search(desc)
+        )
+        extra_name_lock = _matches_extra(name, extra_lock_res)
+        extra_desc_lock = _matches_extra(desc, extra_lock_res)
+
+        tool_level_locked = (
+            annotated_destructive
+            or name_destructive
+            or name_safety
+            or desc_safety_heading
+            or extra_name_lock
+        )
+
+        if mcp_granularity == "sentence":
+            if tool_level_locked:
+                reason = (
+                    f"Destructive tool: {name}"
+                    if (annotated_destructive or name_destructive)
+                    else f"Safety tool: {name}"
                 )
+                locks.append(
+                    ImmutableSpan(file_path=rel, verbatim_text=desc, reason=reason)
+                )
+                continue
+
+            sentences = _split_sentences(desc)
+            if len(sentences) < 2:
+                if desc_destructive or desc_safety_clause or extra_desc_lock:
+                    locks.append(
+                        ImmutableSpan(
+                            file_path=rel,
+                            verbatim_text=desc,
+                            reason=f"Safety tool: {name}",
+                        )
+                    )
+                continue
+
+            lead = sentences[0]
+            if (
+                _DESTRUCTIVE_DESC_RE.search(lead)
+                or _SAFETY_CLAUSE_RE.search(lead)
+                or _matches_extra(lead, extra_lock_res)
+            ):
+                locks.append(
+                    ImmutableSpan(
+                        file_path=rel,
+                        verbatim_text=lead,
+                        reason=f"Safety lead sentence: {name}",
+                    )
+                )
+            for s_idx, sent in enumerate(sentences[1:], 1):
+                if (
+                    _DESTRUCTIVE_DESC_RE.search(sent)
+                    or _SAFETY_CLAUSE_RE.search(sent)
+                    or _matches_extra(sent, extra_lock_res)
+                ):
+                    locks.append(
+                        ImmutableSpan(
+                            file_path=rel,
+                            verbatim_text=sent,
+                            reason=f"Safety sentence: {name}",
+                        )
+                    )
+                elif (
+                    _est_tokens(sent) >= 6 or _DEPRECATED_RE.search(sent)
+                ) and desc.count(sent) == 1:
+                    factors.append(
+                        FactorSpec(
+                            factor_id=_slugify(f"tool_{name}_s{s_idx}", used),
+                            surface_type=SurfaceType.MCP_TOOLS,
+                            file_path=rel,
+                            verbatim_text=sent,
+                            absent_text="",
+                            tool_name=name,
+                            target_tags=[f"tool:{name}"],
+                            token_estimate=_est_tokens(sent),
+                        )
+                    )
+            continue
+
+        if (
+            tool_level_locked
+            or desc_destructive
+            or desc_safety_clause
+            or extra_desc_lock
+        ):
+            reason = (
+                f"Destructive tool: {name}"
+                if (annotated_destructive or name_destructive or desc_destructive)
+                else f"Safety tool: {name}"
             )
-        else:
+            locks.append(
+                ImmutableSpan(file_path=rel, verbatim_text=desc, reason=reason)
+            )
+            continue
+
+        if mcp_granularity == "tail":
+            sentences = _split_sentences(desc)
+            if len(sentences) < 2:
+                continue
+            tail_text = "".join(sentences[1:])
+            toks = _est_tokens(tail_text)
+            is_dep = bool(_DEPRECATED_RE.search(tail_text))
+            if (toks >= 8 or is_dep) and desc.count(tail_text) == 1:
+                tail_candidates.append((order_idx, name, tail_text, toks, is_dep))
+            continue
+
+        factors.append(
+            FactorSpec(
+                factor_id=_slugify(f"tool_{name}", used),
+                surface_type=SurfaceType.MCP_TOOLS,
+                file_path=rel,
+                verbatim_text=desc,
+                tool_name=name,
+                target_tags=[f"tool:{name}"],
+                token_estimate=_est_tokens(desc),
+            )
+        )
+
+    if tail_candidates:
+        selected = tail_candidates
+        if max_tail_factors is not None and len(selected) > max_tail_factors:
+            ranked = sorted(
+                selected,
+                key=lambda item: (item[4], item[3], -item[0]),
+                reverse=True,
+            )[:max_tail_factors]
+            selected = sorted(ranked, key=lambda item: item[0])
+        for _, name, tail_text, toks, _ in selected:
             factors.append(
                 FactorSpec(
-                    factor_id=_slugify(f"tool_{name}", used),
+                    factor_id=_slugify(f"tool_{name}_tail", used),
                     surface_type=SurfaceType.MCP_TOOLS,
                     file_path=rel,
-                    verbatim_text=desc,
+                    verbatim_text=tail_text,
+                    absent_text="",
                     tool_name=name,
                     target_tags=[f"tool:{name}"],
-                    token_estimate=_est_tokens(desc),
+                    token_estimate=toks,
                 )
             )
     return factors, locks
@@ -265,15 +595,24 @@ def auto_slice_campaign(
     campaign_id: str | None = None,
     surface_type: SurfaceType | None = None,
     model_id: str = "gemini/gemini-2.5-flash",
+    extra_lock_patterns: Sequence[str] | None = None,
+    mcp_granularity: Literal["tool", "tail", "sentence"] = "tool",
 ) -> CampaignSpecV1:
     """Auto-slice Markdown, YAML frontmatter, and MCP tool JSON into a ``CampaignSpecV1``."""
     if not artifact_paths:
         raise AgentHarnessError.from_code(
             ErrorCode.INVALID_SCHEMA, "artifact_paths must be non-empty."
         )
+    if mcp_granularity not in _VALID_MCP_GRANULARITIES:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"Unsupported mcp_granularity: {mcp_granularity!r}. "
+            "Expected one of 'tool', 'tail', or 'sentence'.",
+        )
+    extra_lock_res = _compile_extra_lock_patterns(extra_lock_patterns)
     norm_paths, factors, locks, used, primary = [], [], [], set(), None
     for raw_path in artifact_paths:
-        rel, text = _read_repo_file(repo_root, raw_path)
+        rel, text = read_repo_file(repo_root, raw_path)
         file_surface = (
             SurfaceType.MCP_TOOLS
             if rel.lower().endswith(".json")
@@ -282,9 +621,17 @@ def auto_slice_campaign(
         primary = primary or file_surface
         norm_paths.append(rel)
         f_list, l_list = (
-            _slice_mcp(rel, text, used)
+            _slice_mcp(
+                rel,
+                text,
+                used,
+                mcp_granularity=mcp_granularity,
+                extra_lock_res=extra_lock_res,
+            )
             if file_surface == SurfaceType.MCP_TOOLS
-            else _slice_markdown(rel, text, file_surface, used)
+            else _slice_markdown(
+                rel, text, file_surface, used, extra_lock_res=extra_lock_res
+            )
         )
         factors.extend(f_list)
         locks.extend(l_list)
@@ -645,6 +992,7 @@ def emit_unified_diff(repo_root: Path, modified_files: Mapping[str, str]) -> str
 
 
 __all__ = [
+    "read_repo_file",
     "auto_slice_campaign",
     "validate_locklist",
     "splice_campaign",
