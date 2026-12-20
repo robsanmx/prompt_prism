@@ -397,6 +397,7 @@ class ANOVAEngine:
             for i, (r_idx, p) in enumerate(p_vals_list):
                 row_objects[r_idx].p_value_bonferroni = min(1.0, p * m_tests)
                 row_objects[r_idx].p_value_fdr = fdr_p_values[i]
+                row_objects[r_idx].is_significant = bool(fdr_p_values[i] < alpha)
 
         # Factor classification strictly aligned with unified main effects and action recommendations
         sig_pos = [

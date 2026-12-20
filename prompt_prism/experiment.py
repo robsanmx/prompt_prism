@@ -16,6 +16,7 @@ from typing import (
     Collection,
     Dict,
     List,
+    Literal,
     Mapping,
     Optional,
     Sequence,
@@ -479,7 +480,7 @@ class Experiment:
         coverage_spec: Optional[CoverageSpec] = None,
         require_tag_agreement: bool = True,
         baseline_sample_ids: Optional[Collection[str]] = None,
-        min_targeted_items: int = 20,
+        min_targeted_items: int = 40,
         targeted_margin: Optional[float] = None,
         coverage_source: Optional[str] = None,
         test_set_sha256: Optional[str] = None,
@@ -488,6 +489,7 @@ class Experiment:
         model_id: Optional[str] = None,
         env_col: Optional[str] = None,
         ref_env: str = "ref",
+        tost_method: Literal["auto", "gaffke", "student_t"] = "auto",
     ) -> CalibratedAttributionAudit:
         """Run calibrated item-clustered attribution, noise-floor, TOST pruning, and coverage-gate audit.
 
@@ -673,6 +675,7 @@ class Experiment:
             ref_env=ref_env,
             factor_name_map=factor_name_map,
             split=eff_split_arg,
+            tost_method=tost_method,
         )
 
         if (

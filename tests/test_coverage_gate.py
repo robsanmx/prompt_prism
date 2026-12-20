@@ -154,7 +154,7 @@ def test_verdict_row4_f_hurts_t_helps_is_conflict_review():
 
 def test_verdict_row5_f_hurts_t_no_benefit_with_coverage_is_remove_harmful():
     base_ids = [f"b_{i:03d}" for i in range(100)]
-    targ_ids = [f"t_{i:03d}" for i in range(30)]
+    targ_ids = [f"t_{i:03d}" for i in range(45)]
     effects = {"A": {**{s: -0.15 for s in base_ids}, **{s: 0.0 for s in targ_ids}}}
     df = _make_paired_df(effects, item_ids=base_ids + targ_ids, noise_sd=0.01, seed=5)
     audit = run_calibrated_attribution_audit(
@@ -163,14 +163,14 @@ def test_verdict_row5_f_hurts_t_no_benefit_with_coverage_is_remove_harmful():
         "score",
         coverage={"A": targ_ids},
         baseline_sample_ids=base_ids,
-        min_targeted_items=20,
+        min_targeted_items=40,
         n_sign_flip=0,
     )
     assert _by_factor(audit)["A"].pruning_verdict == "REMOVE_HARMFUL"
 
 
 def test_verdict_row6_f_neutral_n_t_zero_is_untested():
-    base_ids = [f"b_{i:03d}" for i in range(100)]
+    base_ids = [f"b_{i:03d}" for i in range(160)]
     effects = {"A": {s: 0.0 for s in base_ids}}
     df = _make_paired_df(effects, item_ids=base_ids, noise_sd=0.002, seed=6)
     audit = run_calibrated_attribution_audit(
@@ -178,7 +178,7 @@ def test_verdict_row6_f_neutral_n_t_zero_is_untested():
         ["A"],
         "score",
         coverage={"A": []},
-        min_targeted_items=20,
+        min_targeted_items=40,
         equivalence_margin=0.02,
         n_sign_flip=0,
     )
@@ -251,8 +251,8 @@ def test_verdict_row9_f_neutral_t_hurts_is_remove_harmful():
 
 
 def test_verdict_row10_f_tost_and_t_ni_pass_is_safe_to_prune_with_tokens():
-    base_ids = [f"b_{i:03d}" for i in range(100)]
-    targ_ids = [f"t_{i:03d}" for i in range(35)]
+    base_ids = [f"b_{i:03d}" for i in range(160)]
+    targ_ids = [f"t_{i:03d}" for i in range(65)]
     effects = {"A": {s: 0.0 for s in base_ids + targ_ids}}
     df = _make_paired_df(effects, item_ids=base_ids + targ_ids, noise_sd=0.005, seed=10)
     audit = run_calibrated_attribution_audit(
@@ -261,7 +261,7 @@ def test_verdict_row10_f_tost_and_t_ni_pass_is_safe_to_prune_with_tokens():
         "score",
         coverage={"A": targ_ids},
         baseline_sample_ids=base_ids,
-        min_targeted_items=20,
+        min_targeted_items=40,
         equivalence_margin=0.02,
         targeted_margin=0.05,
         token_costs={"A": 42},
@@ -278,7 +278,7 @@ def test_verdict_row10_f_tost_and_t_ni_pass_is_safe_to_prune_with_tokens():
 def test_verdict_row11_f_tost_passes_but_t_ni_fails_is_inconclusive():
     """Regression test for the non-inferiority sign bug: a noisy positive targeted effect
     whose upper bound exceeds targeted_margin must NEVER become SAFE_TO_PRUNE."""
-    base_ids = [f"b_{i:03d}" for i in range(100)]
+    base_ids = [f"b_{i:03d}" for i in range(160)]
     targ_ids = [f"t_{i:03d}" for i in range(25)]
     # Construct targeted items with mean delta_T = +0.06 and wide variance (not significant,
     # ci_low_T > -0.05 would have falsely passed with the inverted sign, but upper bound >> +0.05!)
@@ -555,7 +555,7 @@ def test_baseline_sample_ids_prevents_targeted_contamination_of_f():
 
 def test_t_family_bh_excludes_untested_factors():
     base_ids = [f"b_{i:03d}" for i in range(60)]
-    targ_ids = [f"t_{i:03d}" for i in range(25)]
+    targ_ids = [f"t_{i:03d}" for i in range(45)]
     effects = {
         "untested_1": {s: 0.0 for s in base_ids + targ_ids},
         "untested_2": {s: 0.0 for s in base_ids + targ_ids},
@@ -634,14 +634,15 @@ def test_coverage_key_validation_and_empty_dict():
             df, ["A", "B"], "score", coverage={"specialist_persona": ids}, n_sign_flip=0
         )
 
-    # Partial mismatch warns and proceeds
+    # Partial mismatch warns and proceeds (N=30 >= N_min(0.05, 0.12)=24)
     audit_partial = run_calibrated_attribution_audit(
         df,
         ["A", "B"],
         "score",
         coverage={"A": ids, "typo_col": ids},
-        min_targeted_items=20,
-        equivalence_margin=0.02,
+        min_targeted_items=24,
+        equivalence_margin=0.12,
+        targeted_margin=0.12,
         n_sign_flip=0,
     )
     assert any("typo_col" in w for w in audit_partial.warnings)
@@ -775,7 +776,7 @@ def test_experiment_diagnose_resolves_factor_names_and_metadata():
 
 
 def test_backward_compatibility_without_coverage():
-    ids = [f"item_{i:03d}" for i in range(120)]
+    ids = [f"item_{i:03d}" for i in range(320)]
     effects = {
         "A": {s: +0.25 for s in ids},
         "B": {s: -0.15 for s in ids},

@@ -9,10 +9,12 @@ prospective Real-v4 study:
   heterogeneous contrast variance).
 - Adds optional Rademacher sign-flip randomization checks (recommended whenever N < 100).
 - Decomposes observed main-effect RMS into expected item-sampling noise vs. noise-corrected signal.
-- Uses paired Two-One-Sided-Tests (TOST) against an explicit practical equivalence margin (with
-  exact Clopper-Pearson finite-sample bounds for zero-variance `[0, 1]` scores and fail-closed
-  conservatism for unbounded metrics) so factors are marked `SAFE_TO_PRUNE` only when statistically
-  negligible, separating true bloat from underpowered `INCONCLUSIVE_NEED_MORE_ITEMS` factors.
+- Uses paired Two-One-Sided-Tests (TOST) against an explicit practical equivalence margin —
+  using exact deterministic Gaffke (2005) / Vlassis-Thomas (2026) bounded-mean inference on
+  `[0, 1]` scores (reducing to Clopper-Pearson on binary flips) and Student/Welch `t`-tests
+  with fail-closed zero-variance conservatism on unbounded metrics — so factors are marked
+  `SAFE_TO_PRUNE` only when statistically negligible, separating true bloat from underpowered
+  `INCONCLUSIVE_NEED_MORE_ITEMS` factors.
 """
 
 from __future__ import annotations
@@ -20,7 +22,18 @@ from __future__ import annotations
 import ast
 import json
 import math
-from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import (
+    Any,
+    Collection,
+    Dict,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 import numpy as np
 import pandas as pd
@@ -28,6 +41,7 @@ from pydantic import BaseModel, Field
 from scipy import stats
 
 from ..core.schema import CoverageSpec, validate_schema_version
+from ._bounded_bounds import gaffke_p_upper, min_bounded_items_for_margin
 
 PRUNING_VERDICTS: Tuple[str, ...] = (
     "KEEP",
@@ -464,6 +478,8 @@ def _compute_targeted_stats(
     n_sign_flip: int,
     rng: np.random.Generator,
     bounded_unit_interval: bool,
+    use_gaffke: bool = False,
+    seed: int = 0,
 ) -> Dict[str, Any]:
     """Compute item-clustered targeted contrast stats and one-sided non-inferiority test on covered items."""
     empty_res: Dict[str, Any] = {
@@ -521,13 +537,16 @@ def _compute_targeted_stats(
             p_exact = _exact_unanimous_sign_flip_p(n_t)
             p_t = p_exact
             p_flip_t = p_exact if n_sign_flip > 0 else None
-        # Exact finite-sample Clopper-Pearson NI bound (bounded [0, 1]) or fail-closed 1.0 (unbounded)
-        p_ni_t = _zero_var_ni_p(
-            oriented_t,
-            targeted_margin,
-            n_t,
-            bounded_unit_interval=bounded_unit_interval,
-        )
+        if use_gaffke:
+            p_ni_t = gaffke_p_upper(
+                sign * c_vec,
+                targeted_margin,
+                upper=1.0,
+                seed=seed,
+            )
+        else:
+            # Unbounded or explicit student_t zero-variance fails closed to 1.0
+            p_ni_t = 1.0
     else:
         t_stat_t = float(delta_t / se_t)
         p_t = float(2.0 * stats.t.sf(abs(t_stat_t), df=df_t))
@@ -538,8 +557,16 @@ def _compute_targeted_stats(
         # One-sided non-inferiority of removing clause at level alpha:
         # H0: oriented_t >= targeted_margin (removing loses >= margin)
         # H1: oriented_t < targeted_margin (removing loses < margin)
-        t_ni_t = (targeted_margin - oriented_t) / se_t
-        p_ni_t = float(stats.t.sf(t_ni_t, df=df_t))
+        if use_gaffke:
+            p_ni_t = gaffke_p_upper(
+                sign * c_vec,
+                targeted_margin,
+                upper=1.0,
+                seed=seed,
+            )
+        else:
+            t_ni_t = (targeted_margin - oriented_t) / se_t
+            p_ni_t = float(stats.t.sf(t_ni_t, df=df_t))
 
         if n_sign_flip > 0:
             signs = rng.choice((-1.0, 1.0), size=(n_sign_flip, n_t))
@@ -580,7 +607,7 @@ def run_calibrated_attribution_audit(
     coverage: Optional[Mapping[str, Collection[str]]] = None,
     coverage_spec: Optional[CoverageSpec] = None,
     baseline_sample_ids: Optional[Collection[str]] = None,
-    min_targeted_items: int = 20,
+    min_targeted_items: int = 40,
     targeted_margin: Optional[float] = None,
     coverage_source: Optional[str] = None,
     test_set_sha256: Optional[str] = None,
@@ -592,6 +619,7 @@ def run_calibrated_attribution_audit(
     factor_name_map: Optional[Mapping[str, str]] = None,
     bounded_unit_interval: Optional[bool] = None,
     split: Optional[str] = None,
+    tost_method: Literal["auto", "gaffke", "student_t"] = "auto",
 ) -> CalibratedAttributionAudit:
     """Run PromptPrism calibrated item-clustered attribution, noise-floor, TOST pruning, and coverage-gate audit."""
     if not factor_cols:
@@ -608,6 +636,10 @@ def run_calibrated_attribution_audit(
         not math.isfinite(targeted_margin) or targeted_margin <= 0.0
     ):
         raise ValueError(f"targeted_margin must be > 0, got {targeted_margin}")
+    if tost_method not in ("auto", "gaffke", "student_t"):
+        raise ValueError(
+            f"tost_method must be one of ('auto', 'gaffke', 'student_t'), got {tost_method!r}"
+        )
 
     factor_cols_str = [str(c) for c in factor_cols]
     factor_col_set = set(factor_cols_str)
@@ -926,6 +958,20 @@ def run_calibrated_attribution_audit(
             and float(np.max(ref_finite_targets)) <= 1.0
         )
 
+    if tost_method == "gaffke" and not is_bounded_unit:
+        raise ValueError(
+            "tost_method='gaffke' requires bounded [0, 1] scores "
+            "(set bounded_unit_interval=True or ensure observed scores lie in [0, 1])."
+        )
+    use_gaffke_paired = bool(is_bounded_unit and tost_method in ("auto", "gaffke"))
+    used_gaffke_any = False
+    if tost_method == "student_t" and is_bounded_unit:
+        warnings_list.append(
+            "tost_method='student_t' requested on bounded [0, 1] scores: asymptotic "
+            "Student-t TOST/NI can exceed nominal alpha on sparse binary flips "
+            "(use tost_method='auto' or 'gaffke' for exact finite-sample calibration)."
+        )
+
     n_runs = (
         int(df_full["run_id"].nunique())
         if "run_id" in df_full.columns
@@ -1016,19 +1062,27 @@ def run_calibrated_attribution_audit(
         obs_sq_list.append(delta**2)
         noise_var_list.append(se**2)
 
-        # Zero-variance guard:
-        # - Exact null (delta == 0, se == 0) -> p_clust = 1.0, finite-sample Clopper-Pearson TOST bound.
+        # Zero-variance guard & TOST computation:
+        # - Under Gaffke (bounded [0, 1] paired contrasts, tost_method in {'auto', 'gaffke'}):
+        #   exact finite-sample Gaffke TOST across both se == 0 and se > 0.
+        # - Otherwise (unbounded, unpaired fallback, or explicit tost_method='student_t'):
+        #   Student/Welch-t TOST when se > 1e-12, failing closed to 1.0 when se <= 1e-12.
         # - Unanimous non-zero paired contrast (c_vec len >= 2, |delta| > 0, se == 0) -> exact Rademacher p = 2^(1 - n), t_statistic = None.
         # - Separated constant unpaired groups (|delta| > 0, se == 0) -> exact permutation p = min(1, 2 / C(n0+n1, n0)), t_statistic = None.
+        factor_use_gaffke = use_gaffke_paired and c_vec is not None
+        if factor_use_gaffke:
+            used_gaffke_any = True
+
         if se <= 1e-12:
             ci_low = delta
             ci_high = delta
-            p_tost = _zero_var_tost_p(
-                delta,
-                equivalence_margin,
-                n_eff,
-                bounded_unit_interval=is_bounded_unit,
-            )
+            if factor_use_gaffke and c_vec is not None:
+                p_tost = max(
+                    gaffke_p_upper(c_vec, equivalence_margin, upper=1.0, seed=seed),
+                    gaffke_p_upper(-c_vec, equivalence_margin, upper=1.0, seed=seed),
+                )
+            else:
+                p_tost = 1.0
             if abs(delta) > 1e-12:
                 t_stat: Optional[float] = None
                 if c_vec is not None and len(c_vec) >= 2:
@@ -1050,11 +1104,17 @@ def run_calibrated_attribution_audit(
             ci_high = float(delta + t_crit * se)
 
             # TOST for H0: |delta| >= equivalence_margin vs H1: |delta| < equivalence_margin
-            t_lower = (delta + equivalence_margin) / se
-            t_upper = (equivalence_margin - delta) / se
-            p_lower = float(stats.t.sf(t_lower, df=df_t))
-            p_upper = float(stats.t.sf(t_upper, df=df_t))
-            p_tost = max(p_lower, p_upper)
+            if factor_use_gaffke and c_vec is not None:
+                p_tost = max(
+                    gaffke_p_upper(c_vec, equivalence_margin, upper=1.0, seed=seed),
+                    gaffke_p_upper(-c_vec, equivalence_margin, upper=1.0, seed=seed),
+                )
+            else:
+                t_lower = (delta + equivalence_margin) / se
+                t_upper = (equivalence_margin - delta) / se
+                p_lower = float(stats.t.sf(t_lower, df=df_t))
+                p_upper = float(stats.t.sf(t_upper, df=df_t))
+                p_tost = max(p_lower, p_upper)
 
             if c_vec is not None and n_sign_flip > 0:
                 signs = rng.choice((-1.0, 1.0), size=(n_sign_flip, len(c_vec)))
@@ -1104,20 +1164,23 @@ def run_calibrated_attribution_audit(
     targeted_stats_list: List[Optional[Dict[str, Any]]] = []
     if has_coverage and coverage_map is not None and eff_targeted_margin is not None:
         for fid in factor_cols_str:
-            targeted_stats_list.append(
-                _compute_targeted_stats(
-                    df=df,
-                    fid=fid,
-                    target_col=target_col,
-                    covered_ids=coverage_map.get(fid, set()),
-                    sign=sign,
-                    alpha=alpha,
-                    targeted_margin=eff_targeted_margin,
-                    n_sign_flip=n_sign_flip,
-                    rng=rng,
-                    bounded_unit_interval=is_bounded_unit,
-                )
+            t_res = _compute_targeted_stats(
+                df=df,
+                fid=fid,
+                target_col=target_col,
+                covered_ids=coverage_map.get(fid, set()),
+                sign=sign,
+                alpha=alpha,
+                targeted_margin=eff_targeted_margin,
+                n_sign_flip=n_sign_flip,
+                rng=rng,
+                bounded_unit_interval=is_bounded_unit,
+                use_gaffke=use_gaffke_paired,
+                seed=seed,
             )
+            if use_gaffke_paired and t_res["p_noninferiority_targeted"] is not None:
+                used_gaffke_any = True
+            targeted_stats_list.append(t_res)
     else:
         targeted_stats_list = [None for _ in factor_cols_str]
 
@@ -1152,6 +1215,28 @@ def run_calibrated_attribution_audit(
                 f"Small paired item count (N={n_items_min} < 100): asymptotic item-clustered t-tests can exhibit "
                 "mild discrete-skewness inflation; re-run with n_sign_flip >= 1000 for randomization bounds or collect >=100 items."
             )
+
+    if is_bounded_unit:
+        n_min_eq = min_bounded_items_for_margin(alpha, equivalence_margin)
+        if n_items_min < n_min_eq:
+            warnings_list.append(
+                f"Bounded equivalence feasibility warning: paired item count "
+                f"N={n_items_min} < N_min={n_min_eq} required for Gaffke bounded "
+                f"TOST at alpha={alpha}, equivalence_margin={equivalence_margin:g}; "
+                f"SAFE_TO_PRUNE is unattainable even at zero flips (collect "
+                f"N>={n_min_eq} items or widen equivalence_margin)."
+            )
+        if has_coverage and eff_targeted_margin is not None:
+            n_min_t = min_bounded_items_for_margin(alpha, eff_targeted_margin)
+            if min_targeted_items < n_min_t:
+                warnings_list.append(
+                    f"Bounded targeted non-inferiority feasibility warning: "
+                    f"min_targeted_items={min_targeted_items} < N_min={n_min_t} "
+                    f"required for Gaffke bounded NI at alpha={alpha}, "
+                    f"targeted_margin={eff_targeted_margin:g}; clauses with "
+                    f"{min_targeted_items} <= n_targeted < {n_min_t} cannot pass "
+                    "SAFE_TO_PRUNE even at zero flips."
+                )
 
     rms_obs_sq = float(np.mean(obs_sq_list))
     rms_noise_sq = float(np.mean(noise_var_list))
@@ -1427,6 +1512,12 @@ def run_calibrated_attribution_audit(
         )
     )
 
+    eff_inference_method = (
+        "item_clustered_contrast_t_test_with_bh_and_gaffke_tost"
+        if used_gaffke_any
+        else "item_clustered_contrast_t_test_with_bh_and_tost"
+    )
+
     return CalibratedAttributionAudit(
         target_metric=target_col,
         maximize=maximize,
@@ -1435,6 +1526,7 @@ def run_calibrated_attribution_audit(
         targeted_margin=eff_targeted_margin,
         min_targeted_items=eff_min_targeted,
         baseline_only_full_set=baseline_only_full_set,
+        inference_method=eff_inference_method,
         n_items=n_items_min,
         n_runs=n_runs,
         noise_floor=noise_summary,

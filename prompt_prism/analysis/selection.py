@@ -3,8 +3,9 @@ Bounded Operating-Envelope Stability Certification and Deprecated Experimental T
 
 Provides:
 - `evaluate_simultaneous_perturbation_certificate()`: fail-closed simultaneous perturbation
-  stability certification using paired item/cluster studentized bootstrap-t inference with
-  exact Clopper-Pearson finite-sample bounds under zero-variance / sparse-flip collapse.
+  stability certification using exact deterministic Bonferroni-Gaffke (2005) / Vlassis-Thomas
+  (2026) bounded-mean inference on `[0, 1]` scores and regularized paired cluster bootstrap-t
+  (with Kish residual ESS guard and exact finite-B order statistics) on unbounded metrics.
 - `build_selection_report_from_recommendation()` and `ExperimentalTwoStageSelector`
   (deprecated; scheduled for removal in v3.0.0).
 """
@@ -24,11 +25,16 @@ from ..core.models import (
     PromptStabilityCertificate,
 )
 from ..core.schema import validate_schema_version
+from ._bounded_bounds import (
+    cluster_size_skew_ratio,
+    estimate_gaffke_ratio_min_n,
+    gaffke_ratio_ucb,
+)
 from .optimizer import OptimalPromptRecommendation
 
 PROMOTED_TO_DEFAULT_PUBLIC_API: bool = False
 REAL_V4_REGISTERED_VERDICT: str = "FAIL_BOTH"
-CERTIFICATION_ALGORITHM_VERSION: str = "promptprism_cert_v2.1.0"
+CERTIFICATION_ALGORITHM_VERSION: str = "promptprism_cert_v2.2.1"
 EXPERIMENTAL_TWO_STAGE_ALGORITHM_VERSION: str = (
     "promptprism_experimental_two_stage_v4.0.0"
 )
@@ -172,10 +178,11 @@ def evaluate_simultaneous_perturbation_certificate(
         min_paired_groups: Minimum number of independent paired groups/items required to issue
             a certificate (default 20, hard floor >= 5).
         bounded_unit_interval: Optional override indicating whether scores are bounded in `[0, 1]`
-            (auto-detected from the observed score range when `None`). Bounded zero-SE /
-            sparse-flip environments use the exact simultaneous Clopper-Pearson finite-sample
-            upper bound `1 - (alpha / E) ** (1 / n_g)`; unbounded zero-SE environments fail
-            closed to `INVALID/OUT_OF_ENVELOPE`.
+            (auto-detected from the observed score range when `None`). Bounded `[0, 1]` scores use
+            exact deterministic Bonferroni-Gaffke bounded-mean upper bounds (reducing to exact
+            Clopper-Pearson on binary flips); unbounded metrics use regularized studentized
+            cluster bootstrap-t with Kish residual ESS fallback and fail closed to
+            `INVALID/OUT_OF_ENVELOPE` under zero variance.
     """
     validate_schema_version(envelope.schema_version, 1, "OperatingEnvelopeSpec")
 
@@ -363,80 +370,122 @@ def evaluate_simultaneous_perturbation_certificate(
             ),
         )
 
-    cp_floor_rate = 1.0 - (float(alpha) / float(n_envs)) ** (1.0 / float(n_g))
     per_env_upper = np.empty(n_envs, dtype=float)
-    env_used_cp_floor = np.zeros(n_envs, dtype=bool)
-    for i in range(n_envs):
-        if zero_var_mask[i]:
-            if is_bounded_unit:
-                per_env_upper[i] = float(
-                    min(1.0, d_vec[i] + max(0.0, 1.0 - d_vec[i]) * cp_floor_rate)
-                )
-                env_used_cp_floor[i] = True
-            else:
+    q_alpha: float = 0.0
+    extra_notes: List[str] = []
+
+    if is_bounded_unit:
+        # Exact deterministic Bonferroni-Gaffke simultaneous upper confidence bounds
+        skew_ratio = cluster_size_skew_ratio(cluster_sizes)
+        if skew_ratio > 2.0:
+            warnings.warn(
+                f"Skewed cluster sizes detected in bounded stability certificate "
+                f"(m_max/m_bar={skew_ratio:.2f} > 2.0): the known-m_max Gaffke "
+                "ratio-mean assumption can make simultaneous upper bounds "
+                "conservatively wide.",
+                UserWarning,
+                stacklevel=2,
+            )
+            extra_notes.append(
+                f"Warning: skewed cluster sizes (m_max/m_bar={skew_ratio:.2f} > 2.0) "
+                "inflate bounded ratio-mean upper bounds."
+            )
+
+        # If boundedness was auto-detected within 1e-12 tolerance, clamp FP jitter to [-1, 1]
+        if bounded_unit_interval is None:
+            bounded_sums = np.clip(
+                cluster_sums, -cluster_sizes[:, None], cluster_sizes[:, None]
+            )
+        else:
+            bounded_sums = cluster_sums
+
+        alpha_bonf = float(alpha) / float(n_envs)
+        for i in range(n_envs):
+            per_env_upper[i] = gaffke_ratio_ucb(
+                bounded_sums[:, i],
+                cluster_sizes,
+                alpha=alpha_bonf,
+                upper=1.0,
+                lower=-1.0,
+                seed=seed,
+                warn_skewed_clusters=False,
+            )
+    else:
+        for i in range(n_envs):
+            if zero_var_mask[i]:
                 per_env_upper[i] = float(d_vec[i])
 
-    # Paired item-cluster studentized bootstrap-t across active (non-zero-SE) environments
-    active_indices = np.where(~zero_var_mask)[0]
-    q_alpha: float = 0.0
-    if active_indices.size > 0:
-        rng = np.random.default_rng(seed)
-        act_sums = cluster_sums[:, active_indices]  # (n_g, n_act)
-        act_d = d_vec[active_indices]  # (n_act,)
-        act_se_obs = se_obs[active_indices]  # (n_act,)
-        n_act = int(active_indices.size)
+        # Unbounded paired cluster bootstrap across active (non-zero-SE) environments
+        active_indices = np.where(~zero_var_mask)[0]
+        if active_indices.size > 0:
+            rng = np.random.default_rng(seed)
+            act_sums = cluster_sums[:, active_indices]  # (n_g, n_act)
+            act_d = d_vec[active_indices]  # (n_act,)
+            act_se_obs = se_obs[active_indices]  # (n_act,)
+            act_resid = residuals[:, active_indices]  # (n_g, n_act)
+            n_act = int(active_indices.size)
 
-        t_max = np.empty(n_bootstrap, dtype=float)
-        zero_boot_counts = np.zeros(n_act, dtype=int)
-        chunk_size = max(1, min(n_bootstrap, 2_000_000 // max(1, n_g * n_act)))
-        scale_factor = float(n_g) / float(n_g - 1)
-
-        for start in range(0, n_bootstrap, chunk_size):
-            end = min(n_bootstrap, start + chunk_size)
-            b_len = end - start
-            picks = rng.integers(0, n_g, size=(b_len, n_g))
-            b_sizes = cluster_sizes[picks]
-            b_total_n = np.sum(b_sizes, axis=1, keepdims=True)
-            b_sums = act_sums[picks]
-            b_means = np.sum(b_sums, axis=1) / b_total_n
-            b_resid = b_sums - b_sizes[:, :, None] * b_means[:, None, :]
-            b_var = scale_factor * np.sum(b_resid**2, axis=1) / (b_total_n**2)
-            b_se = np.sqrt(np.maximum(b_var, 0.0))
-
-            is_zero_b = b_se <= 1e-12
-            zero_boot_counts += np.sum(is_zero_b, axis=0)
-
-            num = act_d[None, :] - b_means
-            se_b_safe = np.where(is_zero_b, act_se_obs[None, :], b_se)
-            t_mat = np.where(
-                is_zero_b & (np.abs(num) <= 1e-12),
-                0.0,
-                num / se_b_safe,
+            # Kish residual ESS per active environment
+            r2_sum = np.sum(act_resid**2, axis=0)
+            r4_sum = np.sum(act_resid**4, axis=0)
+            ess_per_env = np.where(
+                r4_sum > 0.0, (r2_sum**2) / np.maximum(r4_sum, 1e-300), 0.0
             )
-            t_max[start:end] = np.max(t_mat, axis=1)
-
-        # Allocate simultaneous error budget across zero-SE envs (n_zero * alpha / n_envs)
-        # and the correlated active block (n_act * alpha / n_envs) so total FWER <= alpha.
-        alpha_active = float(alpha) * (float(n_act) / float(n_envs))
-        q_alpha = max(0.0, float(np.percentile(t_max, 100.0 * (1.0 - alpha_active))))
-        for local_j, global_i in enumerate(active_indices):
-            boot_upper = float(d_vec[global_i] + q_alpha * se_obs[global_i])
-            zero_frac = float(zero_boot_counts[local_j]) / float(n_bootstrap)
-            if is_bounded_unit and zero_frac >= 0.01:
-                cp_upper = float(
-                    min(
-                        1.0,
-                        d_vec[global_i]
-                        + max(0.0, 1.0 - d_vec[global_i]) * cp_floor_rate,
-                    )
+            min_ess = float(np.min(ess_per_env))
+            use_nonstudentized = min_ess < 15.0
+            if use_nonstudentized:
+                warnings.warn(
+                    f"Sparse unbounded residuals detected (min Kish ESS={min_ess:.2f} < 15): "
+                    "falling back to non-studentized cluster percentile max-bootstrap.",
+                    UserWarning,
+                    stacklevel=2,
                 )
-                if cp_upper > boot_upper:
-                    per_env_upper[global_i] = cp_upper
-                    env_used_cp_floor[global_i] = True
+                extra_notes.append(
+                    f"Warning: sparse unbounded residuals (min Kish ESS={min_ess:.2f} < 15); "
+                    "used non-studentized cluster percentile max-bootstrap."
+                )
+
+            t_max = np.empty(n_bootstrap, dtype=float)
+            chunk_size = max(1, min(n_bootstrap, 2_000_000 // max(1, n_g * n_act)))
+            scale_factor = float(n_g) / float(n_g - 1)
+
+            for start in range(0, n_bootstrap, chunk_size):
+                end = min(n_bootstrap, start + chunk_size)
+                b_len = end - start
+                picks = rng.integers(0, n_g, size=(b_len, n_g))
+                b_sizes = cluster_sizes[picks]
+                b_total_n = np.sum(b_sizes, axis=1, keepdims=True)
+                b_sums = act_sums[picks]
+                b_means = np.sum(b_sums, axis=1) / b_total_n
+
+                if use_nonstudentized:
+                    t_mat = (b_means - act_d[None, :]) / act_se_obs[None, :]
                 else:
-                    per_env_upper[global_i] = boot_upper
-            else:
-                per_env_upper[global_i] = boot_upper
+                    b_resid = b_sums - b_sizes[:, :, None] * b_means[:, None, :]
+                    b_var = scale_factor * np.sum(b_resid**2, axis=1) / (b_total_n**2)
+                    b_se = np.sqrt(np.maximum(b_var, 0.0))
+                    is_zero_b = b_se <= 1e-12
+                    num = act_d[None, :] - b_means
+                    b_se_safe = np.maximum(b_se, 0.25 * act_se_obs[None, :])
+                    t_mat = np.where(
+                        is_zero_b & (np.abs(num) <= 1e-12),
+                        0.0,
+                        num / b_se_safe,
+                    )
+                t_max[start:end] = np.max(t_mat, axis=1)
+
+            # Allocate simultaneous error budget across active envs with exact finite-B order statistic
+            alpha_active = float(alpha) * (float(n_act) / float(n_envs))
+            t_sorted = np.sort(t_max)
+            q_idx = min(
+                n_bootstrap - 1,
+                max(0, math.ceil((n_bootstrap + 1) * (1.0 - alpha_active)) - 1),
+            )
+            q_alpha = max(0.0, float(t_sorted[q_idx]))
+            for global_i in active_indices:
+                per_env_upper[global_i] = float(
+                    d_vec[global_i] + q_alpha * se_obs[global_i]
+                )
 
     u95_sim = float(np.max(per_env_upper))
     passes = bool(math.isfinite(u95_sim) and u95_sim < float(epsilon_stability) - 1e-12)
@@ -460,17 +509,16 @@ def evaluate_simultaneous_perturbation_certificate(
             binding_se = float(se_obs[binding_idx])
             d_bind = float(d_vec[binding_idx])
             headroom = max(1e-4, float(epsilon_stability) - max(0.0, d_bind))
-            if env_used_cp_floor[binding_idx] and is_bounded_unit:
-                h_cp = (float(epsilon_stability) - d_bind) / max(1e-9, 1.0 - d_bind)
-                if 0.0 < h_cp < 1.0:
-                    est_groups = int(
-                        math.ceil(
-                            math.log(float(alpha) / float(n_envs))
-                            / math.log(1.0 - h_cp)
-                        )
-                    )
-                    est_n = int(math.ceil(est_groups * (float(n_items) / float(n_g))))
-                    recommended_min_n = min(max(n_items + 1, est_n), 50_000)
+            if is_bounded_unit:
+                recommended_min_n = estimate_gaffke_ratio_min_n(
+                    bounded_sums[:, binding_idx],
+                    cluster_sizes,
+                    epsilon=float(epsilon_stability),
+                    alpha=float(alpha) / float(n_envs),
+                    upper=1.0,
+                    max_n=50_000,
+                    seed=seed,
+                )
             elif binding_se > 1e-9 and q_alpha > 0.0:
                 est_n = int(np.ceil(n_items * ((q_alpha * binding_se) / headroom) ** 2))
                 recommended_min_n = min(max(n_items + 1, est_n), 50_000)
@@ -500,6 +548,8 @@ def evaluate_simultaneous_perturbation_certificate(
             f"{epsilon_stability:.4f} across {n_envs} perturbation env(s) "
             f"on N={n_items} paired items{rep_suffix}."
         )
+    if extra_notes:
+        diagnostic_note = diagnostic_note + " " + " ".join(extra_notes)
 
     return PromptStabilityCertificate(
         experimental=False,

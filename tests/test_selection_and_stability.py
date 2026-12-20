@@ -85,6 +85,7 @@ def test_promotion_gate_status_is_experimental_opt_in_only():
             ExperimentalTwoStageSelector(experimental_opt_in=False)
 
 
+@pytest.mark.legacy
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_existing_strategies_remain_backward_compatible_and_default_to_predicted():
     exp = _build_small_experiment()
@@ -114,6 +115,7 @@ def test_existing_strategies_remain_backward_compatible_and_default_to_predicted
         assert "`predicted`" in sel_rep.to_markdown()
 
 
+@pytest.mark.legacy
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_evidence_states_distinguish_predicted_confirmation_validated_and_stability_certified():
     exp = _build_small_experiment()
@@ -143,11 +145,11 @@ def test_evidence_states_distinguish_predicted_confirmation_validated_and_stabil
     assert r_conf.confirmation_score == pytest.approx(0.975)
     assert r_conf.can_display_passing_stability_badge is False
 
-    # 3. Stability-certified within matching operating envelope (small non-zero paired variation)
-    jitter = [0.0005 * ((i % 4) - 1.5) for i in range(40)]
+    # 3. Stability-certified within matching operating envelope (feasible N=300 for Bonferroni-Gaffke at eps=0.02, E=2)
+    jitter = [0.0005 * ((i % 4) - 1.5) for i in range(300)]
     cert_pass = evaluate_simultaneous_perturbation_certificate(
         envelope=env,
-        reference_scores=[0.90] * 40,
+        reference_scores=[0.90] * 300,
         perturbation_scores_by_env={
             "fmt_whitespace": [0.899 + j for j in jitter],
             "word_paraphrase_1": [0.895 - j for j in jitter],
@@ -158,7 +160,7 @@ def test_evidence_states_distinguish_predicted_confirmation_validated_and_stabil
     assert cert_pass.status == "PASS"
     assert cert_pass.experimental is False
     assert cert_pass.alpha == pytest.approx(0.05)
-    assert cert_pass.n_items == 40
+    assert cert_pass.n_items == 300
     assert cert_pass.diagnostic_note is not None
     assert "Certified PASS" in cert_pass.diagnostic_note
     assert cert_pass.is_passing_within_envelope is True
@@ -202,6 +204,7 @@ def test_out_of_envelope_requests_refuse_validation_and_cannot_display_passing_b
     cert = PromptStabilityCertificate(
         envelope=env,
         status="PASS",
+        n_items=40,
         reference_mean=0.88,
         d_stability_estimate=0.002,
         d_stability_upper_95_sim=0.006,
@@ -340,6 +343,7 @@ def test_envelope_defaults_prompt_sha256_maximize_and_schema_version_hashing():
     cert = PromptStabilityCertificate(
         envelope=env_v11,
         status="PASS",
+        n_items=40,
         reference_mean=0.90,
         d_stability_estimate=0.002,
         d_stability_upper_95_sim=0.008,
@@ -347,7 +351,8 @@ def test_envelope_defaults_prompt_sha256_maximize_and_schema_version_hashing():
     )
     assert cert.experimental is False
     assert cert.alpha == pytest.approx(0.05)
-    assert cert.n_items == 0
+    assert cert.n_items == 40
+    assert PromptStabilityCertificate(envelope=env_v11).n_items == 0
     assert "Real-v4" not in (PromptStabilityCertificate.__doc__ or "")
     assert "FAIL_BOTH" not in (PromptStabilityCertificate.__doc__ or "")
     assert "PASS_BOTH" not in (PromptStabilityCertificate.__doc__ or "")
@@ -419,6 +424,7 @@ def test_validate_request_strict_fail_closed_max_epsilon_prompt_maximize_and_dri
     loose_pass_cert = PromptStabilityCertificate(
         envelope=env,
         status="PASS",
+        n_items=40,
         reference_mean=0.90,
         d_stability_estimate=0.01,
         d_stability_upper_95_sim=0.03,
@@ -437,6 +443,7 @@ def test_validate_request_strict_fail_closed_max_epsilon_prompt_maximize_and_dri
     pass_cert = PromptStabilityCertificate(
         envelope=env,
         status="PASS",
+        n_items=40,
         reference_mean=0.90,
         d_stability_estimate=0.002,
         d_stability_upper_95_sim=0.006,
@@ -641,10 +648,10 @@ def test_certificate_maximize_false_parameter_validation_and_unregistered_envs()
     """Minimized metrics orient drops properly; invalid alpha/epsilon/maximize and extra envs fail closed."""
     env_min = _sample_envelope(maximize=False)
     rng = np.random.default_rng(7)
-    ref_err = np.clip(0.05 + rng.normal(0.0, 0.005, size=60), 0.0, 1.0)
+    ref_err = np.clip(0.05 + rng.normal(0.0, 0.005, size=260), 0.0, 1.0)
     # Catastrophic error-rate jump from 0.05 to 0.25 -> must FAIL (not false PASS!)
-    pert_bad = np.clip(ref_err + 0.20 + rng.normal(0.0, 0.005, size=60), 0.0, 1.0)
-    pert_ok = np.clip(ref_err + 0.002 + rng.normal(0.0, 0.001, size=60), 0.0, 1.0)
+    pert_bad = np.clip(ref_err + 0.20 + rng.normal(0.0, 0.005, size=260), 0.0, 1.0)
+    pert_ok = np.clip(ref_err + 0.002 + rng.normal(0.0, 0.001, size=260), 0.0, 1.0)
 
     cert_bad = evaluate_simultaneous_perturbation_certificate(
         envelope=env_min,
@@ -663,14 +670,14 @@ def test_certificate_maximize_false_parameter_validation_and_unregistered_envs()
     assert cert_bad.d_stability_estimate is not None
     assert cert_bad.d_stability_estimate > 0.15
 
-    # Small error-rate drift within epsilon -> PASS
+    # Small error-rate drift within epsilon -> PASS (N=260 feasible for Bonferroni-Gaffke at eps=0.02, E=2)
     cert_good = evaluate_simultaneous_perturbation_certificate(
         envelope=env_min,
         reference_scores=ref_err,
         perturbation_scores_by_env={
             "fmt_whitespace": pert_ok,
             "word_paraphrase_1": np.clip(
-                ref_err + 0.003 + rng.normal(0.0, 0.001, size=60), 0.0, 1.0
+                ref_err + 0.003 + rng.normal(0.0, 0.001, size=260), 0.0, 1.0
             ),
         },
         maximize=False,
@@ -782,6 +789,7 @@ def test_studentized_bootstrap_pivot_right_skewed_conservatism():
     assert cert.d_stability_upper_95_sim > 0.008 + 1.645 * se_analytical
 
 
+@pytest.mark.legacy
 def test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix():
     """ExperimentalTwoStageSelector & build_selection_report emit DeprecationWarning, drop internal jargon, and reject NaN winners."""
     with pytest.warns(DeprecationWarning, match="ExperimentalTwoStageSelector"):
@@ -880,6 +888,7 @@ def test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix():
     assert any(issubclass(w.category, DeprecationWarning) for w in caught)
 
 
+@pytest.mark.legacy
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_validate_request_blocks_genuine_drop_downgrade_and_preserves_valid_fallbacks():
     """Genuine perturbation drops (d_est >= epsilon) never downgrade to CONFIRMATION_VALIDATED,
@@ -1028,6 +1037,7 @@ def test_validate_request_blocks_genuine_drop_downgrade_and_preserves_valid_fall
     loose_drop_cert = PromptStabilityCertificate(
         envelope=env,
         status="PASS",
+        n_items=40,
         reference_mean=0.90,
         d_stability_estimate=0.03,
         d_stability_upper_95_sim=0.04,
@@ -1066,6 +1076,7 @@ def test_validate_request_blocks_genuine_drop_downgrade_and_preserves_valid_fall
     loose_ok_drop = PromptStabilityCertificate(
         envelope=env,
         status="PASS",
+        n_items=40,
         reference_mean=0.90,
         d_stability_estimate=0.01,
         d_stability_upper_95_sim=0.03,

@@ -12,6 +12,7 @@ import warnings
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+import pandas as pd
 from pydantic import BaseModel, Field
 
 from .anova import ANOVAResult
@@ -267,6 +268,45 @@ class OptimalPromptFinder:
         if ols_model and hasattr(ols_model, "params"):
             params = dict(ols_model.params)
             intercept = float(params.get("Intercept", 0.0))
+            predicted_baseline: Optional[float] = None
+            model_data = getattr(getattr(ols_model, "model", None), "data", None)
+            ols_frame = getattr(model_data, "frame", None)
+            if (
+                hasattr(ols_model, "predict")
+                and isinstance(ols_frame, pd.DataFrame)
+                and not ols_frame.empty
+            ):
+                try:
+                    if "__block_var__" in ols_frame.columns:
+                        block_levels = ols_frame["__block_var__"].dropna().unique()
+                        n_pred = len(block_levels)
+                    else:
+                        block_levels = None
+                        n_pred = 1
+                    if n_pred > 0:
+                        pred_dict: Dict[str, object] = {}
+                        if block_levels is not None:
+                            pred_dict["__block_var__"] = block_levels
+                        for col in ols_frame.columns:
+                            if col in ("__target_metric__", "__block_var__"):
+                                continue
+                            col_vals = ols_frame[col].dropna().unique()
+                            if len(col_vals) == 0:
+                                ref_lvl: object = 0
+                            elif 0 in col_vals:
+                                ref_lvl = 0
+                            else:
+                                ref_lvl = sorted(col_vals)[0]
+                            pred_dict[col] = [ref_lvl] * n_pred
+                        preds = np.asarray(
+                            ols_model.predict(pd.DataFrame(pred_dict)), dtype=float
+                        )
+                        if preds.size > 0 and np.all(np.isfinite(preds)):
+                            predicted_baseline = float(np.mean(preds))
+                            intercept = predicted_baseline
+                except Exception:
+                    predicted_baseline = None
+
             factor_param_names: Dict[str, str] = anova_result.metadata.get(
                 "factor_param_names", {}
             )
@@ -284,7 +324,11 @@ class OptimalPromptFinder:
 
             baseline_score = (
                 float(np.clip(intercept, bound_low, bound_high))
-                if (intercept > 0 or not is_unit_interval)
+                if (
+                    predicted_baseline is not None
+                    or intercept > 0
+                    or not is_unit_interval
+                )
                 else float(
                     anova_result.main_effects[0].mean_level_0
                     if anova_result.main_effects
