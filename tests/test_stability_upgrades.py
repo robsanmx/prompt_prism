@@ -120,14 +120,15 @@ def test_stability_aware_diagnose_flags_stabilizing_and_fragile_clauses():
     """`env_col` isolates clean effects on ref and flags STABILIZING vs. FRAGILE clauses."""
     rng = np.random.default_rng(7)
     rows = []
-    # Full 2^3 factorial across 60 items x 2 envs (ref, fmt_delimiter)
+    # Full 2^3 factorial across 160 items x 2 envs (ref, fmt_delimiter)
+    # (N=160 >= N_min(0.05, 0.02)=149 satisfies exact Gaffke bounded TOST for dead clause C)
     # A: neutral on clean ref (+0.00), STABILIZING under perturbation (-0.12 drop!) -> must be KEEP, never SAFE_TO_PRUNE
     # B: slightly positive on clean ref (+0.05), FRAGILE under perturbation (+0.15 extra drop!) -> KEEP + FRAGILE warning
     # C: truly dead on both clean ref and perturbation -> SAFE_TO_PRUNE + NEUTRAL
     combos = [(a, b, c) for a in (0, 1) for b in (0, 1) for c in (0, 1)]
-    item_bases = 0.80 + rng.normal(0.0, 0.05, size=60)
+    item_bases = 0.80 + rng.normal(0.0, 0.05, size=160)
     for run_id, (a, b, c) in enumerate(combos):
-        for i in range(60):
+        for i in range(160):
             base = float(item_bases[i])
             ref_score = base + 0.05 * b + rng.normal(0.0, 0.004)
             # Perturbation drop: 0.14 when A=0, 0.02 when A=1; +0.15 extra drop when B=1

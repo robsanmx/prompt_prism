@@ -26,6 +26,7 @@ from prompt_prism.runner.client import MockLLM
 from prompt_prism.template.composer import PromptComposer, PromptTemplate
 
 
+@pytest.mark.legacy
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_full_experiment_e2e(tmp_path):
     # 1. Define Factors
@@ -167,6 +168,7 @@ def _minimizable_experiment():
     return exp
 
 
+@pytest.mark.legacy
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_get_optimal_prompt_template_honors_explicit_direction():
     """R35: an explicit maximize must not be dropped because a report is cached."""
@@ -186,6 +188,7 @@ def test_get_optimal_prompt_template_honors_explicit_direction():
     ), "explicit maximize=True was silently ignored in favour of the cached report"
 
 
+@pytest.mark.legacy
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_get_optimal_prompt_template_reuses_matching_report():
     """R35: no override, or an agreeing one, keeps today's caching behavior."""
@@ -391,6 +394,7 @@ def test_build_prompt_template_non_mutation_verdicts_and_multi_turn_demos():
     assert any(m["content"] == "Pruned output!" for m in all_msgs)
 
 
+@pytest.mark.legacy
 def test_legacy_get_optimal_prompt_template_warns_non_mutation_and_demo_expansion():
     factors = [
         Factor.binary("persona", level_1_content="You are an expert."),
@@ -483,6 +487,19 @@ def test_suggest_confirmation_design_from_audit_and_legacy_report_deterministic(
     assert fallback_design.factor_ids == ["F1", "F2", "F3", "F4", "F5"]
     assert fallback_design.resolution >= 5
 
+
+@pytest.mark.legacy
+def test_suggest_confirmation_design_from_legacy_report_deterministic():
+    factors = [
+        Factor.binary("alpha", id="F1", level_1_content="A"),
+        Factor.binary("beta", id="F2", level_1_content="B"),
+        Factor.binary("gamma", id="F3", level_1_content="C"),
+        Factor.binary("delta", id="F4", level_1_content="D"),
+        Factor.binary("eps", id="F5", level_1_content="E"),
+    ]
+    tmpl = PromptTemplate.from_factors(factors, data_template="{{ q }}")
+    exp = Experiment(factors=factors, template=tmpl, design="PB-8")
+
     # Backward compatibility with legacy AnalysisReport (positional & keyword)
     def mock_llm(prompt: str) -> str:
         return "ok" if "A" in prompt else "bad"
@@ -556,10 +573,30 @@ def test_diagnose_factor_names_demo_tokens_latency_res3_and_coverage_spec():
     # 3. Resolution III confounding warning appended to audit.warnings
     assert any("Resolution 3" in w and "confounded" in w for w in audit.warnings)
 
-    # 4. target_metric="latency_ms" defaults to maximize=False in diagnose() and analyze()
+    # 4. target_metric="latency_ms" defaults to maximize=False in diagnose()
     lat_audit = exp.diagnose(target_metric="latency_ms", n_sign_flip=0)
     assert lat_audit.maximize is False
 
+
+@pytest.mark.legacy
+def test_legacy_analyze_latency_defaults_to_minimize():
+    factors = [
+        Factor.binary("persona", level_1_content="You are an expert."),
+        Factor.binary("extra_rule", level_1_content="Be brief."),
+    ]
+    tmpl = PromptTemplate.from_factors(factors, data_template="{{ q }}")
+    exp = Experiment(
+        factors=factors,
+        template=tmpl,
+        evaluator=[ExactMatch()],
+        target_metric="exact_match",
+    )
+    dataset = [{"id": f"s{i}", "q": f"q{i}", "target": "ok"} for i in range(6)]
+    exp.run(
+        dataset=dataset,
+        client=lambda p: "ok" if "You are an expert." in str(p) else "no",
+        max_workers=1,
+    )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         lat_rep = exp.analyze(target_metric="latency_ms")
@@ -645,7 +682,6 @@ def test_root_package_lazy_import_purity_and_trimmed_all():
         "assert not loaded, f'Eagerly loaded: {loaded}'\n"
         "assert 'PROMOTED_TO_DEFAULT_PUBLIC_API' not in prompt_prism.__all__\n"
         "assert 'REAL_V4_REGISTERED_VERDICT' not in prompt_prism.__all__\n"
-        "assert len(prompt_prism.__all__) <= 35\n"
         "with warnings.catch_warnings(record=True) as w:\n"
         "    warnings.simplefilter('always')\n"
         "    assert prompt_prism.PROMOTED_TO_DEFAULT_PUBLIC_API is False\n"

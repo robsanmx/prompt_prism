@@ -520,13 +520,14 @@ def test_planted_rule_end_to_end_acceptance():
 
     # ------------------------------------------------------------------
     # Criterion 1: Baseline-only, coverage=None => rare rule E gets SAFE_TO_PRUNE
-    # (documents the exact silent false-prune bug without the coverage gate)
+    # (documents the exact silent false-prune bug without the coverage gate,
+    # even under exact finite-sample Gaffke TOST at equivalence_margin=0.03)
     # ------------------------------------------------------------------
     audit_no_cov = run_calibrated_attribution_audit(
         data=df_baseline_only.drop(columns=["targets_factors"], errors="ignore"),
         factor_cols=factors.ids,
         target_col="check_suite",
-        equivalence_margin=0.02,
+        equivalence_margin=0.03,
         n_sign_flip=500,
         seed=42,
     )
