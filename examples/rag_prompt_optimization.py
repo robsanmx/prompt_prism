@@ -1,6 +1,6 @@
 """
 Tutorial: Optimizing a Retrieval-Augmented Generation (RAG) Prompt with
-Fractional Factorial DoE and Calibrated Clause Attribution (PromptPrism 2.1).
+Fractional Factorial DoE and Calibrated Clause Attribution (PromptPrism).
 
 Demonstrates:
 - Jinja2 interpolation of retrieved context (``{{ context }}`` and ``{{ question }}``)
@@ -22,6 +22,7 @@ import re
 import warnings
 from typing import Any, Dict, List, Sequence, Tuple, Union
 
+import prompt_prism
 from prompt_prism import (
     ExactMatch,
     Experiment,
@@ -205,7 +206,10 @@ def _has_optional_module(module_name: str) -> bool:
 
 def main() -> Dict[str, Any]:
     print("=" * 74)
-    print("RAG PROMPT OPTIMIZATION VIA FRACTIONAL FACTORIAL DoE (PromptPrism 2.1)")
+    print(
+        f"RAG PROMPT OPTIMIZATION VIA FRACTIONAL FACTORIAL DoE "
+        f"(PromptPrism {prompt_prism.__version__})"
+    )
     print("=" * 74)
 
     # 1. Define 6 RAG Prompt Factors

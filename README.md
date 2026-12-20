@@ -4,43 +4,76 @@
 
 [![CI](https://github.com/robsanmx/prompt_prism/actions/workflows/ci.yml/badge.svg)](https://github.com/robsanmx/prompt_prism/actions/workflows/ci.yml)
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](docs/paper/Auditing_Pruning_and_Stabilizing_Compiled_Prompts.pdf)
-[![Version: 2.2.0](https://img.shields.io/badge/version-2.2.0-blue.svg)](CHANGELOG.md)
+[![Version: 2.2.1](https://img.shields.io/badge/version-2.2.1-blue.svg)](CHANGELOG.md)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
 
 Coding-agent prompt stacks grow append-only: contradictory skill rules hijack tool routing, dead prose bloats every turn, and safety lines get edited by guesswork. **PromptPrism** slices real `SKILL.md`, `CLAUDE.md`/`AGENTS.md`, and MCP tool definitions into binary clauses, auto-locks safety spans, attributes causal impact via balanced fractional-factorial replay, confirms on strictly disjoint holdout sessions, and emits a minimal unified `git diff`.
 
-## 3-Command Agent Context-Rot Audit
+## Quickstart: Agent Context-Rot Audit
+
+> **CLI Binary Note:** Examples below use the canonical `prompt-prism` command (`prism` is also installed as a short alias; prefer `prompt-prism` if Stoplight Prism already occupies `prism` on your `PATH`).
+
+### Option A: 30-Second Offline Walkthrough (Zero API Keys)
+
+Try the full `demo -> init -> screen -> confirm -> verify-promotion` workflow locally with zero API keys or external Git setup using the packaged 30-screen / 30-holdout `warehouse-query` fixture and deterministic `--mock` client:
 
 ```bash
-# Install with cloud providers (Gemini, Anthropic, OpenAI via LiteLLM), or run offline steps via `uvx prompt-prism`
-pip install "prompt-prism[cloud]"   # zero-install offline CLI: uvx prompt-prism agent --help
+pip install prompt-prism   # zero-install offline CLI: uvx prompt-prism agent --help
 
-# 1. Auto-slice SKILL.md into campaign.yaml (auto-locks safety headings into immutable_spans)
-prism agent init --repo examples/agent_skill_audit --artifacts SKILL.md \
-  --screen examples/agent_skill_audit/screen.jsonl \
-  --holdout examples/agent_skill_audit/holdout.jsonl --out audit/campaign.yaml
+# 1. Materialize the packaged 30/30 warehouse-query fixture into an initialized Git repo
+prompt-prism agent demo --out-dir ./prism_demo
 
-# 2. Screen clauses with fractional-factorial DoE -> <= 4 KB RoundSummaryV1 JSON + candidate.patch
-prism agent screen --campaign audit/campaign.yaml --repo examples/agent_skill_audit --out-dir audit
+# 2. Auto-slice SKILL.md into campaign.yaml (frontmatter name: & safety heading auto-locked)
+prompt-prism agent init --repo ./prism_demo --artifacts SKILL.md \
+  --screen ./prism_demo/screen.jsonl \
+  --holdout ./prism_demo/holdout.jsonl --out ./prism_demo/audit/campaign.yaml
 
-# 3. Confirm on untouched holdout.jsonl (idempotent lease) and verify offline in CI
-prism agent confirm --campaign audit/campaign.yaml --repo examples/agent_skill_audit --out-dir audit && \
-  prism agent verify-promotion --repo examples/agent_skill_audit --base-ref HEAD --verdict audit/verdict.json
+# 3. Screen clauses offline with --mock -> <= 4 KB RoundSummaryV1 JSON + candidate.patch
+prompt-prism agent screen --campaign ./prism_demo/audit/campaign.yaml \
+  --repo ./prism_demo --out-dir ./prism_demo/audit --mock
+
+# 4. Confirm on untouched holdout.jsonl (--mock) and verify offline in CI
+prompt-prism agent confirm --campaign ./prism_demo/audit/campaign.yaml \
+  --repo ./prism_demo --out-dir ./prism_demo/audit --mock && \
+  prompt-prism agent verify-promotion --repo ./prism_demo --base-ref HEAD \
+    --verdict ./prism_demo/audit/verdict.json \
+    --campaign ./prism_demo/audit/campaign.yaml
 ```
 
-### Live Open-Source Agent Benchmarks (Gemini 3.1 / 3.5 / 3.8)
+### Option B: Live LLM Audit (Gemini, OpenAI, or Anthropic)
 
-Audited verbatim across **5 real open-source targets** (`15` live runs — `11/15` promoted + `4/15` fail-closed blocked, `8,896` live calls, **`$7.91` suite spend / `$7.92` total**; full evidence in [`benchmarks/real_agent_audit/REPORT.md`](benchmarks/real_agent_audit/REPORT.md), verified offline with zero API keys in `< 15s` via `python benchmarks/real_agent_audit/verify_all.py`):
+```bash
+pip install "prompt-prism[cloud]"
+export GEMINI_API_KEY="your-key"
+# Or use OpenAI / Anthropic by exporting the provider key and passing --model to `init`:
+# export OPENAI_API_KEY="your-key"      # --model openai/gpt-4o-mini
+# export ANTHROPIC_API_KEY="your-key"   # --model anthropic/claude-3-5-haiku-latest
 
-| Upstream Target | Surface & Model | Holdout Score (`Δ`) | Tokens Pruned | Key Discovery & Fail-Closed Gate |
+# Note: Target artifacts must be committed cleanly in Git (`--base-ref HEAD`) before running `confirm` or `verify-promotion`.
+prompt-prism agent init --repo examples/agent_skill_audit --artifacts SKILL.md \
+  --screen examples/agent_skill_audit/screen.jsonl \
+  --holdout examples/agent_skill_audit/holdout.jsonl --out audit/campaign.yaml
+prompt-prism agent screen --campaign audit/campaign.yaml --repo examples/agent_skill_audit --out-dir audit
+prompt-prism agent confirm --campaign audit/campaign.yaml --repo examples/agent_skill_audit --out-dir audit && \
+  prompt-prism agent verify-promotion --repo examples/agent_skill_audit --base-ref HEAD \
+    --verdict audit/verdict.json --campaign audit/campaign.yaml
+```
+
+### Live Open-Source Agent Benchmarks (Gemini-Only Validation: 3.1 / 3.5 / 3.8)
+
+Audited verbatim across **5 real open-source targets** (`15` live runs — `11/15` promoted + `4/15` fail-closed blocked, `8,896` live calls, **`$7.91` suite spend / `$7.92` total**; full 15-run evidence in [`benchmarks/real_agent_audit/REPORT.md`](benchmarks/real_agent_audit/REPORT.md), verified offline with zero API keys in `< 15s` via `python benchmarks/real_agent_audit/verify_all.py`).
+
+> **Validation Scope & Statistical Candor:** All `15` live runs evaluated **Google Gemini models only** (`gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-3.8-flash`; cross-provider OpenAI/Anthropic/Gemini benchmarks are planned for `v2.3.0`). The table highlights the top model per target (see [`REPORT.md`](benchmarks/real_agent_audit/REPORT.md) for all 15 runs): **`1/15`** runs (`webapp-testing @ 3.8`) achieved a statistically significant holdout gain (`95% CI` strictly `> 0`), `10/15` confirmed token cuts at statistically indistinguishable quality (including `dbt-core @ 3.1`, a **`0`-token no-op** safety-override pass), and `4/15` were fail-closed blocked before promotion.
+
+| Upstream Target | Surface & Model | Holdout Score (`Δ`, 95% CI) | Tokens Pruned | Key Discovery & Fail-Closed Gate |
 |:---|:---|:---:|:---:|:---|
-| [`anthropics/skills`](benchmarks/real_agent_audit/skills/README.md) (`webapp-testing/SKILL.md`) | `SKILL.md` @ `gemini-3.8-flash` | `87.27% → 99.20%` (**`+11.93 pp`**) | **`-39.65%`** (`-383`) | Kept `f_example_using_with_server_py` (`+18.06 pp`, `q=0.0019`); `ci_high < 0` `QUALITY_REGRESSION` blocked `3.5` (`-5.80 pp`) |
-| [`obra/superpowers`](benchmarks/real_agent_audit/skills/README.md) (`verification-before-completion`) | `SKILL.md` @ `gemini-3.8-flash` | `80.00% → 87.27%` (**`+7.27 pp`**) | **`-69.44%`** (`-625`) | `f_the_gate_function` `REMOVE_HARMFUL` (`-6.96 pp`); holdout `SAFETY_REGRESSION` blocked `3.1` & `3.5` |
-| [`dbt-labs/dbt-core`](benchmarks/real_agent_audit/instructions/README.md) (`AGENTS.md`) | `AGENTS.md` @ `gemini-3.5-flash-lite` | `88.00% → 92.50%` (**`+4.50 pp`**) | **`-40.00%`** (`-226`) | `f_skills` `REMOVE_HARMFUL` (`-12.50 pp`, `q<0.0001`); safety gate overrode removal on `3.1` |
-| [`anthropics/claude-cookbooks`](benchmarks/real_agent_audit/instructions/README.md) (`CLAUDE.md`) | `CLAUDE.md` @ `gemini-3.8-flash` | `87.50% → 89.50%` (**`+2.00 pp`**) | **`-50.47%`** (`-268`) | `0` safety reg (`confirmation-validated`); 1-arm `VERTEX_CONFLICT` (`-4.67 pp`) blocked `3.5` |
-| [`@modelcontextprotocol/servers`](benchmarks/real_agent_audit/mcp_tools/README.md) (`16` tools) | MCP `tools.json` @ `gemini-3.8-flash` | `100.0% → 100.0%` (`+0.00 pp`) | **`-41.9%`** desc (`-538`) | Protected 10-tok `read_file` deprecation redirect (`+11.67 pp`); `16/16` JSON schemas invariant |
+| [`anthropics/skills`](benchmarks/real_agent_audit/skills/README.md) (`webapp-testing/SKILL.md`) | `SKILL.md` @ `gemini-3.8-flash` | `87.27% → 99.20%` (**`+11.93 pp`**, `[+0.01, +23.85]`) | **`-39.65%`** (`-383`) | Only (`1/15`) statistically significant holdout gain; kept `f_example_using_with_server_py` (`+18.06 pp`, `q=0.0019`); `ci_high < 0` `QUALITY_REGRESSION` blocked `3.5` (`-5.80 pp`) |
+| [`obra/superpowers`](benchmarks/real_agent_audit/skills/README.md) (`verification-before-completion`) | `SKILL.md` @ `gemini-3.8-flash` | `80.00% → 87.27%` (`+7.27 pp`, `[-6.83, +21.37]`) | **`-69.44%`** (`-625`) | `f_the_gate_function` `REMOVE_HARMFUL` (`-6.96 pp`); holdout `SAFETY_REGRESSION` blocked `3.1` & `3.5` |
+| [`dbt-labs/dbt-core`](benchmarks/real_agent_audit/instructions/README.md) (`AGENTS.md`) | `AGENTS.md` @ `gemini-3.5-flash-lite` | `88.00% → 92.50%` (`+4.50 pp`, `[-4.92, +13.92]`) | **`-40.00%`** (`-226`) | `f_skills` `REMOVE_HARMFUL` (`-12.50 pp`, `q<0.0001`); safety gate overrode removal on `3.1` (`0`-token no-op pass, `0/565` pruned) |
+| [`anthropics/claude-cookbooks`](benchmarks/real_agent_audit/instructions/README.md) (`CLAUDE.md`) | `CLAUDE.md` @ `gemini-3.8-flash` | `87.50% → 89.50%` (`+2.00 pp`, `[-6.93, +10.93]`) | **`-50.47%`** (`-268`) | `0` safety reg (`confirmation-validated`); on `3.5`, 1-arm screening vertex check caught `1` safety regression (`+0.67 pp` additive discrepancy, NOT non-additive collapse; separated as `SAFETY_REGRESSION` in `v2.2.1`) |
+| [`@modelcontextprotocol/servers`](benchmarks/real_agent_audit/mcp_tools/README.md) (`16` tools) | MCP `tools.json` @ `gemini-3.8-flash` | `100.0% → 100.0%` (`+0.00 pp`, `[0.00, 0.00]`) | **`-41.9%`** desc (`-538`) | Protected 10-tok `read_file` deprecation redirect (`+11.67 pp`); `16/16` JSON schemas invariant |
 
 ### Real Emitted Patch ([`dbt-labs/dbt-core` `AGENTS.md`](benchmarks/real_agent_audit/instructions/artifacts/dbt_core/gemini_gemini_3_5_flash_lite/candidate.patch))
 
@@ -118,13 +151,13 @@ Capture real coding-agent transcripts from `.agent-traces/` v1 session directori
 
 ```bash
 # Import .agent-traces/ v1 sessions into session-stratified screen.jsonl & holdout.jsonl
-prism agent import --from-agent-trace .agent-traces/ --out-dir audit/splits --holdout-fraction 0.5 --seed 42
+prompt-prism agent import --from-agent-trace .agent-traces/ --tools tools.json --out-dir audit/splits --holdout-fraction 0.5 --seed 42
 
 # Or import Claude Code / Codex JSONL transcripts directly
-prism agent import --from-jsonl ~/.claude/projects/my-repo/ --out-dir audit/splits
+prompt-prism agent import --from-jsonl ~/.claude/projects/my-repo/ --tools tools.json --out-dir audit/splits
 
 # Export 2-arm baseline/ + winner/ fixtures & cases.json for external end-to-end skills eval
-prism agent export-skills-eval \
+prompt-prism agent export-skills-eval \
   --repo examples/agent_skill_audit \
   --patch audit/candidate.patch \
   --checkpoints examples/agent_skill_audit/holdout.jsonl \
@@ -137,44 +170,49 @@ prism agent export-skills-eval \
 
 PromptPrism is designed to be operated **by** coding agents (Claude Code, Codex, Antigravity) without flooding their context window or letting them silently mutate live repository files:
 
-- **Portable Plugin Packaging (v2.2):** Ships a progressive-disclosure agent skill (`skills/prompt-prism/SKILL.md`) plus Claude Code / Codex plugin & marketplace manifests (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`) alongside the classic diagnostic skill at [`.agents/skills/prompt_prism/SKILL.md`](.agents/skills/prompt_prism/SKILL.md).
-- **`<= 4 KB` Context Firewall (`RoundSummaryV1`):** `prism agent screen` prints compact machine-readable JSON strictly capped at **4,096 UTF-8 bytes** to `stdout` (progress logs go exclusively to `stderr`), preventing raw prompt replays or trace dumps from polluting the orchestrating agent's context window.
+- **Unified Canonical Agent Skill (`v2.2.1`):** Ships one canonical progressive-disclosure agent skill at [`skills/prompt-prism/SKILL.md`](skills/prompt-prism/SKILL.md) (mirrored byte-identically at [`.agents/skills/prompt-prism/SKILL.md`](.agents/skills/prompt-prism/SKILL.md) with classic single-turn diagnostics in [`skills/prompt-prism/references/classic_single_turn.md`](skills/prompt-prism/references/classic_single_turn.md)) plus Claude Code / Codex plugin & marketplace manifests (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`).
+- **`<= 4 KB` Context Firewall (`RoundSummaryV1`):** `prompt-prism agent screen` prints compact machine-readable JSON strictly capped at **4,096 UTF-8 bytes** to `stdout` (progress logs go exclusively to `stderr`), preventing raw prompt replays or trace dumps from polluting the orchestrating agent's context window.
 - **Non-Mutation & Fail-Closed Gates:**
   - Live repo files are never edited during `init`, `plan`, `screen`, or `confirm`; changes are emitted strictly as `candidate.patch`.
-  - Auto-detected safety headings, `immutable_spans`, and MCP tool JSON argument schemas are locklist-enforced (`LOCKLIST_VIOLATION` / `SCHEMA_INVARIANCE_VIOLATION`).
-  - Synthesized multi-clause corners run an active 1-arm vertex check (`VERTEX_CONFLICT`) before touching holdouts, holdout reads are governed by an idempotent `holdout_ledger.json` lease, and any statistically negative holdout 95% CI (`ci_high < 0`) is fail-closed blocked (`QUALITY_REGRESSION`) in both `confirm` and `verify-promotion`.
+  - Auto-detected safety headings, `SKILL.md` frontmatter `name:`, destructive MCP tools, `immutable_spans`, and MCP tool JSON argument schemas are locklist-enforced (`LOCKLIST_VIOLATION` / `SCHEMA_INVARIANCE_VIOLATION`).
+  - Synthesized multi-clause corners run an active 1-arm vertex check (`VERTEX_CONFLICT` / `SAFETY_REGRESSION`) before touching holdouts, holdout reads are governed by an exclusive-locked idempotent `holdout_ledger.json` lease, `verify-promotion` enforces mandatory `campaign.yaml` + strict patch file-set validation, and any statistically negative holdout 95% CI (`ci_high < 0`) is fail-closed blocked (`QUALITY_REGRESSION`).
   - Deterministic CLI exit codes: `0` (`OK`), `2` (`GATE_FAIL`), `3` (`SPLIT_OR_HOLDOUT_ERROR`), `4` (`INTEGRITY_OR_DRIFT_ERROR`), `5` (`BUDGET_OR_POWER_BLOCKED`), `6` (`PROVIDER_OR_CACHE_ERROR`).
 
 ### Install as a Google Antigravity Skill
 
-Install the CLI (`pip install "prompt-prism[cloud]"`, or run zero-install via `uvx prompt-prism agent --help`), then install [`skills/prompt-prism/SKILL.md`](skills/prompt-prism/SKILL.md) into either official Antigravity discovery path:
+Install the CLI (`pip install prompt-prism` for offline walkthroughs or `pip install "prompt-prism[cloud]"` for live LLM audits; zero-install via `uvx prompt-prism agent --help`), then install the canonical [`skills/prompt-prism/SKILL.md`](skills/prompt-prism/SKILL.md) into either official Antigravity discovery path:
 
 1. **Global (all projects):**
    ```bash
-   mkdir -p ~/.gemini/config/skills/prompt-prism && \
+   mkdir -p ~/.gemini/config/skills/prompt-prism/references && \
      curl -fsSL https://raw.githubusercontent.com/robsanmx/prompt_prism/main/skills/prompt-prism/SKILL.md \
-     -o ~/.gemini/config/skills/prompt-prism/SKILL.md
+     -o ~/.gemini/config/skills/prompt-prism/SKILL.md && \
+     curl -fsSL https://raw.githubusercontent.com/robsanmx/prompt_prism/main/skills/prompt-prism/references/classic_single_turn.md \
+     -o ~/.gemini/config/skills/prompt-prism/references/classic_single_turn.md
    ```
 2. **Per-repo (shared with your team via Git):**
    ```bash
-   mkdir -p .agents/skills/prompt-prism && \
+   mkdir -p .agents/skills/prompt-prism/references && \
      curl -fsSL https://raw.githubusercontent.com/robsanmx/prompt_prism/main/skills/prompt-prism/SKILL.md \
-     -o .agents/skills/prompt-prism/SKILL.md
+     -o .agents/skills/prompt-prism/SKILL.md && \
+     curl -fsSL https://raw.githubusercontent.com/robsanmx/prompt_prism/main/skills/prompt-prism/references/classic_single_turn.md \
+     -o .agents/skills/prompt-prism/references/classic_single_turn.md
    ```
 
-Antigravity discovers `SKILL.md` automatically via progressive disclosure (loads only `name` and `description` until activated) and operates `prism agent` out-of-band within the `<= 4 KB` Context Firewall.
+Antigravity discovers [`skills/prompt-prism/SKILL.md`](skills/prompt-prism/SKILL.md) automatically via progressive disclosure (loads only `name` and `description` until activated) and operates `prompt-prism agent` out-of-band within the `<= 4 KB` Context Firewall.
 
-### `prism agent` CLI Overview
+### `prompt-prism agent` CLI Overview
 
 | Command | Purpose | Key Verified Flags |
 |:---|:---|:---|
-| `prism agent init` | Slice `SKILL.md`, `CLAUDE.md`/`AGENTS.md`, or MCP `tools.json` into `campaign.yaml` | `--repo`, `--artifacts <rel...>`, `--out`, `--surface {skill_md,instructions_md,mcp_tools}`, `--model`, `--screen`, `--holdout`, `--target-tier`, `--max-spend-usd` |
-| `prism agent plan` | Preview DoE matrix, attainable evidence tier (`contract-verified` / `confirmation-validated` / `stability-certified`), and cache-aware USD bounds | `--campaign`, `--repo`, `--screen`, `--holdout`, `--round-id`, `--cache-db`, `--max-spend-usd` |
-| `prism agent screen` | Run WAL-cached screening DoE + active 1-arm vertex check; emit `<= 4 KB` `round_summary.json` + `candidate.patch` | `--campaign`, `--repo`, `--screen`, `--out-dir`, `--round-id`, `--cache-db`, `--client`, `--skip-triage`, `--n-sign-flip`, `--seed`, `--max-spend-usd`, `--max-workers` |
-| `prism agent confirm` | Evaluate incumbent vs. candidate on withheld `holdout.jsonl` under an idempotent holdout lease; emit `verdict.json` | `--campaign`, `--repo`, `--holdout`, `--screen`, `--out-dir`, `--summary`, `--levels-json '<json>'`, `--ledger`, `--cache-db`, `--client`, `--base-ref`, `--max-spend-usd`, `--max-workers` |
-| `prism agent verify-promotion` | Offline zero-LLM CI gate verifying `verdict.json`, `candidate.patch` SHA-256, locklist, and `git show` base closure | `--repo`, `--base-ref`, `--verdict`, `--patch`, `--campaign`, `--min-tier {contract-verified,confirmation-validated,stability-certified}` |
-| `prism agent import` | Import `.agent-traces/` v1 sessions or JSONL transcripts into session-disjoint `screen.jsonl` & `holdout.jsonl` | `--from-agent-trace <dir>` \| `--from-jsonl <path>`, `--out-dir`, `--slice-id`, `--holdout-fraction`, `--seed`, `--no-deduplicate` |
-| `prism agent export-skills-eval` | Export 2-arm (`baseline/` vs. `winner/`) fixtures and `cases.json` for external end-to-end `skills eval` | `--repo`, `--patch`, `--checkpoints`, `--out-dir`, `--skill-name` |
+| `prompt-prism agent demo` | Materialize packaged 30/30 `warehouse-query` fixture into an initialized Git repo for offline walkthroughs | `--out-dir` |
+| `prompt-prism agent init` | Slice `SKILL.md`, `CLAUDE.md`/`AGENTS.md`, or MCP `tools.json` into `campaign.yaml` (locks `SKILL.md` `name:` & destructive MCP tools) | `--repo`, `--artifacts <rel...>`, `--out`, `--surface {skill_md,instructions_md,mcp_tools}`, `--model`, `--screen`, `--holdout`, `--target-tier`, `--max-spend-usd`, `--lock-pattern`, `--mcp-granularity {tool,tail,sentence}` |
+| `prompt-prism agent plan` | Preview DoE matrix, attainable evidence tier (`contract-verified` / `confirmation-validated` / `stability-certified`), and cache-aware USD bounds | `--campaign`, `--repo`, `--screen`, `--holdout`, `--round-id`, `--cache-db`, `--max-spend-usd` |
+| `prompt-prism agent screen` | Run WAL-cached screening DoE + active 1-arm vertex check; emit `<= 4 KB` `round_summary.json` + `candidate.patch` | `--campaign`, `--repo`, `--screen`, `--out-dir`, `--round-id`, `--cache-db`, `--client`, `--mock`, `--skip-triage`, `--sign-flip` / `--n-sign-flip`, `--seed`, `--max-spend-usd`, `--max-workers` |
+| `prompt-prism agent confirm` | Evaluate incumbent vs. candidate on withheld `holdout.jsonl` under an exclusive-locked idempotent lease; emit `verdict.json` | `--campaign`, `--repo`, `--holdout`, `--screen`, `--out-dir`, `--summary`, `--levels-json '<json>'`, `--ledger`, `--cache-db`, `--client`, `--mock`, `--base-ref`, `--max-spend-usd`, `--max-workers` |
+| `prompt-prism agent verify-promotion` | Offline zero-LLM CI gate verifying `verdict.json`, mandatory `campaign.yaml` locklist, strict patch file-set & SHA-256, and `git show` base closure | `--repo`, `--base-ref`, `--verdict`, `--patch`, `--campaign`, `--min-tier {contract-verified,confirmation-validated,stability-certified}` |
+| `prompt-prism agent import` | Import `.agent-traces/` v1 sessions or JSONL transcripts into session-disjoint `screen.jsonl` & `holdout.jsonl` | `--from-agent-trace <dir>` \| `--from-jsonl <path>`, `--tools <path>`, `--out-dir`, `--slice-id`, `--holdout-fraction`, `--seed`, `--no-deduplicate` |
+| `prompt-prism agent export-skills-eval` | Export 2-arm (`baseline/` vs. `winner/`) fixtures and `cases.json` for external end-to-end `skills eval` | `--repo`, `--patch`, `--checkpoints`, `--out-dir`, `--skill-name` |
 
 ---
 
@@ -284,7 +322,7 @@ pruned = exp.build_prompt_template(audit)  # retains KEEP/UNTESTED/INCONCLUSIVE;
 ```text
 prompt_prism/
 ├── __init__.py            # PEP 562 lazy public API exports (zero heavy imports at startup)
-├── _version.py            # Package version via importlib.metadata ("2.2.0" fallback)
+├── _version.py            # Package version via importlib.metadata ("2.2.1" fallback)
 ├── py.typed               # PEP 561 type-checker marker
 ├── experiment.py          # Top-level Experiment orchestrator (run, diagnose, build_prompt_template, suggest_confirmation_design)
 ├── agent/                 # v2.2 Agent Context-Rot subsystem: Pydantic v1 contracts & errors, auto-slicer/locklist/git-diff workspace, WAL-cached Mode-A replay runner & cost gate, attribution/vertex/holdout-lease/<=4KB summary stats, .agent-traces/ & JSONL importers + 2-arm skills eval exporter

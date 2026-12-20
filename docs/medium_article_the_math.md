@@ -1,10 +1,11 @@
+> [!WARNING]
+> **Historical v1.x Archive:** This napkin derivation accompanies the original PromptPrism v1.x RCBD ANOVA engine (`ANOVAEngine` / `exp.analyze()`, now deprecated in `prompt-prism[legacy]` and scheduled for removal in `v3.0.0`). In **v2.2.1**, PromptPrism uses contrast-specific item-clustered `t`-tests, exact deterministic Gaffke (2005) / Vlassis–Thomas (2026) bounded-mean TOST & targeted non-inferiority (`exp.diagnose()`), and Bonferroni-Gaffke stability certification (`prism certify`). For current methodology and runnable scripts, see [`docs/methodology.md`](methodology.md) and [`examples/v2_1_clause_attribution_and_pruning.py`](../examples/v2_1_clause_attribution_and_pruning.py).
+
 # The Math Behind 16-Run Prompt Experiments, Derived on a Napkin
 
 ### XOR, orthogonality, aliasing, F-tests, and the free lunch hiding inside your benchmark dataset.
 
 ---
-
-![PromptPrism banner](https://raw.githubusercontent.com/robsanmx/prompt_prism/main/main_effects_plot.png)
 
 A few weeks ago I published an article claiming you can test ten prompt factors in 16 LLM runs instead of 1,024, and know which lines of your prompt actually earn their tokens. The polite version of the most common comment was "how?"
 
