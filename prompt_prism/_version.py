@@ -6,7 +6,7 @@ import importlib.metadata
 import tomllib
 from pathlib import Path
 
-_FALLBACK_VERSION = "2.2.0"
+_FALLBACK_VERSION = "2.2.1"
 
 
 def _version_from_pyproject() -> str | None:

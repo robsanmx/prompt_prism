@@ -9,33 +9,14 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from ..core.regex_safety import (
+    DEFAULT_MAX_REGEX_INPUT_LENGTH,
+    DEFAULT_MAX_REGEX_LENGTH,
+    is_safe_regex,
+)
 from ..evaluation.check_suite import CheckSuiteMetric
 from ..evaluation.checks import RESERVED_TEST_CASE_KEYS, CheckSpec
 from .models import TestCase
-
-DEFAULT_MAX_REGEX_LENGTH: int = 512
-DEFAULT_MAX_REGEX_INPUT_LENGTH: int = 16_384
-
-
-def is_safe_regex(
-    pattern: Any,
-    *,
-    max_length: int = DEFAULT_MAX_REGEX_LENGTH,
-    sample_input: Optional[str] = None,
-    max_input_length: int = DEFAULT_MAX_REGEX_INPUT_LENGTH,
-) -> Tuple[bool, str]:
-    """Validate regex pattern length, optional input length cap, and compilation."""
-    if not isinstance(pattern, str) or not pattern:
-        return False, "empty regex pattern"
-    if len(pattern) > max_length:
-        return False, f"regex exceeds max_length={max_length}"
-    if sample_input is not None and len(sample_input) > max_input_length:
-        return False, f"regex input exceeds max_input_length={max_input_length}"
-    try:
-        re.compile(pattern)
-    except re.error as exc:
-        return False, f"regex compile error: {exc}"
-    return True, ""
 
 
 def normalize_input_text(inputs: Dict[str, Any]) -> str:

@@ -5,7 +5,10 @@ include SECURITY.md
 include pyproject.toml
 include setup.py
 include prompt_prism/py.typed
-include .agents/skills/prompt_prism/SKILL.md
+recursive-include skills *
+recursive-include .claude-plugin *.json
+recursive-include .agents/skills *
+recursive-include prompt_prism/agent/fixtures *
 
 recursive-include prompt_prism *.py
 global-exclude __pycache__ *.py[cod] *.sqlite *.db .DS_Store

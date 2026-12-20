@@ -4,11 +4,13 @@ Statistical Correctness Tests: Randomized Complete Block Design (RCBD), FDR mono
 
 import numpy as np
 import pandas as pd
-from statsmodels.stats.multitest import multipletests
+import pytest
 
 from prompt_prism.analysis.anova import ANOVAEngine
 from prompt_prism.analysis.effects import EffectAnalyzer
 from prompt_prism.design.generators import FractionalFactorialGenerator
+
+pytestmark = pytest.mark.legacy
 
 
 def test_recovers_known_effect():
@@ -127,6 +129,8 @@ def test_interaction_missing_cell_is_nan():
 
 def test_bh_fdr_monotone():
     """Verify that Benjamini-Hochberg FDR p-values are monotone and match statsmodels multipletests."""
+    from statsmodels.stats.multitest import multipletests
+
     p_raw = [0.04, 0.041, 0.90, 0.90, 0.90]
     _, expected_q, _, _ = multipletests(p_raw, method="fdr_bh")
 

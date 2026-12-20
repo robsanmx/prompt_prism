@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import inspect
 import time
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
 from pydantic import BaseModel, Field, field_validator
+
+from .retry import (
+    DEFAULT_NON_RETRYABLE_EXCEPTIONS,
+    PERMANENT_HTTP_STATUS_CODES,
+    _extract_retry_after,
+    _extract_status_code,
+)
 
 
 class LLMResponse(BaseModel):
@@ -86,11 +93,13 @@ class CallableLLM(LLMClient):
         fn: Callable[..., Any],
         *,
         model_id: Optional[str] = None,
+        reraise: Tuple[Type[BaseException], ...] = (PermissionError, ImportError),
     ):
         self.fn = fn
         self.model_id = (
             model_id if model_id is not None else getattr(fn, "model_id", None)
         )
+        self._reraise: Tuple[Type[BaseException], ...] = tuple(reraise)
         self._accepts_var_kwargs: bool = False
         self._accepted_kwargs: frozenset[str] = frozenset()
         try:
@@ -145,13 +154,33 @@ class CallableLLM(LLMClient):
                 latency_ms=elapsed_ms,
                 token_usage={"estimated_tokens": est_tokens},
             )
-        except Exception as e:
+        except BaseException as e:
+            if isinstance(e, (KeyboardInterrupt, SystemExit)) or (
+                self._reraise and isinstance(e, self._reraise)
+            ):
+                raise
+            if not isinstance(e, Exception):
+                raise
             elapsed_ms = (time.perf_counter() - start_t) * 1000.0
+            status_code = _extract_status_code(e)
+            retry_after = _extract_retry_after(e)
+            is_permanent = isinstance(e, DEFAULT_NON_RETRYABLE_EXCEPTIONS) or (
+                status_code in PERMANENT_HTTP_STATUS_CODES
+            )
+            err_meta: Dict[str, Any] = {
+                "exception_type": type(e).__qualname__,
+                "retryable": not is_permanent,
+            }
+            if status_code is not None:
+                err_meta["status_code"] = status_code
+            if retry_after is not None:
+                err_meta["retry_after"] = retry_after
             return LLMResponse(
                 content="",
                 raw=None,
                 latency_ms=elapsed_ms,
                 error=str(e),
+                metadata=err_meta,
             )
 
 

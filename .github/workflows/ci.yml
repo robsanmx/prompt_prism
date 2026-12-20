@@ -52,26 +52,7 @@ jobs:
 
       - name: Run core unit tests without optional extras
         run: |
-          pytest \
-            tests/test_factors.py \
-            tests/test_design_generators.py \
-            tests/test_design_properties.py \
-            tests/test_aliasing.py \
-            tests/test_template_composer.py \
-            tests/test_runner_and_cache.py \
-            tests/test_judge_cache.py \
-            tests/test_metrics.py \
-            tests/test_coverage_gate.py \
-            tests/test_selection_and_stability.py \
-            tests/test_stability_upgrades.py \
-            tests/test_planted_rule_acceptance.py \
-            tests/test_testgen_models_and_scoring.py \
-            tests/test_testgen_generator.py \
-            tests/test_testgen_cli.py \
-            tests/test_schema_migration.py \
-            tests/test_packaging.py \
-            -k "not test_to_dataframe_surfaces_metadata and not test_existing_strategies_remain_backward_compatible_and_default_to_predicted and not test_evidence_states_distinguish_predicted_confirmation_validated_and_stability_certified and not test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix and not test_validate_request_blocks_genuine_drop_downgrade_and_preserves_valid_fallbacks" \
-            -v --no-cov --strict-markers
+          pytest --ignore=tests/research -m "not legacy and not viz and not deepeval and not live_provider" -v --no-cov --strict-markers
 
   core-tests:
     name: Core + Viz/Legacy Tests (Python ${{ matrix.python-version }})
@@ -108,7 +89,7 @@ jobs:
 
       - name: Run Test Suite (non-research)
         run: |
-          pytest --ignore=tests/research -v --strict-markers --cov=prompt_prism --cov-report=xml --cov-report=term
+          pytest --ignore=tests/research -v --strict-markers --cov=prompt_prism --cov-report=xml --cov-report=term --cov-fail-under=87
 
       - name: Smoke test examples
         run: |

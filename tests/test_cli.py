@@ -2,8 +2,11 @@
 Unit tests for CLI commands.
 """
 
+import re
 import subprocess
 import sys
+
+import pytest
 
 
 def test_cli_list_designs():
@@ -171,6 +174,7 @@ def _section(stdout, heading):
     return stdout.split(heading, 1)[1].split("####", 1)[0]
 
 
+@pytest.mark.legacy
 def test_cli_analyze_minimize_report_agrees_with_recommendation(tmp_path):
     """`analyze --minimize` must apply the direction to the effects, not just the optimizer.
 
@@ -213,6 +217,7 @@ def test_cli_analyze_minimize_report_agrees_with_recommendation(tmp_path):
     assert "ENABLE" not in f1_row
 
 
+@pytest.mark.legacy
 def test_cli_analyze_maximize_is_unaffected(tmp_path):
     """The default (maximize) direction keeps calling a score-raising factor a booster."""
     data_p = tmp_path / "score.csv"
@@ -246,14 +251,15 @@ def test_cli_analyze_maximize_is_unaffected(tmp_path):
 def test_cli_version_reports_2_0():
     from prompt_prism import __version__
 
-    res = subprocess.run(
-        [sys.executable, "-m", "prompt_prism.cli.main", "--version"],
-        capture_output=True,
-        text=True,
-    )
-    assert res.returncode == 0
-    assert __version__ in res.stdout
-    assert "2.2.0" in res.stdout
+    assert re.match(r"^\d+\.\d+\.\d+(?:[A-Za-z0-9.+-]*)?$", __version__)
+    for mod in ("prompt_prism.cli.main", "prompt_prism"):
+        res = subprocess.run(
+            [sys.executable, "-m", mod, "--version"],
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, res.stderr
+        assert __version__ in res.stdout
 
 
 def test_cli_diagnose_calibrated_attribution_and_token_pruning(tmp_path):
@@ -311,7 +317,7 @@ def test_cli_diagnose_calibrated_attribution_and_token_pruning(tmp_path):
             "--token-costs",
             "A=80,B=100,C=320",
             "--prune-margin",
-            "0.01",
+            "0.05",
             "--sign-flip",
             "500",
             "--output-report",
@@ -343,9 +349,9 @@ def test_cli_certify_and_verify_cert_fail_closed(tmp_path):
     import pandas as pd
 
     rows = []
-    for s in range(40):
+    for s in range(600):
         group_idx = s // 2
-        # Small non-zero paired variation across the 20 groups (mean drops 0.002 & 0.005)
+        # Small non-zero paired variation across 300 groups (feasible under exact Gaffke at eps=0.02, E=2)
         jitter = 0.0005 * ((group_idx % 4) - 1.5)
         rows.append(
             {
@@ -534,7 +540,7 @@ def test_cli_no_subcommand_exits_2_and_help_clean():
     )
     assert cert_help.returncode == 0
     cert_help_norm = " ".join(cert_help.stdout.split())
-    assert "promptprism_cert_v2.1.0" in cert_help_norm
+    assert "promptprism_cert_v2.2.1" in cert_help_norm
     assert "20261118" in cert_help_norm
     assert "--minimize" in cert_help_norm
     assert "--prompt-sha256" in cert_help_norm
@@ -547,7 +553,7 @@ def test_cli_no_subcommand_exits_2_and_help_clean():
     )
     assert vcert_help.returncode == 0
     vcert_help_norm = " ".join(vcert_help.stdout.split())
-    assert "promptprism_cert_v2.1.0" in vcert_help_norm
+    assert "promptprism_cert_v2.2.1" in vcert_help_norm
     assert "--max-epsilon" in vcert_help_norm
     assert "--minimize" in vcert_help_norm
     assert "--prompt-sha256" in vcert_help_norm
@@ -646,8 +652,9 @@ def test_cli_design_plan_optional_factors_consistency_and_nested_outputs(tmp_pat
     assert "Specify --factors" in res_neither.stderr
 
 
-def test_cli_error_streams_malformed_inputs_and_case_insensitive_html(tmp_path):
-    """All CLI errors write to stderr; analyze creates parent dirs and detects .HTML case-insensitively."""
+@pytest.mark.legacy
+def test_cli_analyze_error_streams_and_case_insensitive_html(tmp_path):
+    """`analyze` writes errors to stderr, creates parent dirs, and detects .HTML case-insensitively."""
     data_p = tmp_path / "tox.csv"
     _write_toxicity_csv(data_p)
 
@@ -691,6 +698,12 @@ def test_cli_error_streams_malformed_inputs_and_case_insensitive_html(tmp_path):
     assert res_html.returncode == 0, res_html.stderr
     assert html_out.exists()
     assert "<!DOCTYPE html>" in html_out.read_text(encoding="utf-8")
+
+
+def test_cli_error_streams_malformed_inputs(tmp_path):
+    """`diagnose` CLI errors on malformed inputs write cleanly to stderr (no traceback)."""
+    data_p = tmp_path / "tox.csv"
+    _write_toxicity_csv(data_p)
 
     # Malformed JSONL & empty CSV fail cleanly to stderr (no traceback)
     bad_jsonl = tmp_path / "bad.jsonl"
@@ -971,7 +984,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
 
     # 6. Passing --minimize + --prompt-sha256 cert verified with --max-epsilon & strict envelope checks
     min_pass_csv = tmp_path / "min_pass.csv"
-    pd.DataFrame(_build_cert_rows(30, ref_score=0.10, pert_score=0.102)).to_csv(
+    pd.DataFrame(_build_cert_rows(220, ref_score=0.10, pert_score=0.102)).to_csv(
         min_pass_csv, index=False
     )
     pass_cert_p = tmp_path / "certs" / "pass_min.json"

@@ -235,7 +235,7 @@ def plot_main_effects(
         )
         ax.set_xticks([0, 1])
         ax.set_xticklabels(["0 (Off)", "1 (On)"], fontsize=9)
-        ax.set_title(item["subtitle"], fontsize=10, fontweight="medium")
+        ax.set_title(item["subtitle"], fontsize=10, fontweight="bold")
         ax.grid(True, linestyle="--", alpha=0.5)
         ax.set_ylim(y_min - y_pad, y_max + y_pad)
 
@@ -317,7 +317,7 @@ def plot_pareto_effects(
     ax.barh(y_pos, bar_vals, color=colors, height=0.6, edgecolor="black", linewidth=0.5)
     ax.set_yticks(y_pos)
     ax.set_yticklabels(names, fontsize=10)
-    ax.set_xlabel(x_label, fontsize=11, fontweight="medium")
+    ax.set_xlabel(x_label, fontsize=11, fontweight="bold")
     ax.set_title(
         title or f"Pareto Chart of Effects ({target_metric})",
         fontsize=13,

@@ -64,20 +64,28 @@ def sample_anova_result():
         )
 
 
-def test_plot_main_effects(sample_anova_result, tmp_path):
+@pytest.mark.viz
+@pytest.mark.legacy
+def test_plot_main_effects(sample_anova_result, tmp_path, capsys):
     save_file = str(tmp_path / "main_effects.png")
     fig = plot_main_effects(sample_anova_result, save_path=save_file)
     assert fig is not None
     assert (tmp_path / "main_effects.png").exists()
+    assert "findfont" not in capsys.readouterr().err
 
 
-def test_plot_pareto_effects(sample_anova_result, tmp_path):
+@pytest.mark.viz
+@pytest.mark.legacy
+def test_plot_pareto_effects(sample_anova_result, tmp_path, capsys):
     save_file = str(tmp_path / "pareto.png")
     fig = plot_pareto_effects(sample_anova_result, save_path=save_file)
     assert fig is not None
     assert (tmp_path / "pareto.png").exists()
+    assert "findfont" not in capsys.readouterr().err
 
 
+@pytest.mark.viz
+@pytest.mark.legacy
 def test_plot_interaction_effects(sample_anova_result, tmp_path):
     save_file = str(tmp_path / "interactions.png")
     fig = plot_interaction_effects(sample_anova_result, save_path=save_file)
@@ -85,6 +93,7 @@ def test_plot_interaction_effects(sample_anova_result, tmp_path):
     assert (tmp_path / "interactions.png").exists()
 
 
+@pytest.mark.legacy
 def test_generate_ascii_pareto(sample_anova_result):
     ascii_chart = generate_ascii_pareto(sample_anova_result)
     assert "Pareto Chart of Standardized Effects" in ascii_chart
@@ -92,6 +101,7 @@ def test_generate_ascii_pareto(sample_anova_result):
     assert "accuracy" in ascii_chart
 
 
+@pytest.mark.legacy
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_analysis_report_export(sample_anova_result, tmp_path):
     opt = OptimalPromptFinder.find_optimal_prompt(sample_anova_result)
@@ -117,6 +127,7 @@ def test_analysis_report_export(sample_anova_result, tmp_path):
     assert (tmp_path / "report.html").exists()
 
 
+@pytest.mark.legacy
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_report_direction_consistency(tmp_path):
     # R19: Verify section 1 recommendation and section 2 action badges agree for maximize & minimize
@@ -256,7 +267,8 @@ def _sample_calibrated_audit(
     )
 
 
-def test_plots_calibrated_audit_and_lazy_oo_matplotlib_no_pyplot(tmp_path):
+@pytest.mark.viz
+def test_plots_calibrated_audit_and_lazy_oo_matplotlib_no_pyplot(tmp_path, capsys):
     audit = _sample_calibrated_audit(include_none_t=False)
     main_path = tmp_path / "audit_main.png"
     pareto_path = tmp_path / "audit_pareto.png"
@@ -265,6 +277,7 @@ def test_plots_calibrated_audit_and_lazy_oo_matplotlib_no_pyplot(tmp_path):
     fig_pareto = plot_pareto_effects(audit, save_path=pareto_path, figsize=(8.5, 4.5))
     ascii_out = generate_ascii_pareto(audit)
 
+    assert "findfont" not in capsys.readouterr().err
     assert fig_main is not None and main_path.exists()
     assert fig_pareto is not None and pareto_path.exists()
     assert "persona" in ascii_out
@@ -302,8 +315,11 @@ def test_plots_calibrated_audit_and_lazy_oo_matplotlib_no_pyplot(tmp_path):
         check=False,
     )
     assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    assert "findfont" not in proc.stderr
 
 
+@pytest.mark.viz
+@pytest.mark.legacy
 def test_plots_guard_none_nan_inf_t_stat_and_nan_interactions(tmp_path):
     # 1. CalibratedAttributionAudit with t_statistic=None (zero-variance separation)
     audit_zero_var = _sample_calibrated_audit(include_none_t=True)
@@ -394,6 +410,7 @@ def test_plots_guard_none_nan_inf_t_stat_and_nan_interactions(tmp_path):
     assert plot_interaction_effects(bad_t_anova) is not None
 
 
+@pytest.mark.legacy
 def test_plots_return_none_when_has_matplotlib_false(sample_anova_result, monkeypatch):
     monkeypatch.setattr(plots_mod, "HAS_MATPLOTLIB", False)
     assert plot_main_effects(sample_anova_result) is None
@@ -401,6 +418,7 @@ def test_plots_return_none_when_has_matplotlib_false(sample_anova_result, monkey
     assert plot_interaction_effects(sample_anova_result) is None
 
 
+@pytest.mark.legacy
 def test_analysis_report_deprecation_none_anova_and_html_xss_escape():
     with pytest.warns(DeprecationWarning, match="AnalysisReport"):
         report = AnalysisReport(

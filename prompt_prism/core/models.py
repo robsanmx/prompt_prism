@@ -384,7 +384,7 @@ class OperatingEnvelopeSpec(BaseModel):
     dataset_partition_hash: str
     parser_hash: str
     perturbation_env_ids: List[str] = Field(default_factory=list)
-    algorithm_version: str = "promptprism_cert_v2.1.0"
+    algorithm_version: str = "promptprism_cert_v2.2.1"
     maximize: bool = True
     prompt_sha256: Optional[str] = None
     decoding_config: Dict[str, Any] = Field(
@@ -486,7 +486,7 @@ class PromptStabilityCertificate(BaseModel):
             return False
         if not self.envelope.perturbation_env_ids:
             return False
-        if self.n_items < 0:
+        if self.n_items <= 0:
             return False
         if not (math.isfinite(float(self.alpha)) and 0.0 < float(self.alpha) < 0.5):
             return False
@@ -518,6 +518,7 @@ class PromptStabilityCertificate(BaseModel):
         has_confirmation_validation: bool = False,
         max_epsilon: Optional[float] = None,
         strict: bool = False,
+        require_prompt_digest: bool = False,
     ) -> EnvelopeValidationResult:
         """Validate a caller's operating envelope against this certificate (fail-closed).
 
@@ -595,13 +596,22 @@ class PromptStabilityCertificate(BaseModel):
             if request_envelope.decoding_config != self.envelope.decoding_config:
                 envelope_reasons.append("decoding_config_mismatch")
 
+        if require_prompt_digest and self.envelope.prompt_sha256 is None:
+            envelope_reasons.append("missing_prompt_sha256")
+        elif (
+            require_prompt_digest
+            and request_envelope is not None
+            and request_envelope.prompt_sha256 is None
+        ):
+            envelope_reasons.append("missing_prompt_sha256")
+
         if self.missing_cells_count > 0:
             integrity_reasons.append(f"missing_cells:{self.missing_cells_count}")
         elif self.missing_cells_count < 0:
             integrity_reasons.append(
                 f"invalid_missing_cells:{self.missing_cells_count}"
             )
-        if self.n_items < 0:
+        if self.n_items <= 0:
             integrity_reasons.append(f"invalid_n_items:{self.n_items}")
         if self.drift_events:
             integrity_reasons.extend(f"drift:{ev}" for ev in self.drift_events)

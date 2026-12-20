@@ -39,8 +39,13 @@ _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 def _neutralize_csv_cell(value: str) -> str:
-    """Prefix leading spreadsheet formula triggers with `'` in CSV display columns."""
-    if value and value[0] in _CSV_FORMULA_PREFIXES:
+    """Prefix leading spreadsheet formula triggers (even after whitespace) with `'`."""
+    if not value:
+        return value
+    if value[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + value
+    stripped = value.lstrip(" \t\r\n")
+    if stripped and stripped[0] in _CSV_FORMULA_PREFIXES:
         return "'" + value
     return value
 
@@ -113,9 +118,9 @@ def export_review(
             )
             writer.writerow(
                 {
-                    "id": c.id,
-                    "split": c.split or "",
-                    "kind": c.kind,
+                    "id": _neutralize_csv_cell(c.id),
+                    "split": _neutralize_csv_cell(c.split or ""),
+                    "kind": _neutralize_csv_cell(c.kind),
                     "intended_factor": _neutralize_csv_cell(c.intended_factor or ""),
                     "intended_factor_name": _neutralize_csv_cell(intended_name),
                     "tagger_factors": _neutralize_csv_cell(
@@ -260,15 +265,26 @@ def import_review(
     updates: List[Tuple[TestCase, Literal["pending", "accepted", "rejected"]]] = []
 
     for cid, acc_raw, rev_raw in parsed_rows:
-        if cid in seen_ids:
-            raise ValueError(f"Duplicate case ID {cid!r} in review file '{src_path}'.")
-        seen_ids.add(cid)
-        case = by_id.get(cid)
+        resolved_id = cid
+        if (
+            resolved_id not in by_id
+            and resolved_id.startswith("'")
+            and resolved_id[1:] in by_id
+        ):
+            resolved_id = resolved_id[1:]
+        if resolved_id in seen_ids:
+            raise ValueError(
+                f"Duplicate case ID {resolved_id!r} in review file '{src_path}'."
+            )
+        seen_ids.add(resolved_id)
+        case = by_id.get(resolved_id)
         if case is None:
             raise ValueError(
                 f"Unknown case ID {cid!r} in review file '{src_path}' (not in TestSet)."
             )
-        new_status = parse_review_decision(acc_raw, rev_raw, case.review, case_id=cid)
+        new_status = parse_review_decision(
+            acc_raw, rev_raw, case.review, case_id=resolved_id
+        )
         updates.append((case, new_status))
 
     changed = 0

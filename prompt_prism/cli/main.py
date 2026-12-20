@@ -31,9 +31,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="prompt-prism",
         description=(
-            "PromptPrism: Prompt diagnostics, clause attribution, coverage-aware "
-            "TOST token pruning, and fail-closed stability certification using "
-            "Fractional Factorial DoE."
+            "PromptPrism: Out-of-band Agent Context-Rot auditing (SKILL.md, "
+            "CLAUDE.md/AGENTS.md, MCP tools.json) and Single-Turn Prompt Diagnostics, "
+            "clause attribution, coverage-aware TOST token pruning, and fail-closed "
+            "stability certification using Fractional Factorial DoE."
         ),
     )
     parser.add_argument(

@@ -243,6 +243,10 @@ class _PromptSectionSchema(BaseModel):
     suffix: Optional[str] = ""
     is_active: Optional[bool] = True
     interpolate: Optional[bool] = False
+    tool_call_id: Optional[str] = None
+    tool_calls: Optional[List[Dict[str, Any]]] = None
+    name: Optional[str] = None
+    messages_key: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = None
 
     @field_validator("position", mode="before")
@@ -261,6 +265,10 @@ class _PromptSectionSchema(BaseModel):
             suffix="" if self.suffix is None else self.suffix,
             is_active=True if self.is_active is None else self.is_active,
             interpolate=False if self.interpolate is None else self.interpolate,
+            tool_call_id=self.tool_call_id,
+            tool_calls=self.tool_calls,
+            name=self.name,
+            messages_key=self.messages_key,
             metadata={} if self.metadata is None else dict(self.metadata),
         )
 
@@ -277,6 +285,8 @@ class _TemplateFileSchema(BaseModel):
     default_role: Optional[str] = None
     delimiter: Optional[str] = None
     mode: Optional[TemplateMode] = None
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Any] = None
 
     @model_validator(mode="after")
     def _validate_template_mode_fields(self) -> _TemplateFileSchema:
@@ -361,6 +371,8 @@ def load_template_file(
             system_prompt=cfg.system_prompt,
             data_template=cfg.data_template,
             mode=mode,
+            tools=cfg.tools,
+            tool_choice=cfg.tool_choice,
         )
         tmpl.default_role = default_role
         tmpl.delimiter = delimiter
@@ -372,6 +384,8 @@ def load_template_file(
             default_role=default_role,
             delimiter=delimiter,
             mode=mode,
+            tools=cfg.tools,
+            tool_choice=cfg.tool_choice,
         )
 
     sections = [sec.to_prompt_section() for sec in (cfg.sections or [])]
@@ -380,6 +394,8 @@ def load_template_file(
         default_role=default_role,
         delimiter=delimiter,
         mode=mode,
+        tools=cfg.tools,
+        tool_choice=cfg.tool_choice,
     )
 
 

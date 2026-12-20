@@ -16,6 +16,8 @@ import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Union
 
+import pytest
+
 HAS_MATPLOTLIB = importlib.util.find_spec("matplotlib") is not None
 
 
@@ -60,6 +62,7 @@ def test_examples_py_compile():
         py_compile.compile(str(py_file), doraise=True)
 
 
+@pytest.mark.viz
 def test_v2_1_clause_attribution_and_pruning_runs(tmp_path, monkeypatch):
     _strip_provider_keys(monkeypatch)
     repo_root = Path(__file__).parent.parent
@@ -115,6 +118,7 @@ def test_v2_1_clause_attribution_and_pruning_runs(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.legacy
 def test_rag_prompt_optimization_runs(tmp_path, monkeypatch):
     _strip_provider_keys(monkeypatch)
     repo_root = Path(__file__).parent.parent
@@ -150,6 +154,7 @@ def test_rag_prompt_optimization_runs(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.deepeval
 def test_deepeval_golden_dataset_optimization_runs(tmp_path, monkeypatch):
     _strip_provider_keys(monkeypatch)
     repo_root = Path(__file__).parent.parent
@@ -177,6 +182,7 @@ def test_deepeval_golden_dataset_optimization_runs(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.deepeval
 def test_deepeval_golden_dataset_optimization_without_deepeval(tmp_path, monkeypatch):
     _strip_provider_keys(monkeypatch)
     repo_root = Path(__file__).parent.parent
@@ -216,6 +222,7 @@ def test_deepeval_golden_dataset_optimization_without_deepeval(tmp_path, monkeyp
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.deepeval
 def test_deepeval_live_geval_metric_builder_valid_args(monkeypatch):
     repo_root = Path(__file__).parent.parent
     monkeypatch.syspath_prepend(str(repo_root))
@@ -237,6 +244,8 @@ def test_deepeval_live_geval_metric_builder_valid_args(monkeypatch):
     )
 
 
+@pytest.mark.viz
+@pytest.mark.legacy
 def test_prompt_optimization_tutorial_runs(tmp_path, monkeypatch):
     _strip_provider_keys(monkeypatch)
     repo_root = Path(__file__).parent.parent

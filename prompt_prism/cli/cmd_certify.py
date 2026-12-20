@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     import pandas as pd
 
 # Matches OperatingEnvelopeSpec.algorithm_version and CERTIFICATION_ALGORITHM_VERSION
-DEFAULT_ALGORITHM_VERSION: str = "promptprism_cert_v2.1.0"
+DEFAULT_ALGORITHM_VERSION: str = "promptprism_cert_v2.2.1"
 DEFAULT_BOOTSTRAP_SEED: int = 20261118
 
 

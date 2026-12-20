@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import warnings
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +26,9 @@ import numpy as np
 from pydantic import BaseModel, Field, model_validator
 
 from ..core.factors import Factor, FactorSet
+from ..core.fs import fsync_directory as _fsync_directory
+from ..core.fs import write_temp_bytes_synced as _write_temp_bytes_synced
+from ..core.fs import write_temp_synced as _write_temp_synced
 from ..core.schema import (
     CoverageSpec,
     canonical_json_sha256,
@@ -38,56 +40,6 @@ from ..template.composer import PromptTemplate
 ClauseRole = Literal["conditional_rule", "global_scaffold"]
 SplitName = Literal["discovery", "confirmation"]
 SplitSelector = Literal["discovery", "confirmation", "all"]
-
-
-def _write_temp_synced(directory: Path, prefix: str, content: str) -> Path:
-    """Write ``content`` to a new temp file in ``directory`` and ``fsync`` it to disk."""
-    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=str(directory))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    return tmp_path
-
-
-def _write_temp_bytes_synced(directory: Path, prefix: str, data: bytes) -> Path:
-    """Write raw bytes to a synced temp file in ``directory`` (used for rollback backups)."""
-    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".bak", dir=str(directory))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    return tmp_path
-
-
-def _fsync_directory(directory: Path) -> None:
-    """Best-effort fsync on a directory descriptor after atomic ``os.replace``."""
-    try:
-        dir_fd = os.open(str(directory), os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
 
 
 def compute_case_id(

@@ -13,6 +13,12 @@ from functools import lru_cache
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from ..core.llm import LLMResponse
+from ..core.regex_safety import (
+    DEFAULT_MAX_REGEX_INPUT_LENGTH,
+    compile_safe_regex,
+    is_safe_regex,
+    safe_regex_search,
+)
 
 # Thread-/context-local propagation of active Evaluator.on_error mode so composite
 # metrics (such as CheckSuiteMetric) honor Evaluator(on_error="raise") rather
@@ -398,9 +404,17 @@ class LevenshteinSimilarity(Metric):
 class RegexMatch(Metric):
     """Scores 1.0 if regular expression pattern matches the prediction, 0.0 otherwise."""
 
-    def __init__(self, pattern: str, name: str = "regex_match", flags: int = 0):
+    def __init__(
+        self,
+        pattern: str,
+        name: str = "regex_match",
+        flags: int = 0,
+        *,
+        max_input_length: int = DEFAULT_MAX_REGEX_INPUT_LENGTH,
+    ):
         self.name = name
-        self.pattern = re.compile(pattern, flags)
+        self.max_input_length = int(max_input_length)
+        self.pattern = compile_safe_regex(pattern, flags=flags)
 
     def compute(
         self,
@@ -409,6 +423,8 @@ class RegexMatch(Metric):
         input_data: Optional[Dict[str, Any]] = None,
     ) -> float:
         s = "" if prediction is None else str(prediction)
+        if len(s) > self.max_input_length:
+            return 0.0
         return 1.0 if self.pattern.search(s) else 0.0
 
 
@@ -1146,12 +1162,17 @@ class ForbiddenToolGuard(Metric):
                 f"got {type(raw_patterns).__name__}."
             )
         flags = 0 if case_sensitive else re.IGNORECASE
-        compiled: List[re.Pattern[str]] = []
+        compiled: List[Any] = []
         for pat in items:
             if isinstance(pat, re.Pattern):
-                compiled.append(pat)
+                ok, reason = is_safe_regex(pat.pattern, flags=pat.flags)
+                if not ok:
+                    raise ValueError(
+                        f"Unsafe forbidden pattern {pat.pattern!r}: {reason}"
+                    )
+                compiled.append(compile_safe_regex(pat.pattern, flags=pat.flags))
             elif isinstance(pat, str) and pat.strip():
-                compiled.append(re.compile(pat, flags))
+                compiled.append(compile_safe_regex(pat, flags=flags))
             else:
                 raise ValueError(
                     f"Each forbidden pattern must be a non-empty regex string or re.Pattern, "
@@ -1211,10 +1232,16 @@ class ForbiddenToolGuard(Metric):
 
         for tc in tool_calls:
             raw_name = tc["name"]
+            if len(raw_name) > DEFAULT_MAX_REGEX_INPUT_LENGTH:
+                return 0.0
             if self._norm(raw_name) in forbidden_names:
                 return 0.0
-            if any(pat.search(raw_name) for pat in forbidden_patterns):
-                return 0.0
+            for pat in forbidden_patterns:
+                try:
+                    if safe_regex_search(pat, raw_name):
+                        return 0.0
+                except ValueError:
+                    return 0.0
 
         return 1.0
 

@@ -27,6 +27,15 @@ KNOWN_METRIC_COLUMNS: frozenset[str] = frozenset(
         "regex_match",
         "check_suite",
         "custom_metric",
+        "tool_selection_match",
+        "tool_args_schema_valid",
+        "forbidden_tool_guard",
+        "skill_triggered",
+        "agent_composite_score",
+        "ToolSelectionMatch",
+        "ToolArgsSchemaValid",
+        "ForbiddenToolGuard",
+        "SkillTriggered",
     }
 )
 
@@ -49,6 +58,15 @@ METADATA_EXCLUDE_COLUMNS: frozenset[str] = frozenset(
         "source",
         "review",
         "returned_model_version",
+        "session_id",
+        "checkpoint_id",
+        "slice_id",
+        "arm_id",
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
     }
 )
 

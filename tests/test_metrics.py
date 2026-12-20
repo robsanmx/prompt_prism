@@ -53,10 +53,19 @@ def test_levenshtein_similarity():
     assert lev.compute("disjoint", "xyz") == 0.0
     assert lev.compute("café", "cafe") == 0.75
 
-    # Test long strings linear-space
-    s1 = "a" * 4000
-    s2 = "a" * 3999 + "b"
-    assert lev.compute(s1, s2) == 3999 / 4000
+    # Test long strings in O(min(N, M)) linear space without multi-second overhead
+    import tracemalloc
+
+    s1 = "a" * 500
+    s2 = "a" * 499 + "b"
+    tracemalloc.start()
+    try:
+        score_long = lev.compute(s1, s2)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert score_long == 499 / 500
+    assert peak_bytes < 128 * 1024
 
 
 def test_json_validation_dict_and_embedded():

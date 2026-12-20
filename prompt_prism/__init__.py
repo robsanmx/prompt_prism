@@ -1,11 +1,13 @@
 """
-prompt_prism 2.1: Calibrated Prompt Diagnostics, Coverage-Aware Safe Token Pruning,
-Frozen Test Set Generation, and Fail-Closed Operating-Envelope Stability Certification.
+prompt_prism 2.2.1: Agent Context-Rot Auditing, Calibrated Prompt Diagnostics,
+Coverage-Aware Safe Token Pruning, Frozen Test Set Generation, and Fail-Closed
+Operating-Envelope Stability Certification.
 
 Applies Fractional Factorial (2^(k-p)), Plackett-Burman, and Full Factorial designs,
-contrast-specific item-clustered inference with Benjamini-Hochberg FDR, TOST practical
-equivalence + targeted non-inferiority pruning gates, and fail-closed perturbation
-stability certificates.
+contrast-specific item-clustered inference with Benjamini-Hochberg FDR, exact bounded
+TOST / targeted non-inferiority pruning gates, fail-closed perturbation stability
+certificates, and out-of-band agent context auditing (SKILL.md, CLAUDE.md/AGENTS.md,
+MCP tools.json).
 """
 
 from __future__ import annotations
@@ -17,86 +19,174 @@ from typing import TYPE_CHECKING, Any, Dict, List, Tuple
 from ._version import __version__
 
 if TYPE_CHECKING:
+    from . import agent as agent
+    from .analysis.anova import ANOVAEngine, ANOVAResult, ANOVARow
     from .analysis.diagnostics import (
+        PRUNING_VERDICTS,
         CalibratedAttributionAudit,
+        CalibratedFactorDiagnostic,
+        NoiseFloorSummary,
         run_calibrated_attribution_audit,
     )
-    from .analysis.selection import evaluate_simultaneous_perturbation_certificate
-    from .core.factors import Factor, FactorSet, Level
-    from .core.llm import CallableLLM
+    from .analysis.effects import EffectAnalyzer, FactorEffect, InteractionEffect
+    from .analysis.optimizer import OptimalPromptFinder, OptimalPromptRecommendation
+    from .analysis.selection import (
+        PROMOTED_TO_DEFAULT_PUBLIC_API,
+        REAL_V4_REGISTERED_VERDICT,
+        ExperimentalTwoStageSelector,
+        build_selection_report_from_recommendation,
+        evaluate_simultaneous_perturbation_certificate,
+    )
+    from .core.factors import Factor, FactorSet, FactorType, Level
+    from .core.llm import CallableLLM, LLMClient, LLMResponse
     from .core.models import (
+        DesignMatrix,
+        EnvelopeValidationResult,
+        ExperimentResults,
         OperatingEnvelopeSpec,
+        PromptEvidenceState,
+        PromptSelectionReport,
         PromptStabilityCertificate,
+        RunConfig,
+        Trial,
     )
     from .core.schema import CoverageSpec
+    from .design.aliasing import AliasStructure
+    from .design.catalog import (
+        CATALOG_DESIGNS,
+        get_catalog_entry,
+        list_available_plans,
+    )
+    from .design.generators import (
+        FractionalFactorialGenerator,
+        FullFactorialGenerator,
+        PlackettBurmanGenerator,
+    )
     from .design.recommender import recommend_design
     from .evaluation.check_suite import CheckSuiteMetric
-    from .evaluation.checks import CheckSpec
+    from .evaluation.checks import RESERVED_TEST_CASE_KEYS, CheckSpec
+    from .evaluation.deepeval_metrics import DeepEvalMetric, deepeval_metric
     from .evaluation.evaluator import Evaluator
+    from .evaluation.judge_cache import JudgeCache
     from .evaluation.metrics import (
         CustomMetric,
         ExactMatch,
         F1Score,
         ForbiddenToolGuard,
         JSONValidation,
+        KeyValuesExtractionOverlap,
+        LevenshteinSimilarity,
+        Metric,
+        RegexMatch,
         SkillTriggered,
         ToolArgsSchemaValid,
         ToolSelectionMatch,
     )
     from .experiment import Experiment
+    from .reporting.reporter import AnalysisReport
     from .runner.cache import ResponseCache
-    from .runner.client import MockLLM
-    from .template.composer import PromptComposer, PromptTemplate
+    from .runner.client import LiteLLMClient, MockLLM
+    from .runner.runner import ExperimentRunner
+    from .template.composer import PromptComposer, PromptSection, PromptTemplate
     from .testgen.generator import TestSetGenerator
-    from .testgen.models import TestCase, TestSet
+    from .testgen.models import TestCase, TestSet, TestSetManifest
     from .visualization.plots import (
         generate_ascii_pareto,
+        plot_interaction_effects,
         plot_main_effects,
         plot_pareto_effects,
     )
 
+    _ = (PROMOTED_TO_DEFAULT_PUBLIC_API, REAL_V4_REGISTERED_VERDICT)
+
 __all__ = [
     "__version__",
-    # Core & v2.1 Contracts
+    "agent",
+    # Core & Contracts
     "Factor",
     "Level",
+    "FactorType",
     "FactorSet",
-    "CoverageSpec",
+    "LLMClient",
+    "CallableLLM",
+    "LLMResponse",
+    "DesignMatrix",
+    "RunConfig",
+    "Trial",
+    "ExperimentResults",
+    "PromptEvidenceState",
     "OperatingEnvelopeSpec",
+    "EnvelopeValidationResult",
     "PromptStabilityCertificate",
+    "PromptSelectionReport",
+    "CoverageSpec",
     # Experiment Orchestrator & Design
     "Experiment",
+    "FractionalFactorialGenerator",
+    "PlackettBurmanGenerator",
+    "FullFactorialGenerator",
+    "AliasStructure",
     "recommend_design",
+    "CATALOG_DESIGNS",
+    "get_catalog_entry",
+    "list_available_plans",
     # Templating
+    "PromptSection",
     "PromptTemplate",
     "PromptComposer",
     # Runner & LLM
-    "CallableLLM",
     "MockLLM",
+    "LiteLLMClient",
     "ResponseCache",
+    "ExperimentRunner",
     # Evaluation
-    "CheckSuiteMetric",
+    "Metric",
     "ExactMatch",
     "F1Score",
     "JSONValidation",
+    "KeyValuesExtractionOverlap",
+    "LevenshteinSimilarity",
+    "RegexMatch",
     "CustomMetric",
     "ToolSelectionMatch",
     "ToolArgsSchemaValid",
     "ForbiddenToolGuard",
     "SkillTriggered",
     "Evaluator",
+    "CheckSuiteMetric",
+    "CheckSpec",
+    "RESERVED_TEST_CASE_KEYS",
+    "DeepEvalMetric",
+    "deepeval_metric",
+    "JudgeCache",
     # Calibrated Attribution & Stability Certification
     "CalibratedAttributionAudit",
+    "CalibratedFactorDiagnostic",
+    "NoiseFloorSummary",
+    "PRUNING_VERDICTS",
     "run_calibrated_attribution_audit",
     "evaluate_simultaneous_perturbation_certificate",
-    # Test Set Schema & Generator
-    "CheckSpec",
+    # Legacy v1.x & Deprecated Selection (lazy for backward compatibility)
+    "ANOVAEngine",
+    "ANOVAResult",
+    "ANOVARow",
+    "EffectAnalyzer",
+    "FactorEffect",
+    "InteractionEffect",
+    "OptimalPromptFinder",
+    "OptimalPromptRecommendation",
+    "ExperimentalTwoStageSelector",
+    "build_selection_report_from_recommendation",
+    "AnalysisReport",
+    # Test Set Schema, Generator & Freezing
     "TestCase",
     "TestSet",
+    "TestSetManifest",
     "TestSetGenerator",
     # Visualization
     "plot_main_effects",
     "plot_pareto_effects",
+    "plot_interaction_effects",
     "generate_ascii_pareto",
 ]
 
@@ -230,6 +320,10 @@ _DEPRECATED_EXPORTS: Dict[str, Tuple[str, str]] = {
 
 
 def __getattr__(name: str) -> Any:
+    if name == "agent":
+        module = importlib.import_module(".agent", __name__)
+        globals()[name] = module
+        return module
     if name in _LAZY_EXPORTS:
         module_name, attr_name = _LAZY_EXPORTS[name]
         module = importlib.import_module(module_name, __name__)

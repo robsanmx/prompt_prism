@@ -70,6 +70,7 @@ jobs:
         run: |
           cd /tmp/wheel-test
           /tmp/wheel-test/bin/prism --version
+          /tmp/wheel-test/bin/python -m prompt_prism --version
           /tmp/wheel-test/bin/prism design --factors 5 --plan "2(5-1)V"
           /tmp/wheel-test/bin/python - <<'PY'
           import importlib.util
@@ -128,33 +129,23 @@ jobs:
           /tmp/wheel-test/bin/pip install pytest setuptools
           REPO_ROOT="$PWD"
           cd /tmp/wheel-test
-          /tmp/wheel-test/bin/pytest -c /dev/null \
-            "$REPO_ROOT/tests/test_factors.py" \
-            "$REPO_ROOT/tests/test_design_generators.py" \
-            "$REPO_ROOT/tests/test_design_properties.py" \
-            "$REPO_ROOT/tests/test_aliasing.py" \
-            "$REPO_ROOT/tests/test_template_composer.py" \
-            "$REPO_ROOT/tests/test_runner_and_cache.py" \
-            "$REPO_ROOT/tests/test_judge_cache.py" \
-            "$REPO_ROOT/tests/test_metrics.py" \
-            "$REPO_ROOT/tests/test_coverage_gate.py" \
-            "$REPO_ROOT/tests/test_selection_and_stability.py" \
-            "$REPO_ROOT/tests/test_stability_upgrades.py" \
-            "$REPO_ROOT/tests/test_planted_rule_acceptance.py" \
-            "$REPO_ROOT/tests/test_testgen_models_and_scoring.py" \
-            "$REPO_ROOT/tests/test_testgen_generator.py" \
-            "$REPO_ROOT/tests/test_testgen_cli.py" \
-            "$REPO_ROOT/tests/test_schema_migration.py" \
-            "$REPO_ROOT/tests/test_packaging.py" \
-            "$REPO_ROOT/tests/test_agent_messages.py" \
-            "$REPO_ROOT/tests/test_agent_metrics.py" \
-            "$REPO_ROOT/tests/test_agent_models.py" \
-            "$REPO_ROOT/tests/test_agent_workspace.py" \
-            "$REPO_ROOT/tests/test_agent_runner.py" \
-            "$REPO_ROOT/tests/test_agent_stats.py" \
-            "$REPO_ROOT/tests/test_agent_importers.py" \
-            -k "not test_to_dataframe_surfaces_metadata and not test_existing_strategies_remain_backward_compatible_and_default_to_predicted and not test_evidence_states_distinguish_predicted_confirmation_validated_and_stability_certified and not test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix and not test_validate_request_blocks_genuine_drop_downgrade_and_preserves_valid_fallbacks" \
-            -v
+          /tmp/wheel-test/bin/python - <<'PY'
+          import pathlib
+          import prompt_prism
+
+          pkg_file = str(pathlib.Path(prompt_prism.__file__).resolve())
+          assert pkg_file.startswith("/tmp/wheel-test"), (
+              f"Expected wheel import inside /tmp/wheel-test, got {pkg_file}"
+          )
+          PY
+          /tmp/wheel-test/bin/pytest \
+            -c "$REPO_ROOT/pyproject.toml" \
+            -o pythonpath="" \
+            -o addopts="" \
+            "$REPO_ROOT/tests" \
+            --ignore="$REPO_ROOT/tests/research" \
+            -m "not legacy and not viz and not deepeval and not live_provider" \
+            -v --strict-markers
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

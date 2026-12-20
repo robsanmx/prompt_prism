@@ -28,7 +28,11 @@ from typing import (
 import pandas as pd
 
 from ..core.llm import CallableLLM, LLMClient
-from ..core.retry import PERMANENT_HTTP_STATUS_CODES, call_with_retry
+from ..core.regex_safety import safe_regex_search
+from ..core.retry import (
+    call_with_retry,
+    is_retryable_response,
+)
 from .checks import (
     RESERVED_TEST_CASE_KEYS,
     VALID_CHECK_KINDS,
@@ -49,8 +53,8 @@ _CLEAN_INPUT_KEY = "__check_suite_clean_input__"
 _NON_INPUT_CONTEXT_KEYS = RESERVED_TEST_CASE_KEYS | {_CLEAN_INPUT_KEY}
 
 _JUDGE_DELIMITER_TAG_RE = re.compile(
-    r"<(/?(?:rubric|input|actual_output|reference_output))>",
-    re.IGNORECASE,
+    r"<(\s*/?\s*(?:rubric|input|actual_output|reference_output)\b[^>]*)>",
+    re.IGNORECASE | re.DOTALL,
 )
 
 _JUDGE_SYSTEM_PROMPT = (
@@ -75,18 +79,7 @@ def _escape_judge_delimiters(text: str) -> str:
 
 def _is_retryable_judge_response(resp: Any) -> bool:
     """Return True when an LLMResponse indicates a retryable transient failure."""
-    if not getattr(resp, "error", None):
-        return False
-    meta = getattr(resp, "metadata", None)
-    if isinstance(meta, dict):
-        status_code = meta.get("status_code")
-        if (
-            isinstance(status_code, int)
-            and not isinstance(status_code, bool)
-            and status_code in PERMANENT_HTTP_STATUS_CODES
-        ):
-            return False
-    return True
+    return is_retryable_response(resp)
 
 
 def _extract_clean_input(input_data: Optional[Dict[str, Any]]) -> str:
@@ -478,7 +471,7 @@ class CheckSuiteMetric(Metric):
             return self._exact_metric.compute(prediction, expected), None
 
         if check.kind == "regex":
-            return (1.0 if re.search(str(check.value), pred_str) else 0.0), None
+            return (1.0 if safe_regex_search(str(check.value), pred_str) else 0.0), None
 
         if check.kind == "contains":
             needle = str(check.value)

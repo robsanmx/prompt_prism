@@ -30,6 +30,7 @@ from ..core.retry import (
     PERMANENT_HTTP_STATUS_CODES,
     _extract_status_code,
     call_with_retry,
+    is_retryable_response,
 )
 from ..core.schema import canonical_json_sha256
 from ..evaluation.checks import RESERVED_TEST_CASE_KEYS
@@ -309,34 +310,12 @@ def _extract_tag_map(payload: Any) -> Dict[str, List[str]]:
 
 def _is_retryable_llm_response(resp: Any) -> bool:
     """Return True when an LLMResponse indicates a retryable transient failure."""
-    if not getattr(resp, "error", None):
-        return False
-    meta = getattr(resp, "metadata", None)
-    if isinstance(meta, dict):
-        status_code = meta.get("status_code")
-        if (
-            isinstance(status_code, int)
-            and not isinstance(status_code, bool)
-            and status_code in PERMANENT_HTTP_STATUS_CODES
-        ):
-            return False
-    return True
+    return is_retryable_response(resp)
 
 
 def _is_permanent_error_response(resp: Any) -> bool:
-    """Return True when an LLMResponse carries a permanent 4xx HTTP status code."""
-    if not getattr(resp, "error", None):
-        return False
-    meta = getattr(resp, "metadata", None)
-    if isinstance(meta, dict):
-        status_code = meta.get("status_code")
-        if (
-            isinstance(status_code, int)
-            and not isinstance(status_code, bool)
-            and status_code in PERMANENT_HTTP_STATUS_CODES
-        ):
-            return True
-    return False
+    """Return True when an LLMResponse carries a non-retryable or permanent error."""
+    return bool(getattr(resp, "error", None)) and not is_retryable_response(resp)
 
 
 def _format_filter_drop_summary(stats: FilterStats) -> str:
@@ -718,7 +697,7 @@ class TestSetGenerator:
                 continue
 
             if resp.error or not resp.content:
-                if _is_permanent_error_response(resp):
+                if resp.error and not is_retryable_response(resp):
                     break
                 consecutive_zero_yield += 1
                 if consecutive_zero_yield >= 4:

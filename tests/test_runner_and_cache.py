@@ -2,6 +2,10 @@
 Tests for Runner, Cache, and Client modules.
 """
 
+import re
+
+import pytest
+
 from prompt_prism.core.factors import Factor, FactorSet
 from prompt_prism.core.models import DesignMatrix, RunConfig
 from prompt_prism.design.generators import FractionalFactorialGenerator
@@ -229,6 +233,7 @@ def test_runner_retry_limit_behavior():
     assert fail_calls == 3  # 1 initial + 2 retries
 
 
+@pytest.mark.legacy
 def test_to_dataframe_surfaces_metadata():
     # R20: Trial.metadata is flattened into DataFrame columns without breaking ANOVA
     from prompt_prism.analysis.anova import ANOVAEngine
@@ -373,7 +378,8 @@ def test_version_module_and_lazy_evaluation_imports():
     from prompt_prism import __version__ as root_version
     from prompt_prism._version import __version__ as leaf_version
 
-    assert root_version == leaf_version == "2.2.0"
+    assert root_version == leaf_version
+    assert re.match(r"^\d+\.\d+\.\d+(?:[A-Za-z0-9.+-]*)?$", root_version)
 
     script = (
         "import sys, prompt_prism, prompt_prism.evaluation; "

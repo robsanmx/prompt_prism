@@ -27,6 +27,8 @@ from prompt_prism.template.composer import PromptComposer, PromptSection, Prompt
 
 HAS_DEEPEVAL = importlib.util.find_spec("deepeval") is not None
 
+pytestmark = pytest.mark.deepeval
+
 requires_deepeval = pytest.mark.skipif(
     not HAS_DEEPEVAL, reason="DeepEval metrics require the 'deepeval' extra."
 )

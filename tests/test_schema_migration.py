@@ -80,6 +80,7 @@ GOLDEN_STABILITY_CERT_V1_0_0: Dict[str, object] = {
         "decoding_config": {"temperature": 0.0, "max_output_tokens": 512, "seed": 42},
     },
     "status": "PASS",
+    "n_items": 40,
     "reference_mean": 0.94,
     "d_stability_estimate": 0.005,
     "d_stability_upper_95_sim": 0.012,
@@ -264,6 +265,13 @@ def test_stability_certificate_golden_v1_forward_compat_and_major_rejection(
         artifact_name="OperatingEnvelopeSpec",
     ) == (1, 0, 0)
     assert cert.is_passing_within_envelope is True
+
+    # Legacy v1.0.0 payload omitting n_items (defaults to 0) loads cleanly but fails closed
+    no_n_payload = json.loads(json.dumps(GOLDEN_STABILITY_CERT_V1_0_0))
+    no_n_payload.pop("n_items", None)
+    no_n_cert = PromptStabilityCertificate.model_validate_json(json.dumps(no_n_payload))
+    assert no_n_cert.n_items == 0
+    assert no_n_cert.is_passing_within_envelope is False
 
     # Minor bump (1.1.0) with extra future optional fields parses & validates cleanly
     minor_payload = json.loads(json.dumps(GOLDEN_STABILITY_CERT_V1_0_0))

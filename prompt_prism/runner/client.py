@@ -11,6 +11,12 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 from ..core.llm import CallableLLM, LLMClient, LLMResponse
+from ..core.retry import (
+    DEFAULT_NON_RETRYABLE_EXCEPTIONS,
+    PERMANENT_HTTP_STATUS_CODES,
+    _extract_retry_after,
+    _extract_status_code,
+)
 
 # Official Google Gemini placeholder signature (base64("skip_thought_signature_validator"))
 # required when replaying synthetic or cross-provider assistant tool_calls history on Gemini 3.x.
@@ -338,12 +344,23 @@ class LiteLLMClient(LLMClient):
                 returned_model_version=returned_model_version,
                 metadata=metadata,
             )
+        except (KeyboardInterrupt, SystemExit, PermissionError, ImportError):
+            raise
         except Exception as exc:
             elapsed_ms = (time.perf_counter() - start_t) * 1000.0
-            err_meta: Dict[str, Any] = {}
-            status_code = _as_non_bool_int(getattr(exc, "status_code", None))
+            status_code = _extract_status_code(exc)
+            retry_after = _extract_retry_after(exc)
+            is_permanent = isinstance(exc, DEFAULT_NON_RETRYABLE_EXCEPTIONS) or (
+                status_code in PERMANENT_HTTP_STATUS_CODES
+            )
+            err_meta: Dict[str, Any] = {
+                "exception_type": type(exc).__qualname__,
+                "retryable": not is_permanent,
+            }
             if status_code is not None:
                 err_meta["status_code"] = status_code
+            if retry_after is not None:
+                err_meta["retry_after"] = retry_after
             return LLMResponse(
                 content="",
                 raw=None,

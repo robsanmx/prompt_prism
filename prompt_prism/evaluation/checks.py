@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any, Collection, Dict, Literal, Optional, Tuple
 
 import jsonschema
 from pydantic import BaseModel, Field, model_validator
+
+from ..core.regex_safety import is_safe_regex
 
 RESERVED_TEST_CASE_KEYS: frozenset[str] = frozenset(
     {
@@ -87,12 +88,9 @@ class CheckSpec(BaseModel):
                 raise ValueError(
                     "CheckSpec(kind='regex') requires a non-empty pattern string."
                 )
-            try:
-                re.compile(self.value)
-            except re.error as exc:
-                raise ValueError(
-                    f"Invalid regex pattern {self.value!r}: {exc}"
-                ) from exc
+            ok, reason = is_safe_regex(self.value)
+            if not ok:
+                raise ValueError(f"Invalid regex pattern {self.value!r}: {reason}")
         elif self.kind in ("contains", "not_contains", "llm_judge"):
             if not isinstance(self.value, str) or not self.value.strip():
                 raise ValueError(
