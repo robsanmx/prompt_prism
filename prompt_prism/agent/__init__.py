@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import importlib
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .errors import (
     ERROR_EXIT_CODES,
@@ -40,6 +40,7 @@ from .models import (
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # workspace.py
+    "read_repo_file": (".workspace", "read_repo_file"),
     "auto_slice_campaign": (".workspace", "auto_slice_campaign"),
     "validate_locklist": (".workspace", "validate_locklist"),
     "splice_campaign": (".workspace", "splice_campaign"),
@@ -88,14 +89,81 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "load_checkpoints_jsonl": (".importers", "load_checkpoints_jsonl"),
     "split_screen_holdout": (".importers", "split_screen_holdout"),
     "export_skills_eval": (".importers", "export_skills_eval"),
+    # mock.py
+    "ClauseAwareMockClient": (".mock", "ClauseAwareMockClient"),
+    "get_warehouse_query_fixture_dir": (".mock", "get_warehouse_query_fixture_dir"),
+    "scaffold_demo_workspace": (".mock", "scaffold_demo_workspace"),
 }
 
+if TYPE_CHECKING:
+    from .importers import (
+        ImportReport,
+        SplitResult,
+        export_skills_eval,
+        import_agent_traces,
+        import_jsonl_transcripts,
+        import_sessions,
+        load_checkpoints_jsonl,
+        split_screen_holdout,
+        write_checkpoints_jsonl,
+    )
+    from .mock import (
+        ClauseAwareMockClient,
+        get_warehouse_query_fixture_dir,
+        scaffold_demo_workspace,
+    )
+    from .runner import (
+        DEFAULT_MODEL_PRICING_PER_1M,
+        FALLBACK_PRICING_PER_1M,
+        TAIL_RETRY_MAX_FRACTION,
+        ArmPayloadBuilder,
+        CostEstimate,
+        ReplayArm,
+        ReplayCellResult,
+        ReplayRunResult,
+        build_cache_params,
+        env_id_holdout,
+        env_id_incumbent_triage,
+        env_id_screen_control,
+        estimate_run_cost,
+        filter_eligible_checkpoints,
+        open_replay_cache,
+        run_replay_matrix,
+    )
+    from .stats import (
+        CellScorer,
+        HoldoutLeaseStore,
+        ScreeningAttributionResult,
+        TriageDiagnostics,
+        VertexCheckResult,
+        acquire_holdout_lease,
+        build_round_summary,
+        check_synthesized_vertex,
+        enforce_session_independence,
+        evaluate_confirmation,
+        required_confirmation_slices,
+        run_screening_attribution,
+        score_cell,
+        select_screening_design,
+        triage_incumbent_flakiness,
+    )
+    from .workspace import (
+        auto_slice_campaign,
+        build_arm_payload,
+        emit_unified_diff,
+        read_repo_file,
+        splice_campaign,
+        validate_locklist,
+    )
+
 __all__ = [
+    # errors.py
     "ExitCode",
     "ErrorCode",
     "ERROR_EXIT_CODES",
     "exit_code_for",
     "AgentHarnessError",
+    # models.py
     "SCHEMA_MAJOR",
     "DEFAULT_SCHEMA_VERSION",
     "MAX_ROUND_SUMMARY_BYTES",
@@ -119,7 +187,60 @@ __all__ = [
     "RoundSummaryV1",
     "HoldoutLease",
     "VerdictV1",
-    *_LAZY_EXPORTS.keys(),
+    # workspace.py
+    "read_repo_file",
+    "auto_slice_campaign",
+    "validate_locklist",
+    "splice_campaign",
+    "build_arm_payload",
+    "emit_unified_diff",
+    # runner.py
+    "ArmPayloadBuilder",
+    "DEFAULT_MODEL_PRICING_PER_1M",
+    "FALLBACK_PRICING_PER_1M",
+    "TAIL_RETRY_MAX_FRACTION",
+    "env_id_incumbent_triage",
+    "env_id_screen_control",
+    "env_id_holdout",
+    "build_cache_params",
+    "open_replay_cache",
+    "ReplayArm",
+    "CostEstimate",
+    "ReplayCellResult",
+    "ReplayRunResult",
+    "filter_eligible_checkpoints",
+    "estimate_run_cost",
+    "run_replay_matrix",
+    # stats.py
+    "CellScorer",
+    "TriageDiagnostics",
+    "ScreeningAttributionResult",
+    "VertexCheckResult",
+    "select_screening_design",
+    "enforce_session_independence",
+    "score_cell",
+    "triage_incumbent_flakiness",
+    "run_screening_attribution",
+    "check_synthesized_vertex",
+    "HoldoutLeaseStore",
+    "acquire_holdout_lease",
+    "required_confirmation_slices",
+    "build_round_summary",
+    "evaluate_confirmation",
+    # importers.py
+    "ImportReport",
+    "SplitResult",
+    "import_agent_traces",
+    "import_jsonl_transcripts",
+    "import_sessions",
+    "write_checkpoints_jsonl",
+    "load_checkpoints_jsonl",
+    "split_screen_holdout",
+    "export_skills_eval",
+    # mock.py
+    "ClauseAwareMockClient",
+    "get_warehouse_query_fixture_dir",
+    "scaffold_demo_workspace",
 ]
 
 

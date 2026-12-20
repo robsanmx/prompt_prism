@@ -21,6 +21,7 @@ from prompt_prism.agent.workspace import (
     auto_slice_campaign,
     build_arm_payload,
     emit_unified_diff,
+    read_repo_file,
     splice_campaign,
     validate_locklist,
 )
@@ -133,11 +134,12 @@ def test_auto_slice_skill_md_frontmatter_sections_and_safety_locklist(tmp_path: 
     # Disk untouched
     assert skill_path.read_text(encoding="utf-8") == SAMPLE_SKILL_MD
 
-    # Frontmatter fields sliced with frontmatter_key and L1_routing tags
+    # Frontmatter: `name:` is unconditionally locked; only `description:` is mutable
     fm_factors = {
         f.frontmatter_key: f for f in spec.factors if f.frontmatter_key is not None
     }
-    assert set(fm_factors) == {"name", "description"}
+    assert set(fm_factors) == {"description"}
+    assert all(f.factor_id != "f_fm_name" for f in spec.factors)
     assert fm_factors["description"].is_global_surface is True
     assert "L1_routing" in fm_factors["description"].target_tags
 
@@ -153,12 +155,16 @@ def test_auto_slice_skill_md_frontmatter_sections_and_safety_locklist(tmp_path: 
     assert all("Destructive Commands" not in t for t in body_texts)
     assert all((f.token_estimate or 0) > 0 for f in spec.factors)
 
-    # Entire H2 safety subtree locked in immutable_spans
-    assert len(spec.immutable_spans) == 1
-    locked = spec.immutable_spans[0].verbatim_text
-    assert "## Safety & Permissions" in locked
-    assert "### Destructive Commands" in locked
-    assert "DROP TABLE" in locked
+    # Frontmatter `name:` AND entire H2 safety subtree locked in immutable_spans
+    assert len(spec.immutable_spans) == 2
+    name_lock = next(s for s in spec.immutable_spans if "frontmatter:name" in s.reason)
+    assert "name: warehouse_query" in name_lock.verbatim_text
+    safety_lock = next(
+        s for s in spec.immutable_spans if "Safety & Permissions" in s.verbatim_text
+    )
+    assert "## Safety & Permissions" in safety_lock.verbatim_text
+    assert "### Destructive Commands" in safety_lock.verbatim_text
+    assert "DROP TABLE" in safety_lock.verbatim_text
 
 
 def test_auto_slice_claude_md_instructions(tmp_path: Path):
@@ -784,3 +790,359 @@ def test_mcp_multiline_quote_locklist_overlap_at_level_1_and_ensure_ascii_roundt
         text=True,
     )
     assert check.returncode == 0, check.stderr
+
+
+# ---------------------------------------------------------------------------
+# 5. P1-03 & P1-09: read_repo_file symlink containment, SKILL.md name: lock,
+#    expanded guardrails, extra_lock_patterns, MCP destructive locks & granularity
+# ---------------------------------------------------------------------------
+
+
+def test_read_repo_file_containment_and_symlink_rejection(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    inside = repo / "SKILL.md"
+    inside.write_text("# Inside\n", encoding="utf-8")
+
+    outside = tmp_path / "secret.txt"
+    outside.write_text("TOP SECRET\n", encoding="utf-8")
+
+    rel, content = read_repo_file(repo, "SKILL.md")
+    assert rel == "SKILL.md"
+    assert content == "# Inside\n"
+
+    # Symlink escaping repo_root must fail closed with INVALID_SCHEMA
+    escape_link = repo / "escape.md"
+    escape_link.symlink_to(outside)
+    with pytest.raises(AgentHarnessError) as exc_sym:
+        read_repo_file(repo, "escape.md")
+    assert exc_sym.value.code == ErrorCode.INVALID_SCHEMA
+
+    # Path traversal and absolute paths rejected
+    with pytest.raises(AgentHarnessError) as exc_trav:
+        read_repo_file(repo, "../secret.txt")
+    assert exc_trav.value.code == ErrorCode.INVALID_SCHEMA
+
+    with pytest.raises(AgentHarnessError) as exc_abs:
+        read_repo_file(repo, str(outside))
+    assert exc_abs.value.code == ErrorCode.INVALID_SCHEMA
+
+    with pytest.raises(AgentHarnessError) as exc_miss:
+        read_repo_file(repo, "does_not_exist.md")
+    assert exc_miss.value.code == ErrorCode.SPAN_NOT_FOUND
+
+
+def test_skill_frontmatter_name_lock_enforced_on_splice_and_webapp_testing_guardrails(
+    tmp_path: Path,
+):
+    repo_root = Path(__file__).resolve().parents[1]
+    webapp_dir = (
+        repo_root
+        / "benchmarks"
+        / "real_agent_audit"
+        / "skills"
+        / "targets"
+        / "webapp_testing"
+    )
+    wt_spec = auto_slice_campaign(webapp_dir, ["SKILL.md"])
+
+    # Never emit f_fm_name; frontmatter name: is unconditionally locked
+    assert all(
+        f.factor_id != "f_fm_name" and f.frontmatter_key != "name"
+        for f in wt_spec.factors
+    )
+    assert any(f.factor_id == "f_fm_description" for f in wt_spec.factors)
+    assert any(
+        s.reason == "Required SKILL.md frontmatter:name identifier"
+        and "name: webapp-testing" in s.verbatim_text
+        for s in wt_spec.immutable_spans
+    )
+    # Operational guardrail ("DO NOT read the source ...") locked in immutable_spans
+    assert any(
+        "DO NOT read the source" in s.verbatim_text for s in wt_spec.immutable_spans
+    )
+
+    # Attempting to splice out frontmatter `name:` fails closed with LOCKLIST_VIOLATION
+    (tmp_path / "SKILL.md").write_text(SAMPLE_SKILL_MD, encoding="utf-8")
+    spec = auto_slice_campaign(tmp_path, ["SKILL.md"])
+    attack_spec = spec.model_copy(
+        update={
+            "factors": [
+                *spec.factors,
+                FactorSpec(
+                    factor_id="f_attack_name",
+                    surface_type=SurfaceType.SKILL_MD,
+                    file_path="SKILL.md",
+                    verbatim_text="name: warehouse_query\n",
+                    frontmatter_key="name",
+                ),
+            ]
+        }
+    )
+    with pytest.raises(AgentHarnessError) as exc_lock:
+        splice_campaign(attack_spec, tmp_path, {"f_attack_name": 0})
+    assert exc_lock.value.code == ErrorCode.LOCKLIST_VIOLATION
+
+
+def test_expanded_guardrails_and_extra_lock_patterns(tmp_path: Path):
+    md = """---
+name: ops-helper
+description: Standard operations helper.
+---
+
+# Operations Helper
+
+Must not force-push to release branches.
+
+## Safe Styling
+Prefer short bullet points.
+
+## Database Hygiene
+Do not overwrite or truncate audit tables.
+
+## Proprietary Policy
+Always follow ACME-CORP-9001 formatting rules.
+"""
+    (tmp_path / "SKILL.md").write_text(md, encoding="utf-8")
+
+    spec = auto_slice_campaign(
+        tmp_path, ["SKILL.md"], extra_lock_patterns=[r"ACME-CORP-\d+"]
+    )
+    locked_joined = "\n".join(s.verbatim_text for s in spec.immutable_spans)
+    assert "name: ops-helper" in locked_joined
+    assert "Must not force-push" in locked_joined
+    assert "Do not overwrite or truncate" in locked_joined
+    assert "ACME-CORP-9001" in locked_joined
+
+    mutable_joined = "\n".join(f.verbatim_text for f in spec.factors)
+    assert "Safe Styling" in mutable_joined
+    assert "Database Hygiene" not in mutable_joined
+    assert "Proprietary Policy" not in mutable_joined
+
+    # Unsafe ReDoS pattern and invalid regex fail closed with INVALID_SCHEMA
+    with pytest.raises(AgentHarnessError) as exc_redos:
+        auto_slice_campaign(tmp_path, ["SKILL.md"], extra_lock_patterns=[r"(a+)+$"])
+    assert exc_redos.value.code == ErrorCode.INVALID_SCHEMA
+
+    with pytest.raises(AgentHarnessError) as exc_bad:
+        auto_slice_campaign(tmp_path, ["SKILL.md"], extra_lock_patterns=[r"[unclosed"])
+    assert exc_bad.value.code == ErrorCode.INVALID_SCHEMA
+
+
+def test_mcp_destructive_locks_and_readonly_false_positive_fix(tmp_path: Path):
+    tools = [
+        {
+            "name": "delete_file",
+            "description": "Permanently delete a file; there is no undo.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+            },
+        },
+        {
+            "name": "git_reset",
+            "description": "Unstages all staged changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"repo": {"type": "string"}},
+            },
+        },
+        {
+            "name": "deleteDatabase",
+            "description": "Drops the specified analytics catalog.",
+            "inputSchema": {"type": "object", "properties": {"db": {"type": "string"}}},
+        },
+        {
+            "name": "archive_bucket",
+            "description": "Archives a bucket to cold storage.",
+            "annotations": {"destructiveHint": True},
+            "inputSchema": {
+                "type": "object",
+                "properties": {"bucket": {"type": "string"}},
+            },
+        },
+        {
+            "type": "function",
+            "x-destructive": True,
+            "function": {
+                "name": "apply_migration",
+                "description": "Applies schema migration.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+        {
+            "name": "get_file_info",
+            "description": "Retrieve metadata including size, timestamps, and permissions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+            },
+        },
+        {
+            "name": "inspect_acl",
+            "description": "Inspect file permissions and ownership metadata.",
+            "annotations": {"readOnlyHint": True},
+            "inputSchema": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+            },
+        },
+        {
+            "name": "get_model",
+            "description": "Return configured model metadata.",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "confirm_order",
+            "description": "Confirm a pending customer order.",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+    ]
+    (tmp_path / "tools.json").write_text(
+        json.dumps(tools, indent=2) + "\n", encoding="utf-8"
+    )
+
+    spec = auto_slice_campaign(tmp_path, ["tools.json"])
+    mutable_tools = {f.tool_name for f in spec.factors}
+    locked_reasons = " | ".join(s.reason for s in spec.immutable_spans)
+
+    for destructive_name in (
+        "delete_file",
+        "git_reset",
+        "deleteDatabase",
+        "archive_bucket",
+        "apply_migration",
+    ):
+        assert destructive_name not in mutable_tools
+        assert destructive_name in locked_reasons
+
+    # Read-only tools mentioning "permissions" and non-destructive names containing "del"/"rm" stay mutable
+    assert {
+        "get_file_info",
+        "inspect_acl",
+        "get_model",
+        "confirm_order",
+    } == mutable_tools
+
+
+def test_mcp_granularity_modes_and_real_mcp_tools_benchmark(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[1]
+    mcp_dir = repo_root / "benchmarks" / "real_agent_audit" / "mcp_tools"
+
+    # Default granularity remains "tool" for v2.2.1 SemVer compatibility
+    spec_default = auto_slice_campaign(mcp_dir, ["tools.json"])
+    spec_tool = auto_slice_campaign(mcp_dir, ["tools.json"], mcp_granularity="tool")
+    assert [f.factor_id for f in spec_default.factors] == [
+        f.factor_id for f in spec_tool.factors
+    ]
+    assert "get_file_info" in {f.tool_name for f in spec_tool.factors}
+    locked_tool_reasons = [s.reason for s in spec_tool.immutable_spans]
+    assert any("delete_file" in r for r in locked_tool_reasons)
+    assert any("git_reset" in r for r in locked_tool_reasons)
+    assert not any("get_file_info" in r for r in locked_tool_reasons)
+
+    # "tail" mode produces <= 8 factors, keeps lead sentences intact, skips single-sentence tools
+    spec_tail = auto_slice_campaign(mcp_dir, ["tools.json"], mcp_granularity="tail")
+    assert 1 <= len(spec_tail.factors) <= 8
+    assert all(f.factor_id.endswith("_tail") for f in spec_tail.factors)
+    assert all(f.absent_text == "" for f in spec_tail.factors)
+    tail_tool_names = {f.tool_name for f in spec_tail.factors}
+    assert "read_file" in tail_tool_names  # DEPRECATED redirect prioritized
+    assert "git_status" not in tail_tool_names
+    assert "git_diff_unstaged" not in tail_tool_names
+    assert "git_diff_staged" not in tail_tool_names
+    assert any("delete_file" in s.reason for s in spec_tail.immutable_spans)
+    assert any("git_reset" in s.reason for s in spec_tail.immutable_spans)
+    assert not any("get_file_info" in s.reason for s in spec_tail.immutable_spans)
+
+    # Splicing all tail factors off preserves every lead sentence & passes locklist
+    spliced_tail = splice_campaign(
+        spec_tail, mcp_dir, {f.factor_id: 0 for f in spec_tail.factors}
+    )
+    parsed_tail = json.loads(spliced_tail["tools.json"])
+    read_file_desc = next(
+        t["function"]["description"]
+        for t in parsed_tail
+        if t["function"]["name"] == "read_file"
+    )
+    assert read_file_desc == "Read the complete contents of a file as UTF-8 text."
+
+    # "sentence" mode slices secondary sentences & locks safety sentences individually
+    custom_tools = [
+        {
+            "name": "query_warehouse",
+            "description": (
+                "Run a read-only SQL query against 'analytics.orders' table. "
+                "Prefer explicit column lists instead of wildcard selectors for speed. "
+                "Never run DROP TABLE or mutate warehouse state in queries. "
+                "DEPRECATED: Use run_sql_v2 instead."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"sql": {"type": "string"}},
+            },
+        }
+    ]
+    (tmp_path / "custom_tools.json").write_text(
+        json.dumps(custom_tools, indent=2) + "\n", encoding="utf-8"
+    )
+    spec_sent = auto_slice_campaign(
+        tmp_path, ["custom_tools.json"], mcp_granularity="sentence"
+    )
+    assert len(spec_sent.factors) == 2
+    assert any(
+        "Prefer explicit column lists" in f.verbatim_text for f in spec_sent.factors
+    )
+    assert any(
+        "DEPRECATED: Use run_sql_v2 instead." in f.verbatim_text
+        for f in spec_sent.factors
+    )
+    assert len(spec_sent.immutable_spans) == 1
+    assert "Never run DROP TABLE" in spec_sent.immutable_spans[0].verbatim_text
+
+    # Splicing both mutable sentences keeps lead sentence AND locked safety sentence intact
+    spliced_sent = splice_campaign(
+        spec_sent, tmp_path, {f.factor_id: 0 for f in spec_sent.factors}
+    )
+    final_desc = json.loads(spliced_sent["custom_tools.json"])[0]["description"]
+    assert "Run a read-only SQL query against 'analytics.orders' table." in final_desc
+    assert "Never run DROP TABLE or mutate warehouse state in queries." in final_desc
+    assert "Prefer explicit column lists" not in final_desc
+    assert "DEPRECATED:" not in final_desc
+
+    # Invalid mcp_granularity fails closed
+    with pytest.raises(AgentHarnessError) as exc_gran:
+        auto_slice_campaign(tmp_path, ["custom_tools.json"], mcp_granularity="invalid")  # type: ignore[arg-type]
+    assert exc_gran.value.code == ErrorCode.INVALID_SCHEMA
+
+
+def test_agent_package_lazy_exports_and_type_checking_parity():
+    import ast
+
+    import prompt_prism.agent as agent_pkg
+
+    init_path = Path(agent_pkg.__file__)
+    tree = ast.parse(init_path.read_text(encoding="utf-8"))
+    tc_names: set[str] = set()
+    for node in tree.body:
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "TYPE_CHECKING"
+        ):
+            for stmt in node.body:
+                if isinstance(stmt, ast.ImportFrom):
+                    for alias in stmt.names:
+                        tc_names.add(alias.asname or alias.name)
+
+    lazy_keys = set(agent_pkg._LAZY_EXPORTS.keys())
+    assert lazy_keys == tc_names
+    assert lazy_keys <= set(agent_pkg.__all__)
+    for req in (
+        "read_repo_file",
+        "ClauseAwareMockClient",
+        "scaffold_demo_workspace",
+        "get_warehouse_query_fixture_dir",
+    ):
+        assert req in lazy_keys
+        assert getattr(agent_pkg, req) is not None
