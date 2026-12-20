@@ -145,6 +145,25 @@ PromptPrism is designed to be operated **by** coding agents (Claude Code, Codex,
   - Synthesized multi-clause corners run an active 1-arm vertex check (`VERTEX_CONFLICT`) before touching holdouts, holdout reads are governed by an idempotent `holdout_ledger.json` lease, and any statistically negative holdout 95% CI (`ci_high < 0`) is fail-closed blocked (`QUALITY_REGRESSION`) in both `confirm` and `verify-promotion`.
   - Deterministic CLI exit codes: `0` (`OK`), `2` (`GATE_FAIL`), `3` (`SPLIT_OR_HOLDOUT_ERROR`), `4` (`INTEGRITY_OR_DRIFT_ERROR`), `5` (`BUDGET_OR_POWER_BLOCKED`), `6` (`PROVIDER_OR_CACHE_ERROR`).
 
+### Install as a Google Antigravity Skill
+
+Install the CLI (`pip install "prompt-prism[cloud]"`, or run zero-install via `uvx prompt-prism agent --help`), then install [`skills/prompt-prism/SKILL.md`](skills/prompt-prism/SKILL.md) into either official Antigravity discovery path:
+
+1. **Global (all projects):**
+   ```bash
+   mkdir -p ~/.gemini/config/skills/prompt-prism && \
+     curl -fsSL https://raw.githubusercontent.com/robsanmx/prompt_prism/main/skills/prompt-prism/SKILL.md \
+     -o ~/.gemini/config/skills/prompt-prism/SKILL.md
+   ```
+2. **Per-repo (shared with your team via Git):**
+   ```bash
+   mkdir -p .agents/skills/prompt-prism && \
+     curl -fsSL https://raw.githubusercontent.com/robsanmx/prompt_prism/main/skills/prompt-prism/SKILL.md \
+     -o .agents/skills/prompt-prism/SKILL.md
+   ```
+
+Antigravity discovers `SKILL.md` automatically via progressive disclosure (loads only `name` and `description` until activated) and operates `prism agent` out-of-band within the `<= 4 KB` Context Firewall.
+
 ### `prism agent` CLI Overview
 
 | Command | Purpose | Key Verified Flags |
