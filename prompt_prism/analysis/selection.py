@@ -319,6 +319,7 @@ def evaluate_simultaneous_perturbation_certificate(
         / (float(n_items) ** 2)
     )
 
+    bounded_unit_interval_inferred = False
     if bounded_unit_interval is None:
         is_bounded_unit = bool(
             np.all((ref_arr >= -1e-12) & (ref_arr <= 1.0 + 1e-12))
@@ -327,6 +328,15 @@ def evaluate_simultaneous_perturbation_certificate(
                 for e in expected_envs
             )
         )
+        if is_bounded_unit:
+            bounded_unit_interval_inferred = True
+            warnings.warn(
+                "Auto-inferred bounded_unit_interval=True from observed score range [0, 1]; "
+                "pass bounded_unit_interval=True/False explicitly to avoid misclassifying "
+                "unbounded metrics whose sample happens to lie in [0, 1].",
+                UserWarning,
+                stacklevel=2,
+            )
     else:
         is_bounded_unit = bool(bounded_unit_interval)
 
@@ -373,6 +383,11 @@ def evaluate_simultaneous_perturbation_certificate(
     per_env_upper = np.empty(n_envs, dtype=float)
     q_alpha: float = 0.0
     extra_notes: List[str] = []
+    if bounded_unit_interval_inferred:
+        extra_notes.append(
+            "Note: bounded_unit_interval=True was auto-inferred from observed scores "
+            "in [0, 1]; pass bounded_unit_interval=True/False explicitly."
+        )
 
     if is_bounded_unit:
         # Exact deterministic Bonferroni-Gaffke simultaneous upper confidence bounds

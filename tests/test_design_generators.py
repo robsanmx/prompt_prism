@@ -21,7 +21,7 @@ from prompt_prism.design.recommender import recommend_design
 
 
 def test_catalog_plans_exist():
-    assert len(CATALOG_DESIGNS) == 27
+    assert len(CATALOG_DESIGNS) == 32
     plans_5 = list_available_plans(num_factors=5)
     assert len(plans_5) >= 2
     plan_ids = [p["plan_id"] for p in plans_5]
@@ -304,7 +304,7 @@ def test_recommend_design_unsatisfiable_constraints_raise_value_error():
     with pytest.raises(ValueError, match="Minimum runs needed: 16"):
         recommend_design(factors=4, max_runs=8, min_resolution=5)
 
-    with pytest.raises(ValueError, match="Minimum runs needed: 4096"):
+    with pytest.raises(ValueError, match="Minimum runs needed: 32"):
         recommend_design(factors=12, max_runs=18, min_resolution=4)
 
     with pytest.raises(ValueError, match="Minimum runs needed: 12"):

@@ -91,6 +91,20 @@ def _select_pb_runs(num_factors: int, max_runs: Optional[int]) -> Optional[int]:
     return None
 
 
+def _select_foldover_pb_runs(
+    num_factors: int, max_runs: Optional[int]
+) -> Optional[int]:
+    """Return the smallest valid fold-over PB total run count 2*N with N - 1 >= num_factors and 2*N <= max_runs."""
+    for n in sorted(PB_GENERATING_VECTORS.keys()):
+        if n - 1 < num_factors:
+            continue
+        total = 2 * n
+        if max_runs is not None and total > max_runs:
+            continue
+        return total
+    return None
+
+
 def _min_runs_for_constraints(
     num_factors: int, min_resolution: Optional[int]
 ) -> Optional[int]:
@@ -106,6 +120,10 @@ def _min_runs_for_constraints(
         pb_min = _select_pb_runs(num_factors, max_runs=None)
         if pb_min is not None:
             possible_runs.append(pb_min)
+    if min_resolution is None or min_resolution <= 4:
+        foldover_min = _select_foldover_pb_runs(num_factors, max_runs=None)
+        if foldover_min is not None:
+            possible_runs.append(foldover_min)
     return min(possible_runs)
 
 
@@ -179,6 +197,17 @@ def recommend_design(
             factor_ids=factor_ids,
             factor_names=factor_names,
         )
+
+    # 3b. Fold-over Plackett-Burman (Resolution IV) when min_resolution == 4 and no catalog plan fits (e.g. k=17..23)
+    if min_resolution is not None and min_resolution == 4:
+        foldover_runs = _select_foldover_pb_runs(num_factors, max_runs)
+        if foldover_runs is not None:
+            return PlackettBurmanGenerator.create_foldover(
+                num_factors=num_factors,
+                factor_ids=factor_ids,
+                factor_names=factor_names,
+                runs=foldover_runs,
+            )
 
     # 4. Fallback to Plackett-Burman when Resolution III is acceptable
     if min_resolution is None or min_resolution <= 3:

@@ -218,7 +218,7 @@ Generating frozen deterministic test suites with \texttt{gemini-2.5-pro} (temper
 \cmidrule(lr){3-5}\cmidrule(lr){6-10}
  & & \textbf{$\hat{\Delta}_{\mathrm{real}}$} & \textbf{TOST $p$} & \textbf{Verdict} & \textbf{$\hat{\Delta}_F$} & \textbf{TOST $p$} & \textbf{$n_T$} & \textbf{$\hat{\Delta}_T$} & \textbf{Verdict} \\
 \midrule
-\multicolumn{10}{@{}l}{\textit{Banking77 Intent ($470/470$ cases; $N_F{=}100$ baseline; confirmation $0.900 \to 0.900$, $0.00\text{ pp}$)}} \\
+\multicolumn{10}{@{}l}{\textit{Banking77 Intent ($470/470$ cases; $N_F{=}100$ baseline; $0/6$ factors pruned [identity confirmation $0.900 \to 0.900$]; $1/3$ real significant baseline signs matched)}} \\
 \texttt{cond\_rule} & \texttt{grounding\_guardrail} (E) & $-0.76\text{ pp}$ & $0.0059$ & \texttt{PRUNE} & $-0.50\text{ pp}$ & $0.037$ & $35$ & \textbf{$+75.71\text{ pp}$} & \textbf{\texttt{KEEP\_T}} \\
 \texttt{cond\_rule} & \texttt{strict\_output\_contract} (D) & $+1.80\text{ pp}$ & $0.350$ & \texttt{KEEP} & $-0.25\text{ pp}$ & $<10^{-4}$ & $39$ & \textbf{$+12.18\text{ pp}$} & \textbf{\texttt{KEEP\_T}} \\
 \texttt{scaffold} & \texttt{few\_shot\_demos} (C) & $+1.85\text{ pp}$ & $0.446$ & \texttt{INC} & $+1.75\text{ pp}$ & $0.349$ & $23$ & $+5.98\text{ pp}$ & \texttt{KEEP} \\
@@ -251,30 +251,30 @@ To compare \method{} directly against a widely used prompt optimizer, we compile
 \centering
 \scriptsize
 \setlength{\tabcolsep}{2.6pt}
-\caption{Track~A (head-to-head) and Track~B (DSPy $\to$ \method{} TOST pruning) on untouched $N=240$ confirmation items (\texttt{gemini-2.5-flash}, \texttt{temperature=0.0}, \texttt{thinkingBudget=0}). Paired $p$-values compare clean (\texttt{ref}) scores via item/group-clustered $t$-tests. Edge-case pass rates measure $N=20$ held-out frozen confirmation guardrail cases (Banking77 out-of-scope; SQuAD~2.0 unanswerable).}
+\caption{Track~A (head-to-head) and Track~B (DSPy $\to$ \method{} TOST pruning) on untouched $N=240$ confirmation items (\texttt{gemini-2.5-flash}, \texttt{temperature=0.0}, \texttt{thinkingBudget=0}). Stability bounds $U_{95,\mathrm{sim}}$ are computed deterministically under exact Bonferroni-Gaffke bounded-mean inference (\texttt{promptprism\_cert\_v2.2.1}, $\epsilon=0.02, \alpha=0.05$, 5 perturbation envs) from archived per-item \texttt{confirmation\_scores.json}. Paired $p$-values compare clean (\texttt{ref}) scores via item/group-clustered $t$-tests. Edge-case pass rates measure $N=20$ held-out frozen confirmation guardrail cases (Banking77 out-of-scope; SQuAD~2.0 unanswerable).}
 \label{tab:p2_dspy}
 \resizebox{\textwidth}{!}{%
 \begin{tabular}{@{}llrrrrrr@{}}
 \toprule
 \textbf{Task} & \textbf{System} & \textbf{Clean (\texttt{ref})} & \textbf{Max Drop} & \textbf{$U_{95,\mathrm{sim}}$} & \textbf{Cert} & \textbf{Prompt / Out Tok} & \textbf{Edge-Case Pass} \\
 \midrule
-\texttt{banking77} & Real-v4 Flat \method{} ($E{=}0$) & $95.42\%$ & $2.92\text{ pp}$ & $0.0542$ & \texttt{FAIL} & $290$ / $9.5$ & $0.0\%$ ($85.0\%$ w/ $E{=}1$) \\
- & DSPy \texttt{MIPROv2} Full & $95.83\%$ & $0.42\text{ pp}$ & $0.0195$ & \texttt{PASS} & $1{,}182$ / $17.7$ & $0.0\%$ \\
- & \textbf{DSPy $\to$ \method{} Pruned} ($-3/5$) & \textbf{$95.83\%$} & \textbf{$0.00\text{ pp}$} & \textbf{$0.0083$} & \textbf{\texttt{PASS}} & \textbf{$719$ ($-39.2\%$)} / $17.7$ & --- \\
+\texttt{banking77} & Real-v4 Flat \method{} ($E{=}0$) & $95.42\%$ & $2.92\text{ pp}$ & $0.0654$ & \texttt{FAIL} & $290$ / $9.5$ & $0.0\%$ ($85.0\%$ w/ $E{=}1$) \\
+ & DSPy \texttt{MIPROv2} Full & $95.83\%$ & $0.42\text{ pp}$ & $0.0316$ & \texttt{FAIL} (prec.) & $1{,}182$ / $17.7$ & $0.0\%$ \\
+ & \textbf{DSPy $\to$ \method{} Pruned} ($-3/5$) & \textbf{$95.83\%$} & \textbf{$0.00\text{ pp}$} & \textbf{$0.0190$} & \textbf{\texttt{PASS}} & \textbf{$719$ ($-39.2\%$)} / $17.7$ & --- \\
 \midrule
-\texttt{squad2} & Real-v4 Flat \method{} ($E{=}0$) & $92.24\%$ & $0.62\text{ pp}$ & $0.0222$ & \texttt{FAIL} & $312$ / $10.3$ & $80.0\%$ ($85.0\%$ w/ $E{=}1$) \\
- & DSPy \texttt{MIPROv2} Full & $95.25\%$ & $0.05\text{ pp}$ & $0.0045$ & \texttt{PASS} & $1{,}191$ / $17.5$ & $95.0\%$ \\
- & \textbf{DSPy $\to$ \method{} Pruned} ($-4/5$) & \textbf{$94.77\%$} & \textbf{$0.39\text{ pp}$} & \textbf{$0.0116$} & \textbf{\texttt{PASS}} & \textbf{$512$ ($-57.0\%$)} / $17.8$ & --- \\
+\texttt{squad2} & Real-v4 Flat \method{} ($E{=}0$) & $92.24\%$ & $0.62\text{ pp}$ & $0.0357$ & \texttt{FAIL} (prec.) & $312$ / $10.3$ & $80.0\%$ ($85.0\%$ w/ $E{=}1$) \\
+ & DSPy \texttt{MIPROv2} Full & $95.25\%$ & $0.05\text{ pp}$ & $0.0196$ & \texttt{PASS} & $1{,}191$ / $17.5$ & $95.0\%$ \\
+ & \textbf{DSPy $\to$ \method{} Pruned} ($-4/5$) & \textbf{$94.77\%$} & \textbf{$0.39\text{ pp}$} & $0.0240$ & \texttt{FAIL} (prec.) & \textbf{$512$ ($-57.0\%$)} / $17.8$ & --- \\
 \midrule
-\texttt{gsm8k} & Real-v4 Flat \method{} & $95.83\%$ & $0.83\text{ pp}$ & $0.0358$ & \texttt{FAIL} & $146$ / $152.3$ & --- \\
- & DSPy \texttt{MIPROv2} Full ($0$ demos) & $94.58\%$ & $0.42\text{ pp}$ & $0.0193$ & \texttt{PASS} & $317$ / $224.8$ & --- \\
+\texttt{gsm8k} & Real-v4 Flat \method{} & $95.83\%$ & $0.83\text{ pp}$ & $0.0443$ & \texttt{FAIL} (prec.) & $146$ / $152.3$ & --- \\
+ & DSPy \texttt{MIPROv2} Full ($0$ demos) & $94.58\%$ & $0.42\text{ pp}$ & $0.0316$ & \texttt{FAIL} (prec.) & $317$ / $224.8$ & --- \\
 \bottomrule
 \end{tabular}}
 \end{table*}
 
 Three practical takeaways stand out from Figure~\ref{fig:p2_dspy} and Table~\ref{tab:p2_dspy}:
 \begin{enumerate}[leftmargin=*,nosep]
-    \item \textbf{Compiled DSPy prompts hide substantial dead weight:} On \texttt{banking77}, 3 of 5 compiled pieces---including DSPy's 98-token generated instruction ($\hat{\Delta} = -0.31\text{ pp}$, $\mathrm{TOST}\ p = 2.1\times 10^{-11}$), \texttt{demo\_2} ($184$ tok), and \texttt{demo\_4} ($181$ tok)---proved \texttt{SAFE\_TO\_PRUNE}. Deleting them saved \textbf{$-463$ prompt tokens ($-39.2\%$)}, kept exact \textbf{$95.83\%$} accuracy ($0.00\text{ pp}$, $p = 1.0$), and more than halved $U_{95,\mathrm{sim}}$ ($0.0195 \to 0.0083$). On \texttt{squad2}, $99.9\%$ of observed variance across the five compiled components was item noise, and 4 of 5 pieces (including DSPy's 77-token instruction, $\mathrm{TOST}\ p = 7.1\times 10^{-6}$) were \texttt{SAFE\_TO\_PRUNE}, cutting \textbf{$-679$ prompt tokens ($-57.0\%$)} while preserving $94.77\%$ ($-0.48\text{ pp}$, $p = 0.394$) and passing stability ($U_{95,\mathrm{sim}} = 0.0116$).
+    \item \textbf{Compiled DSPy prompts hide substantial dead weight:} On \texttt{banking77}, 3 of 5 compiled pieces---including DSPy's 98-token generated instruction ($\hat{\Delta} = -0.31\text{ pp}$, $\mathrm{TOST}\ p = 2.1\times 10^{-11}$), \texttt{demo\_2} ($184$ tok), and \texttt{demo\_4} ($181$ tok)---proved \texttt{SAFE\_TO\_PRUNE}. Deleting them saved \textbf{$-463$ prompt tokens ($-39.2\%$)}, kept exact \textbf{$95.83\%$} accuracy ($0.00\text{ pp}$, $p = 1.0$), and tightened $U_{95,\mathrm{sim}}$ from $0.0316$ (precision-limited \texttt{FAIL}) to \textbf{$0.0190$ (\texttt{PASS})}. On \texttt{squad2}, $99.9\%$ of observed variance across the five compiled components was item noise, and 4 of 5 pieces (including DSPy's 77-token instruction, $\mathrm{TOST}\ p = 7.1\times 10^{-6}$) were \texttt{SAFE\_TO\_PRUNE}, cutting \textbf{$-679$ prompt tokens ($-57.0\%$)} while preserving $94.77\%$ ($-0.48\text{ pp}$, $p = 0.394$) with $0.39\text{ pp}$ max drop ($U_{95,\mathrm{sim}} = 0.0240$, precision-limited \texttt{FAIL}, $N \ge 306$).
     \item \textbf{Where DSPy helps vs.\ ties:} DSPy significantly outperformed the older flat Real-v4 template on \texttt{squad2} ($+3.01\text{ pp}$, $p = 0.0021$) thanks to bootstrapped in-domain examples and multi-turn chat framing, while tying on \texttt{banking77} ($+0.42\text{ pp}$, $p = 0.565$) and trailing numerically on \texttt{gsm8k} ($-1.25\text{ pp}$, $p = 0.318$, using $2.17\times$ prompt tokens and $1.48\times$ output tokens).
     \item \textbf{Average-traffic optimization misses rare safety guardrails:} On the 20 held-out Banking77 out-of-scope queries, both DSPy \texttt{MIPROv2} and un-gated \method{} ($E=0$) scored \textbf{$0.0\%$ ($0/20$)}. Enabling the coverage-gated guardrail ($E=1$, rescued as \texttt{KEEP\_TARGETED} in Table~\ref{tab:p2_testgen}) immediately raised pass rate to \textbf{$85.0\%$ ($17/20$)}.
 \end{enumerate}
@@ -294,25 +294,25 @@ Why did DSPy pass stability certificates in Table~\ref{tab:p2_dspy} while the ol
 \centering
 \scriptsize
 \setlength{\tabcolsep}{2.5pt}
-\caption{\method{}-native stability upgrade (zero DSPy, zero \texttt{gemini-2.5-pro} calls) on untouched $N=240$ confirmation items under both inner-field (DSPy parity) and harsh outer-shell (Real-v4) perturbations, comparing unconstrained all-factor TOST pruning against \textbf{scaffold-held pruning} (holding \texttt{xml\_multiturn=1} and \texttt{strict\_contract=1} fixed while pruning only optional demos).}
+\caption{\method{}-native stability upgrade (zero DSPy, zero \texttt{gemini-2.5-pro} calls) on untouched $N=240$ confirmation items under both inner-field (DSPy parity) and harsh outer-shell (Real-v4) perturbations, comparing unconstrained all-factor TOST pruning against \textbf{scaffold-held pruning} (holding \texttt{xml\_multiturn=1} and \texttt{strict\_contract=1} fixed while pruning only optional demos). Unconstrained \texttt{squad2} and \texttt{gsm8k} bounds are recomputed offline under exact Bonferroni-Gaffke (\texttt{promptprism\_cert\_v2.2.1}) from archived \texttt{confirmation\_scores.json}; rows marked $^\dagger$ (\texttt{banking77} Native TOST and \texttt{squad2}/\texttt{gsm8k} Scaffold-held) lack archived raw per-item score arrays and retain their legacy \texttt{v2.1} bootstrap-$t$ summary bounds.}
 \label{tab:p2_native}
 \resizebox{\textwidth}{!}{%
 \begin{tabular}{@{}lllrrrrrr@{}}
 \toprule
 \textbf{Task} & \textbf{Recipe (Active of 6)} & \textbf{Perturb.\ Suite} & \textbf{Clean (\texttt{ref})} & \textbf{Max Drop} & \textbf{$U_{95,\mathrm{sim}}$} & \textbf{Cert (Diagnostic)} & \textbf{Prompt / Out Tok} & \textbf{vs.\ DSPy Full ($p$)} \\
 \midrule
-\texttt{banking77} & Native TOST (\texttt{xml, d1,2,4}) & Inner-field & \textbf{$96.25\%$} & \textbf{$0.00\text{ pp}$} & \textbf{$0.0178$} & \textbf{\texttt{PASS}} & \textbf{$717$ / $9.5$} & $+0.42\text{ pp}$ ($0.656$) \\
- & & Outer-shell & $95.42\%$ & \textbf{$0.00\text{ pp}$} & \textbf{$0.0018$} & \textbf{\texttt{PASS}} & $729$ / $9.5$ & --- \\
+\texttt{banking77} & Native TOST (\texttt{xml, d1,2,4})$^\dagger$ & Inner-field & \textbf{$96.25\%$} & \textbf{$0.00\text{ pp}$} & \textbf{$0.0178^\dagger$} & \textbf{\texttt{PASS}}$^\dagger$ & \textbf{$717$ / $9.5$} & $+0.42\text{ pp}$ ($0.656$) \\
+ & & Outer-shell & $95.42\%$ & \textbf{$0.00\text{ pp}$} & \textbf{$0.0018^\dagger$} & \textbf{\texttt{PASS}}$^\dagger$ & $729$ / $9.5$ & --- \\
 \midrule
-\texttt{squad2} & Unconstrained (\texttt{strict, d1}) & Inner-field & $93.97\%$ & $2.57\text{ pp}$ & $0.0471$ & \texttt{FAIL} (genuine) & $307$ / $469.2$ & $-1.28\text{ pp}$ ($0.224$) \\
- & & Outer-shell & $94.09\%$ & $0.31\text{ pp}$ & $0.0263$ & \texttt{FAIL} (prec., $N{\ge}451$) & $326$ / $10.1$ & --- \\
- & \textbf{Scaffold-held} (\texttt{xml, strict, d1}) & Inner-field & $92.62\%$ & \textbf{$-0.18\text{ pp}$} & \textbf{$0.0169$} & \textbf{\texttt{PASS}} & \textbf{$308$ / $9.8$} & $-2.63\text{ pp}$ ($0.0047$) \\
- & & Outer-shell & $93.10\%$ & \textbf{$-0.14\text{ pp}$} & \textbf{$0.0150$} & \textbf{\texttt{PASS}} & \textbf{$327$ / $9.3$} & --- \\
+\texttt{squad2} & Unconstrained (\texttt{strict, d1}) & Inner-field & $93.97\%$ & $2.57\text{ pp}$ & $0.0541$ & \texttt{FAIL} (genuine) & $307$ / $469.2$ & $-1.28\text{ pp}$ ($0.224$) \\
+ & & Outer-shell & $94.09\%$ & $0.31\text{ pp}$ & $0.0332$ & \texttt{FAIL} (prec., $N{\ge}575$) & $326$ / $10.1$ & --- \\
+ & \textbf{Scaffold-held} (\texttt{xml, strict, d1})$^\dagger$ & Inner-field & $92.62\%$ & \textbf{$-0.18\text{ pp}$} & \textbf{$0.0169^\dagger$} & \textbf{\texttt{PASS}}$^\dagger$ & \textbf{$308$ / $9.8$} & $-2.63\text{ pp}$ ($0.0047$) \\
+ & & Outer-shell & $93.10\%$ & \textbf{$-0.14\text{ pp}$} & \textbf{$0.0150^\dagger$} & \textbf{\texttt{PASS}}$^\dagger$ & \textbf{$327$ / $9.3$} & --- \\
 \midrule
-\texttt{gsm8k} & Unconstrained (None, $0/6$ unseen) & Inner-field & $87.50\%$ & $2.08\text{ pp}$ & $0.0542$ & \texttt{FAIL} (genuine) & $86$ / $204.3$ & $-7.08\text{ pp}$ ($0.0006$) \\
- & & Outer-shell & $87.08\%$ & $1.67\text{ pp}$ & $0.0386$ & \texttt{FAIL} (prec., $N{\ge}10\text{k}$) & $105$ / $212.1$ & --- \\
- & \textbf{Scaffold-held} (\texttt{xml, strict}, 0 demos) & Inner-field & \textbf{$95.83\%$} & \textbf{$0.42\text{ pp}$} & $0.0242$ & \texttt{FAIL} (prec., $N{\ge}383$) & \textbf{$105$ / $162.4$} & $+1.25\text{ pp}$ ($0.258$) \\
- & & Outer-shell & $94.17\%$ & \textbf{$-1.25\text{ pp}$} & \textbf{$0.0062$} & \textbf{\texttt{PASS}} & \textbf{$124$ / $177.6$} & --- \\
+\texttt{gsm8k} & Unconstrained (None, $0/6$ unseen) & Inner-field & $87.50\%$ & $2.08\text{ pp}$ & $0.0615$ & \texttt{FAIL} (genuine) & $86$ / $204.3$ & $-7.08\text{ pp}$ ($0.0006$) \\
+ & & Outer-shell & $87.08\%$ & $1.67\text{ pp}$ & $0.0506$ & \texttt{FAIL} (prec., $N{\ge}13.2\text{k}$) & $105$ / $212.1$ & --- \\
+ & \textbf{Scaffold-held} (\texttt{xml, strict}, 0 demos)$^\dagger$ & Inner-field & \textbf{$95.83\%$} & \textbf{$0.42\text{ pp}$} & $0.0242^\dagger$ & \texttt{FAIL} (prec., $N{\ge}383$)$^\dagger$ & \textbf{$105$ / $162.4$} & $+1.25\text{ pp}$ ($0.258$) \\
+ & & Outer-shell & $94.17\%$ & \textbf{$-1.25\text{ pp}$} & \textbf{$0.0062^\dagger$} & \textbf{\texttt{PASS}}$^\dagger$ & \textbf{$124$ / $177.6$} & --- \\
 \bottomrule
 \end{tabular}}
 \end{table*}
@@ -323,7 +323,7 @@ Figure~\ref{fig:p2_stability} and Table~\ref{tab:p2_native} uncover an important
     \item \textbf{Keeping the structural scaffold fixed eliminates every genuine perturbation drop:} Re-confirming \texttt{squad2} and \texttt{gsm8k} with \texttt{xml\_multiturn=1} and \texttt{strict\_contract=1} treated as a non-prunable scaffold (pruning only optional demos) resolved both failures immediately:
     \begin{itemize}[leftmargin=*,nosep]
         \item \textbf{\texttt{banking77}:} \texttt{xml\_multiturn} + 3 TOST-retained demos hit \textbf{$96.25\%$ across all six inner environments} ($U_{95,\mathrm{sim}}=0.0178$ \texttt{PASS}, $-39\%$ prompt / $-46\%$ output tokens vs.\ DSPy Full, $p=0.656$) and $U_{95,\mathrm{sim}}=0.0018$ \texttt{PASS} under harsh outer perturbations ($30\times$ tighter than Real-v4).
-        \item \textbf{\texttt{squad2}:} Keeping \texttt{xml\_multiturn=1} cut output length from $469.2$ back to \textbf{$9.8$ tokens}, eliminated the $-2.57\text{ pp}$ drop, and passed \textbf{both} inner-field ($U_{95,\mathrm{sim}}=0.0169$ \texttt{PASS}, max drop $-0.18\text{ pp}$) and outer-shell ($U_{95,\mathrm{sim}}=0.0150$ \texttt{PASS}, max drop $-0.14\text{ pp}$) certificates at $308$--$327$ prompt tokens ($-74\%$ vs.\ DSPy Full; DSPy Full still leads clean reading comprehension by $+2.63\text{ pp}$, $p=0.0047$, while Track~B DSPy-pruned retains $94.77\%$ at $512$ tokens and \texttt{PASS}).
+        \item \textbf{\texttt{squad2}:} Keeping \texttt{xml\_multiturn=1} cut output length from $469.2$ back to \textbf{$9.8$ tokens}, eliminated the $-2.57\text{ pp}$ drop, and passed \textbf{both} inner-field ($U_{95,\mathrm{sim}}=0.0169^\dagger$ \texttt{PASS}$^\dagger$, max drop $-0.18\text{ pp}$) and outer-shell ($U_{95,\mathrm{sim}}=0.0150^\dagger$ \texttt{PASS}$^\dagger$, max drop $-0.14\text{ pp}$) legacy certificates at $308$--$327$ prompt tokens ($-74\%$ vs.\ DSPy Full; DSPy Full still leads clean reading comprehension by $+2.63\text{ pp}$, $p=0.0047$, while Track~B DSPy-pruned retains $94.77\%$ at $512$ tokens with $0.39\text{ pp}$ max drop and $U_{95,\mathrm{sim}}=0.0240$ precision-limited \texttt{FAIL}).
         \item \textbf{\texttt{gsm8k}:} Keeping \texttt{xml\_multiturn=1, strict\_contract=1} while pruning all 4 demos recovered the full \textbf{$+8.33\text{ pp}$} loss ($87.50\% \to 95.83\%$, $p=7.0\times 10^{-5}$), numerically edged DSPy Full ($+1.25\text{ pp}$, $p=0.258$) at \textbf{$-67\%$ prompt tokens} ($105$ vs.\ $317$) and \textbf{$-28\%$ output tokens} ($162.4$ vs.\ $224.8$), passed harsh outer-shell stability ($U_{95,\mathrm{sim}}=0.0062$ \texttt{PASS}, max drop $-1.25\text{ pp}$), and achieved \textbf{$0.0000$ repeat-pass noise} and $0.42\text{ pp}$ max drop on inner-field (a single-item precision-limited bound, $U_{95,\mathrm{sim}}=0.0242$, recommended $N \ge 383$).
     \end{itemize}
 \end{enumerate}

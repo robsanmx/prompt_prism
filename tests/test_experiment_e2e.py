@@ -792,3 +792,98 @@ def test_diagnose_return_annotation_require_tag_agreement_and_zero_legacy_import
         check=False,
     )
     assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+
+
+def test_experiment_run_cache_db_closes_sqlite_on_normal_exit_and_exception(
+    tmp_path, monkeypatch
+):
+    """Experiment.run(cache_db=...) manages ResponseCache via ExitStack and always calls close()."""
+    from prompt_prism.runner.cache import ResponseCache
+
+    created_caches = []
+    orig_init = ResponseCache.__init__
+    orig_close = ResponseCache.close
+    close_calls = []
+
+    def _spy_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        created_caches.append(self)
+
+    def _spy_close(self):
+        close_calls.append(self)
+        return orig_close(self)
+
+    monkeypatch.setattr(ResponseCache, "__init__", _spy_init)
+    monkeypatch.setattr(ResponseCache, "close", _spy_close)
+
+    factors = [Factor.binary("rule", level_1_content="Be brief.")]
+    exp = Experiment.from_factors(
+        factors=factors,
+        data_template="{{ q }}",
+        metrics=[ExactMatch()],
+        target_metric="exact_match",
+    )
+    ds = [{"id": "s1", "q": "hello", "target": "ok"}]
+    db_file = tmp_path / "exp_cache.sqlite"
+
+    # 1. Normal completion path closes cache cleanly
+    exp.run(ds, client=lambda _p: "ok", max_workers=1, cache_db=str(db_file))
+    assert len(created_caches) == 1
+    assert len(close_calls) == 1
+    assert created_caches[0]._store is not None
+    assert created_caches[0]._store._conn is None
+
+    # 2. Exception path inside runner.run still closes cache cleanly (fresh uncached db)
+    db_file_err = tmp_path / "exp_cache_err.sqlite"
+
+    def _boom(_p):
+        raise PermissionError("fatal auth failure")
+
+    with pytest.raises(PermissionError, match="fatal auth failure"):
+        exp.run(ds, client=_boom, max_workers=1, cache_db=str(db_file_err))
+    assert len(created_caches) == 2
+    assert len(close_calls) == 2
+    assert created_caches[1]._store is not None
+    assert created_caches[1]._store._conn is None
+
+
+def test_materialize_static_template_ast_guard_preserves_dynamic_control_flow():
+    """_materialize_static_template inspects Jinja AST and preserves {% if var %} / {% for x in xs %}
+    with a UserWarning instead of corrupting control flow with '{{ var }}' truthy string literals.
+    """
+    factors = [Factor.binary("tone", level_0_content="", level_1_content="Be polite.")]
+
+    # 1. Dynamic {% if flag %} on runtime data variable -> warns & preserves unmutated master_template
+    master_if = (
+        "{{ tone }} {% if show_hint %}HINT{% else %}NO_HINT{% endif %} Q: {{ query }}"
+    )
+    tmpl_if = PromptTemplate(master_template=master_if)
+    exp_if = Experiment(factors=factors, template=tmpl_if)
+    with pytest.warns(UserWarning, match="control flow"):
+        mat_if = exp_if._materialize_static_template({"A": 1})
+    assert mat_if.master_template == master_if
+    # Verify runtime evaluation still honors flag=False (would have returned HINT if folded to "{{ show_hint }}")
+    rendered_false = PromptComposer(mat_if, factors).compose_text(
+        RunConfig(run_id=0, factor_levels={"A": 1}),
+        data={"show_hint": False, "query": "hi"},
+    )
+    assert "NO_HINT" in rendered_false
+    assert "HINT" not in rendered_false.replace("NO_HINT", "")
+
+    # 2. Dynamic {% for item in items %} -> warns & preserves unmutated master_template
+    master_for = "{{ tone }} {% for item in items %}[{{ item }}]{% endfor %}"
+    tmpl_for = PromptTemplate(master_template=master_for)
+    exp_for = Experiment(factors=factors, template=tmpl_for)
+    with pytest.warns(UserWarning, match="control flow"):
+        mat_for = exp_for._materialize_static_template({"A": 1})
+    assert mat_for.master_template == master_for
+
+    # 3. Static {% if tone %} referencing ONLY factor variable folds cleanly with zero warning
+    master_factor_only = "{% if tone %}POLITE{% else %}PLAIN{% endif %}: {{ query }}"
+    tmpl_ok = PromptTemplate(master_template=master_factor_only)
+    exp_ok = Experiment(factors=factors, template=tmpl_ok)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        mat_ok = exp_ok._materialize_static_template({"A": 1})
+    assert not caught
+    assert mat_ok.master_template == "POLITE: {{ query }}"

@@ -6,6 +6,7 @@ and Safe Token Pruning using Fractional Factorial & Plackett-Burman Design of Ex
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
 import json
 import warnings
@@ -46,6 +47,7 @@ from .evaluation.evaluator import Evaluator
 from .evaluation.metrics import ExactMatch, F1Score, Metric
 from .runner.runner import ExperimentRunner
 from .template.composer import (
+    _SANDBOX_ENV,
     PromptComposer,
     PromptSection,
     PromptTemplate,
@@ -376,23 +378,28 @@ class Experiment:
                 stacklevel=2,
             )
 
-        cache = ResponseCache(db_path=cache_db) if cache_db else None
-        runner = ExperimentRunner(
-            composer=self.composer,
-            client=client,
-            evaluator=self.evaluator,
-            cache=cache,
-            max_workers=max_workers,
-            target_col=target_col,
-            id_col=id_col,
-        )
+        with contextlib.ExitStack() as stack:
+            cache = (
+                stack.enter_context(ResponseCache(db_path=cache_db))
+                if cache_db
+                else None
+            )
+            runner = ExperimentRunner(
+                composer=self.composer,
+                client=client,
+                evaluator=self.evaluator,
+                cache=cache,
+                max_workers=max_workers,
+                target_col=target_col,
+                id_col=id_col,
+            )
 
-        self.last_results = runner.run(
-            design=self.design,
-            dataset=run_items,
-            experiment_id=experiment_id,
-            progress_callback=progress_callback,
-        )
+            self.last_results = runner.run(
+                design=self.design,
+                dataset=run_items,
+                experiment_id=experiment_id,
+                progress_callback=progress_callback,
+            )
 
         eff_model_id = (
             model_id if model_id is not None else getattr(client, "model_id", None)
@@ -489,7 +496,13 @@ class Experiment:
         model_id: Optional[str] = None,
         env_col: Optional[str] = None,
         ref_env: str = "ref",
+        bounded_unit_interval: Optional[bool] = None,
         tost_method: Literal["auto", "gaffke", "student_t"] = "auto",
+        overlap_policy: Literal["warn", "exclude_targeted", "error"] = "warn",
+        strict_orthogonality: bool = False,
+        max_cumulative_pruning_loss: Optional[float] = None,
+        require_sign_flip_small_n: bool = True,
+        small_n_threshold: int = 100,
     ) -> CalibratedAttributionAudit:
         """Run calibrated item-clustered attribution, noise-floor, TOST pruning, and coverage-gate audit.
 
@@ -650,6 +663,27 @@ class Experiment:
             model_id if model_id is not None else exp_res.metadata.get("model_id")
         )
 
+        eff_bounded: Optional[bool] = bounded_unit_interval
+        if eff_bounded is None:
+            for m in self.evaluator.metrics:
+                if m.name == metric_name:
+                    eff_bounded = getattr(m, "bounded_unit_interval", None)
+                    break
+            if eff_bounded is None and metric_name == "latency_ms":
+                eff_bounded = False
+
+        from .design.aliasing import AliasStructure
+
+        eff_alias_structure: Optional[AliasStructure] = None
+        if exp_res.design.generators:
+            try:
+                eff_alias_structure = AliasStructure(
+                    exp_res.design.generators, exp_res.design.factor_ids
+                )
+            except ValueError:
+                eff_alias_structure = None
+        design_res = exp_res.design.resolution
+
         audit = run_calibrated_attribution_audit(
             data=df,
             factor_cols=factor_ids,
@@ -674,8 +708,16 @@ class Experiment:
             env_col=env_col,
             ref_env=ref_env,
             factor_name_map=factor_name_map,
+            bounded_unit_interval=eff_bounded,
             split=eff_split_arg,
             tost_method=tost_method,
+            overlap_policy=overlap_policy,
+            alias_structure=eff_alias_structure,
+            design_resolution=design_res,
+            strict_orthogonality=strict_orthogonality,
+            require_sign_flip_small_n=require_sign_flip_small_n,
+            small_n_threshold=small_n_threshold,
+            max_cumulative_pruning_loss=max_cumulative_pruning_loss,
         )
 
         if (
@@ -698,8 +740,11 @@ class Experiment:
                 f"but ExperimentResults recorded split={recorded_split!r}."
             )
 
-        design_res = exp_res.design.resolution
-        if design_res is not None and design_res <= 3:
+        if (
+            design_res is not None
+            and design_res <= 3
+            and not any(f"Resolution {design_res}" in w for w in audit.warnings)
+        ):
             audit.warnings.append(
                 f"Resolution {design_res} screening design ({exp_res.design.plan_id}): "
                 "main effects are confounded with 2-factor interactions. "
@@ -720,31 +765,74 @@ class Experiment:
         """
         if self.template.master_template is not None:
             req_vars = self.template.required_data_variables(self.factors)
-            context: Dict[str, Any] = {var: f"{{{{ {var} }}}}" for var in req_vars}
-            for factor in self.factors:
-                lvl_code = factor_levels.get(
-                    factor.id,
-                    factor_levels.get(factor.name, factor.default_level_code),
-                )
-                lvl = factor.get_level(lvl_code)
-                context[factor.name] = lvl.content
-                context[f"{factor.name}_level"] = lvl_code
-                context[f"{factor.name}_name"] = lvl.name
-                if factor.id:
-                    context[factor.id] = lvl.content
-                    context[f"{factor.id}_level"] = lvl_code
-            try:
-                rendered_master = _compile_template(
-                    self.template.master_template
-                ).render(**context)
-            except Exception:
+            has_dynamic_control_flow = False
+            control_flow_vars: Set[str] = set()
+            if req_vars:
+                from jinja2 import nodes as jinja2_nodes
+
+                try:
+                    parsed_ast = _SANDBOX_ENV.parse(self.template.master_template)
+                    for ctrl_node in parsed_ast.find_all(
+                        (jinja2_nodes.If, jinja2_nodes.CondExpr, jinja2_nodes.For)
+                    ):
+                        exprs = []
+                        if isinstance(
+                            ctrl_node, (jinja2_nodes.If, jinja2_nodes.CondExpr)
+                        ):
+                            exprs.append(ctrl_node.test)
+                        elif isinstance(ctrl_node, jinja2_nodes.For):
+                            exprs.append(ctrl_node.iter)
+                            if ctrl_node.test is not None:
+                                exprs.append(ctrl_node.test)
+                        for expr in exprs:
+                            if (
+                                isinstance(expr, jinja2_nodes.Name)
+                                and expr.name in req_vars
+                            ):
+                                control_flow_vars.add(expr.name)
+                            for name_node in expr.find_all(jinja2_nodes.Name):
+                                if name_node.name in req_vars:
+                                    control_flow_vars.add(name_node.name)
+                    if control_flow_vars:
+                        has_dynamic_control_flow = True
+                except Exception:
+                    has_dynamic_control_flow = False
+
+            if has_dynamic_control_flow:
                 warnings.warn(
-                    "Could not statically fold master_template expressions; "
+                    f"Cannot safely fold master_template statically because Jinja control flow "
+                    f"(if/for) references runtime data variable(s) {sorted(control_flow_vars)}; "
                     "returning an unmutated copy of master_template.",
                     UserWarning,
                     stacklevel=3,
                 )
                 rendered_master = self.template.master_template
+            else:
+                context: Dict[str, Any] = {var: f"{{{{ {var} }}}}" for var in req_vars}
+                for factor in self.factors:
+                    lvl_code = factor_levels.get(
+                        factor.id,
+                        factor_levels.get(factor.name, factor.default_level_code),
+                    )
+                    lvl = factor.get_level(lvl_code)
+                    context[factor.name] = lvl.content
+                    context[f"{factor.name}_level"] = lvl_code
+                    context[f"{factor.name}_name"] = lvl.name
+                    if factor.id:
+                        context[factor.id] = lvl.content
+                        context[f"{factor.id}_level"] = lvl_code
+                try:
+                    rendered_master = _compile_template(
+                        self.template.master_template
+                    ).render(**context)
+                except Exception:
+                    warnings.warn(
+                        "Could not statically fold master_template expressions; "
+                        "returning an unmutated copy of master_template.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
+                    rendered_master = self.template.master_template
             return PromptTemplate(
                 master_template=rendered_master,
                 default_role=self.template.default_role,
