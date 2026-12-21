@@ -229,6 +229,7 @@ def test_error_codes_and_deterministic_exit_mapping():
         "STALE_BASE_REF",
         "SAFETY_REGRESSION",
         "QUALITY_REGRESSION",
+        "NONINFERIORITY_NOT_PROVEN",
         "INSUFFICIENT_EVIDENCE",
         "IMPORT_ERROR",
     }
@@ -236,6 +237,7 @@ def test_error_codes_and_deterministic_exit_mapping():
 
     assert exit_code_for(ErrorCode.INVALID_SCHEMA) == ExitCode.GATE_FAIL
     assert exit_code_for(ErrorCode.QUALITY_REGRESSION) == ExitCode.GATE_FAIL
+    assert exit_code_for(ErrorCode.NONINFERIORITY_NOT_PROVEN) == ExitCode.GATE_FAIL
     assert exit_code_for("HOLDOUT_BUDGET_EXHAUSTED") == ExitCode.SPLIT_OR_HOLDOUT_ERROR
     assert exit_code_for(ErrorCode.SPAN_AMBIGUOUS) == ExitCode.INTEGRITY_OR_DRIFT_ERROR
     assert (
@@ -340,9 +342,34 @@ def test_canonical_hash_parity_with_core_and_operating_envelope():
     assert policy.policy_sha256() == canonical_json_sha256(
         policy.model_dump(mode="json")
     )
-    assert campaign.spec_sha256() == canonical_json_sha256(
-        campaign.model_dump(mode="json")
+    # CampaignSpecV1.spec_sha256() omits default v2.3 additive fields for v2.2 parity,
+    # and cryptographically binds any non-default v2.3 configuration.
+    camp_v22_payload = campaign.model_dump(mode="json")
+    camp_v22_payload.pop("budget_bound", None)
+    camp_v22_payload.pop("min_targeted_items", None)
+    camp_v22_payload.pop("targeted_margin", None)
+    for f_dict in camp_v22_payload["factors"]:
+        f_dict.pop("active_slices", None)
+    assert campaign.spec_sha256() == canonical_json_sha256(camp_v22_payload)
+    campaign_v23 = _sample_campaign(
+        budget_bound="high",
+        min_targeted_items=40,
+        targeted_margin=0.08,
+        factors=[
+            FactorSpec(
+                factor_id="f_legacy_sql",
+                surface_type=SurfaceType.SKILL_MD,
+                file_path="SKILL.md",
+                verbatim_text="Always prefer legacy HiveQL.",
+                target_tags=["sql"],
+                active_slices=["L2_execution"],
+            )
+        ],
     )
+    assert campaign_v23.spec_sha256() == canonical_json_sha256(
+        campaign_v23.model_dump(mode="json")
+    )
+    assert campaign_v23.spec_sha256() != campaign.spec_sha256()
     assert campaign.decoding_sha256() == canonical_json_sha256(
         {"temperature": 0.0, "max_tokens": 512}
     )
@@ -564,6 +591,12 @@ def test_campaign_spec_invariants_and_unbounded_workers():
 
 
 def test_tier_thresholds_zero_dead_zone_across_n_10_15_20_29_30():
+    # Rank ordering across all 4 evidence tiers
+    assert EvidenceTier.CONTRACT_VERIFIED.rank == 0
+    assert EvidenceTier.SMOKE_NO_REGRESSION.rank == 1
+    assert EvidenceTier.CONFIRMATION_VALIDATED.rank == 2
+    assert EvidenceTier.STABILITY_CERTIFIED.rank == 3
+
     # Tier-0: N < 15 (and N=10 specifically)
     spec_t0 = _sample_campaign(target_evidence_tier=EvidenceTier.CONTRACT_VERIFIED)
     assert spec_t0.min_confirm_sessions == 0
@@ -576,45 +609,77 @@ def test_tier_thresholds_zero_dead_zone_across_n_10_15_20_29_30():
         is True
     )
 
-    # Tier-1 default: min_confirm_sessions = 15 (ZERO dead zone across 15..29!)
+    # Tier-1 SMOKE_NO_REGRESSION floor = 15 (ZERO dead zone across 15..58!)
+    spec_smoke = _sample_campaign(target_evidence_tier=EvidenceTier.SMOKE_NO_REGRESSION)
+    assert spec_smoke.min_confirm_sessions == 15
+    assert spec_smoke.attainable_tier(10) == EvidenceTier.CONTRACT_VERIFIED
+    assert spec_smoke.meets_target_tier(10) is False
+    for n in (15, 20, 29, 30, 58):
+        assert spec_smoke.attainable_tier(n) == EvidenceTier.SMOKE_NO_REGRESSION
+        assert spec_smoke.meets_target_tier(n) is True
+    assert spec_smoke.attainable_tier(59) == EvidenceTier.CONFIRMATION_VALIDATED
+    assert spec_smoke.meets_target_tier(59) is True
+
+    # Tier-2 CONFIRMATION_VALIDATED floor = max(15, N_min(alpha, m)): 59 at m=0.05, 29 at m=0.10
     spec_t1 = _sample_campaign(target_evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED)
-    assert spec_t1.min_confirm_sessions == 15
+    assert spec_t1.min_confirm_sessions == 59
     assert spec_t1.attainable_tier(10) == EvidenceTier.CONTRACT_VERIFIED
     assert spec_t1.meets_target_tier(10) is False
-    for n in (15, 20, 29, 30):
-        assert spec_t1.attainable_tier(n) == EvidenceTier.CONFIRMATION_VALIDATED
-        assert spec_t1.meets_target_tier(n) is True
+    for n in (15, 20, 29, 30, 58):
+        assert spec_t1.attainable_tier(n) == EvidenceTier.SMOKE_NO_REGRESSION
+        assert spec_t1.meets_target_tier(n) is False
+    assert spec_t1.attainable_tier(59) == EvidenceTier.CONFIRMATION_VALIDATED
+    assert spec_t1.meets_target_tier(59) is True
 
-    # Tier-1 configurable >= 30
+    # At equivalence_margin=0.10 (warehouse_query 30/30 fixture), floor = 29 <= 30
+    spec_t1_m10 = _sample_campaign(
+        target_evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
+        equivalence_margin=0.10,
+    )
+    assert spec_t1_m10.min_confirm_sessions == 29
+    assert spec_t1_m10.attainable_tier(28) == EvidenceTier.SMOKE_NO_REGRESSION
+    assert spec_t1_m10.meets_target_tier(28) is False
+    for n in (29, 30):
+        assert spec_t1_m10.attainable_tier(n) == EvidenceTier.CONFIRMATION_VALIDATED
+        assert spec_t1_m10.meets_target_tier(n) is True
+
+    # Explicit raised floor >= 59 is honored
     spec_t1_strict = _sample_campaign(
         target_evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
-        min_confirm_sessions=30,
+        min_confirm_sessions=65,
     )
-    for n in (10, 15, 20, 29):
-        assert spec_t1_strict.attainable_tier(n) == EvidenceTier.CONTRACT_VERIFIED
-        assert spec_t1_strict.meets_target_tier(n) is False
-    assert spec_t1_strict.attainable_tier(30) == EvidenceTier.CONFIRMATION_VALIDATED
-    assert spec_t1_strict.meets_target_tier(30) is True
+    assert spec_t1_strict.attainable_tier(59) == EvidenceTier.SMOKE_NO_REGRESSION
+    assert spec_t1_strict.meets_target_tier(59) is False
+    assert spec_t1_strict.attainable_tier(65) == EvidenceTier.CONFIRMATION_VALIDATED
+    assert spec_t1_strict.meets_target_tier(65) is True
 
-    # Tier-1 rejects < 15
+    # Tier-1/2 rejects < 15
     with pytest.raises(ValidationError):
         _sample_campaign(
             target_evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
             min_confirm_sessions=14,
         )
+    with pytest.raises(ValidationError):
+        _sample_campaign(
+            target_evidence_tier=EvidenceTier.SMOKE_NO_REGRESSION,
+            min_confirm_sessions=14,
+        )
 
-    # Tier-2 default (alpha=0.05, epsilon=0.04 => cert_min_n = 74)
+    # Tier-3 STABILITY_CERTIFIED default (alpha=0.05, m=0.05, epsilon=0.04 => max(30, 59, 74) = 74)
     assert cert_min_n_zero_flip(0.05, 0.04) == 74
     spec_t2 = _sample_campaign(target_evidence_tier=EvidenceTier.STABILITY_CERTIFIED)
     assert spec_t2.min_confirm_sessions == 74
     assert spec_t2.attainable_tier(10) == EvidenceTier.CONTRACT_VERIFIED
-    for n in (15, 20, 29, 30, 73):
+    for n in (15, 20, 29, 30, 58):
+        assert spec_t2.attainable_tier(n) == EvidenceTier.SMOKE_NO_REGRESSION
+        assert spec_t2.meets_target_tier(n) is False
+    for n in (59, 73):
         assert spec_t2.attainable_tier(n) == EvidenceTier.CONFIRMATION_VALIDATED
         assert spec_t2.meets_target_tier(n) is False
     assert spec_t2.attainable_tier(74) == EvidenceTier.STABILITY_CERTIFIED
     assert spec_t2.meets_target_tier(74) is True
 
-    # Tier-2 rejects unreachable explicit floor, accepts reachable relaxed epsilon floor
+    # Tier-3 rejects unreachable explicit floor, accepts reachable relaxed epsilon + margin floor
     with pytest.raises(ValidationError):
         _sample_campaign(
             target_evidence_tier=EvidenceTier.STABILITY_CERTIFIED,
@@ -622,12 +687,13 @@ def test_tier_thresholds_zero_dead_zone_across_n_10_15_20_29_30():
         )
     spec_t2_relaxed = _sample_campaign(
         target_evidence_tier=EvidenceTier.STABILITY_CERTIFIED,
+        equivalence_margin=0.10,
         epsilon_stability=0.10,
         min_confirm_sessions=30,
     )
     assert spec_t2_relaxed.meets_target_tier(30) is True
 
-    # Tier-2 with raised explicit min_confirm_sessions=100 stays consistent
+    # Tier-3 with raised explicit min_confirm_sessions=100 stays consistent
     spec_t2_high = _sample_campaign(
         target_evidence_tier=EvidenceTier.STABILITY_CERTIFIED, min_confirm_sessions=100
     )
@@ -638,6 +704,13 @@ def test_tier_thresholds_zero_dead_zone_across_n_10_15_20_29_30():
 
     # Standalone classifier & Clopper-Pearson helper validate inputs
     assert classify_attainable_tier(0) == EvidenceTier.CONTRACT_VERIFIED
+    assert classify_attainable_tier(15) == EvidenceTier.SMOKE_NO_REGRESSION
+    assert classify_attainable_tier(29, equivalence_margin=0.10) == (
+        EvidenceTier.CONFIRMATION_VALIDATED
+    )
+    assert classify_attainable_tier(59, equivalence_margin=0.05) == (
+        EvidenceTier.CONFIRMATION_VALIDATED
+    )
     with pytest.raises(ValueError):
         classify_attainable_tier(-1)
     with pytest.raises(ValueError):
@@ -646,6 +719,8 @@ def test_tier_thresholds_zero_dead_zone_across_n_10_15_20_29_30():
         classify_attainable_tier(20, tier1_min_sessions=10)
     with pytest.raises(ValueError):
         classify_attainable_tier(20, tier2_min_sessions=20)
+    with pytest.raises(ValueError):
+        classify_attainable_tier(20, equivalence_margin=1.0)
     with pytest.raises(ValueError):
         cert_min_n_zero_flip(0.5, 0.04)
     with pytest.raises(ValueError):
@@ -849,3 +924,95 @@ def test_holdout_lease_and_verdict_fail_closed_invariants():
 def test_agent_package_exports():
     for name in agent_pkg.__all__:
         assert hasattr(agent_pkg, name), f"Missing export {name}"
+
+
+def test_untested_decision_compact_rank_and_v22_historical_verdict_compatibility():
+    from pathlib import Path
+
+    import yaml
+
+    # 1. FactorDecision.UNTESTED ranks cleanly in RoundSummaryV1.compact()
+    factors = [
+        FactorSummary(
+            factor_id=f"f_insuff_{i:02d}",
+            decision=FactorDecision.INSUFFICIENT_EVIDENCE,
+            effect_delta=0.001,
+        )
+        for i in range(40)
+    ] + [
+        FactorSummary(
+            factor_id="f_untested_clause",
+            decision=FactorDecision.UNTESTED,
+            effect_delta=0.0,
+            n_targeted=0,
+        ),
+        FactorSummary(
+            factor_id="f_keep_clause",
+            decision=FactorDecision.KEEP,
+            effect_delta=0.2,
+        ),
+    ]
+    summary = _sample_summary(factors=factors)
+    raw = summary.to_bounded_json(max_bytes=1200)
+    parsed = json.loads(raw)
+    assert len(raw.encode("utf-8")) <= 1200
+    kept_ids = [f["factor_id"] for f in parsed["factors"]]
+    assert "f_keep_clause" in kept_ids
+    assert "f_untested_clause" in kept_ids
+
+    # 2. VerdictV1 NI invariants enforced when noninferiority_p_value is populated
+    with pytest.raises(ValidationError):
+        _sample_verdict(
+            evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
+            promotable=True,
+            noninferiority_p_value=0.18,
+            noninferiority_lower_bound=-0.09,
+            noninferiority_passed=False,
+        )
+    v_ni_ok = _sample_verdict(
+        evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
+        promotable=True,
+        noninferiority_p_value=0.03,
+        noninferiority_lower_bound=-0.04,
+        noninferiority_passed=True,
+        confirmation_se=0.012,
+    )
+    assert v_ni_ok.meets_min_tier(EvidenceTier.CONFIRMATION_VALIDATED) is True
+    tampered_ni = v_ni_ok.model_copy(update={"noninferiority_passed": False})
+    assert tampered_ni.meets_min_tier(EvidenceTier.CONFIRMATION_VALIDATED) is False
+    assert tampered_ni.meets_min_tier(EvidenceTier.SMOKE_NO_REGRESSION) is True
+
+    # SMOKE_NO_REGRESSION promotable verdict passes SMOKE but not CONFIRMATION_VALIDATED
+    v_smoke = _sample_verdict(
+        evidence_tier=EvidenceTier.SMOKE_NO_REGRESSION,
+        promotable=True,
+        n_confirm_sessions=15,
+        noninferiority_p_value=0.45,
+        noninferiority_lower_bound=-0.12,
+        noninferiority_passed=False,
+    )
+    assert v_smoke.meets_min_tier(EvidenceTier.CONTRACT_VERIFIED) is True
+    assert v_smoke.meets_min_tier(EvidenceTier.SMOKE_NO_REGRESSION) is True
+    assert v_smoke.meets_min_tier(EvidenceTier.CONFIRMATION_VALIDATED) is False
+
+    # 3. Historical v2.2 committed benchmark verdict.json & campaign.yaml load and match spec_sha256
+    repo_root = Path(__file__).resolve().parents[1]
+    v22_dir = (
+        repo_root
+        / "benchmarks"
+        / "real_agent_audit"
+        / "instructions"
+        / "artifacts"
+        / "dbt_core"
+        / "gemini_gemini_3_8_flash"
+    )
+    if (v22_dir / "verdict.json").is_file() and (v22_dir / "campaign.yaml").is_file():
+        v22_verdict = VerdictV1.model_validate_json(
+            (v22_dir / "verdict.json").read_text(encoding="utf-8")
+        )
+        v22_camp = CampaignSpecV1.model_validate(
+            yaml.safe_load((v22_dir / "campaign.yaml").read_text(encoding="utf-8"))
+        )
+        assert v22_verdict.noninferiority_p_value is None
+        assert v22_camp.spec_sha256() == v22_verdict.spec_sha256
+        assert v22_verdict.meets_min_tier(EvidenceTier.CONFIRMATION_VALIDATED) is True

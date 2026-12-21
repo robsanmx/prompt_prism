@@ -200,6 +200,8 @@ def test_cli_agent_full_5_command_e2e_workflow(tmp_path, capsys):
             str(repo / "screen.jsonl"),
             "--holdout",
             str(repo / "holdout.jsonl"),
+            "--equivalence-margin",
+            "0.10",
             "--out",
             str(camp_path),
         ],

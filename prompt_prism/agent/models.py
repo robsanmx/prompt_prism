@@ -46,6 +46,7 @@ class SurfaceType(StrEnum):
 
 class EvidenceTier(StrEnum):
     CONTRACT_VERIFIED = "contract-verified"
+    SMOKE_NO_REGRESSION = "smoke-no-regression"
     CONFIRMATION_VALIDATED = "confirmation-validated"
     STABILITY_CERTIFIED = "stability-certified"
 
@@ -53,6 +54,7 @@ class EvidenceTier(StrEnum):
     def rank(self) -> int:
         return (
             self.CONTRACT_VERIFIED,
+            self.SMOKE_NO_REGRESSION,
             self.CONFIRMATION_VALIDATED,
             self.STABILITY_CERTIFIED,
         ).index(self)
@@ -62,7 +64,19 @@ class FactorDecision(StrEnum):
     KEEP = "KEEP"
     REMOVE_HARMFUL = "REMOVE_HARMFUL"
     SAFE_TO_PRUNE = "SAFE_TO_PRUNE"
+    UNTESTED = "UNTESTED"
     INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
+
+
+def _min_bounded_items_for_margin(alpha: float, margin: float) -> int:
+    """Pure-stdlib exact zero-flip Gaffke floor ``ceil(log(alpha) / log(1 - margin))``."""
+    if not (math.isfinite(alpha) and 0.0 < alpha < 0.5):
+        raise ValueError(f"alpha must be finite in (0, 0.5), got {alpha!r}.")
+    if not (math.isfinite(margin) and 0.0 < margin < 1.0):
+        raise ValueError(
+            f"equivalence_margin must be finite in (0, 1), got {margin!r}."
+        )
+    return max(1, int(math.ceil(math.log(alpha) / math.log(1.0 - margin))))
 
 
 def cert_min_n_zero_flip(
@@ -86,6 +100,7 @@ def classify_attainable_tier(
     n_sessions: int,
     *,
     alpha: float = 0.05,
+    equivalence_margin: float = 0.05,
     epsilon_stability: float = 0.04,
     tier1_min_sessions: int = TIER1_MIN_SESSIONS,
     tier2_min_sessions: int = TIER2_MIN_SESSIONS,
@@ -101,15 +116,22 @@ def classify_attainable_tier(
         raise ValueError(
             f"tier2_min_sessions must be >= {TIER2_MIN_SESSIONS}, got {tier2_min_sessions!r}."
         )
+    smoke_floor = tier1_min_sessions
+    confirm_floor = max(
+        tier1_min_sessions,
+        _min_bounded_items_for_margin(alpha, equivalence_margin),
+    )
     tier2_floor = max(
         tier2_min_sessions,
-        tier1_min_sessions,
+        confirm_floor,
         cert_min_n_zero_flip(alpha, epsilon_stability, n_envs=n_envs),
     )
     if n_sessions >= tier2_floor:
         return EvidenceTier.STABILITY_CERTIFIED
-    if n_sessions >= tier1_min_sessions:
+    if n_sessions >= confirm_floor:
         return EvidenceTier.CONFIRMATION_VALIDATED
+    if n_sessions >= smoke_floor:
+        return EvidenceTier.SMOKE_NO_REGRESSION
     return EvidenceTier.CONTRACT_VERIFIED
 
 
@@ -266,6 +288,7 @@ class FactorSpec(BaseModel):
     frontmatter_key: str | None = None
     tool_name: str | None = None
     target_tags: list[str] = Field(default_factory=list)
+    active_slices: list[str] | None = None
     token_estimate: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
@@ -319,6 +342,11 @@ class CampaignSpecV1(_VersionedModel):
     confirm_repeats: int = Field(default=2, ge=2, le=5)
     max_holdout_reads: int = Field(default=1, ge=1)
     max_spend_usd: float = Field(default=50.0, gt=0.0, allow_inf_nan=False)
+    budget_bound: Literal["mid", "high"] = "mid"
+    min_targeted_items: int | None = Field(default=None, ge=1)
+    targeted_margin: float | None = Field(
+        default=None, gt=0.0, lt=1.0, allow_inf_nan=False
+    )
     max_workers: int = Field(default=4, ge=1)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -329,7 +357,8 @@ class CampaignSpecV1(_VersionedModel):
 
     @model_validator(mode="after")
     def _check_invariants(self) -> CampaignSpecV1:
-        seen, artifacts = set(), set(self.artifact_paths)
+        seen: set[str] = set()
+        artifacts = set(self.artifact_paths)
         for factor in self.factors:
             if factor.factor_id in seen:
                 raise ValueError(f"Duplicate factor_id {factor.factor_id!r}.")
@@ -338,40 +367,76 @@ class CampaignSpecV1(_VersionedModel):
                 raise ValueError(
                     f"Factor {factor.factor_id!r} references undeclared path {factor.file_path!r}."
                 )
-        floor = {
+        confirm_floor = max(
+            TIER1_MIN_SESSIONS,
+            _min_bounded_items_for_margin(self.alpha, self.equivalence_margin),
+        )
+        stab_floor = max(
+            TIER2_MIN_SESSIONS,
+            confirm_floor,
+            cert_min_n_zero_flip(self.alpha, self.epsilon_stability),
+        )
+        default_floor = {
             EvidenceTier.CONTRACT_VERIFIED: 0,
-            EvidenceTier.CONFIRMATION_VALIDATED: TIER1_MIN_SESSIONS,
-            EvidenceTier.STABILITY_CERTIFIED: max(
-                TIER2_MIN_SESSIONS,
-                cert_min_n_zero_flip(self.alpha, self.epsilon_stability),
-            ),
+            EvidenceTier.SMOKE_NO_REGRESSION: TIER1_MIN_SESSIONS,
+            EvidenceTier.CONFIRMATION_VALIDATED: confirm_floor,
+            EvidenceTier.STABILITY_CERTIFIED: stab_floor,
         }[self.target_evidence_tier]
+        # Allow explicitly serialized v2.2 min_confirm_sessions >= TIER1_MIN_SESSIONS on
+        # CONFIRMATION_VALIDATED so committed v2.2 campaign.yaml files load with unchanged
+        # spec_sha256, while attainable_tier()/meets_target_tier() enforce confirm_floor.
+        min_valid_floor = (
+            TIER1_MIN_SESSIONS
+            if self.target_evidence_tier == EvidenceTier.CONFIRMATION_VALIDATED
+            else default_floor
+        )
         if self.min_confirm_sessions is None:
-            self.min_confirm_sessions = floor
-        elif self.min_confirm_sessions < floor:
+            self.min_confirm_sessions = default_floor
+        elif self.min_confirm_sessions < min_valid_floor:
             raise ValueError(
-                f"{self.target_evidence_tier.value} requires min_confirm_sessions >= {floor}, got {self.min_confirm_sessions}."
+                f"{self.target_evidence_tier.value} requires min_confirm_sessions >= {min_valid_floor}, got {self.min_confirm_sessions}."
             )
         return self
 
     def attainable_tier(self, n_sessions: int) -> EvidenceTier:
-        t1 = (
+        smoke_floor = (
             max(TIER1_MIN_SESSIONS, self.min_confirm_sessions or TIER1_MIN_SESSIONS)
-            if self.target_evidence_tier == EvidenceTier.CONFIRMATION_VALIDATED
+            if self.target_evidence_tier == EvidenceTier.SMOKE_NO_REGRESSION
             else TIER1_MIN_SESSIONS
         )
-        t2 = (
-            max(TIER2_MIN_SESSIONS, self.min_confirm_sessions or TIER2_MIN_SESSIONS)
-            if self.target_evidence_tier == EvidenceTier.STABILITY_CERTIFIED
-            else TIER2_MIN_SESSIONS
+        base_confirm_floor = max(
+            smoke_floor,
+            _min_bounded_items_for_margin(self.alpha, self.equivalence_margin),
         )
-        return classify_attainable_tier(
+        confirm_floor = (
+            max(base_confirm_floor, self.min_confirm_sessions or base_confirm_floor)
+            if self.target_evidence_tier == EvidenceTier.CONFIRMATION_VALIDATED
+            else base_confirm_floor
+        )
+        stab_floor = (
+            max(
+                TIER2_MIN_SESSIONS,
+                confirm_floor,
+                self.min_confirm_sessions or TIER2_MIN_SESSIONS,
+            )
+            if self.target_evidence_tier == EvidenceTier.STABILITY_CERTIFIED
+            else max(TIER2_MIN_SESSIONS, confirm_floor)
+        )
+        tier = classify_attainable_tier(
             n_sessions,
             alpha=self.alpha,
+            equivalence_margin=self.equivalence_margin,
             epsilon_stability=self.epsilon_stability,
-            tier1_min_sessions=t1,
-            tier2_min_sessions=t2,
+            tier1_min_sessions=smoke_floor,
+            tier2_min_sessions=stab_floor,
         )
+        if tier == EvidenceTier.CONFIRMATION_VALIDATED and n_sessions < confirm_floor:
+            return (
+                EvidenceTier.SMOKE_NO_REGRESSION
+                if n_sessions >= smoke_floor
+                else EvidenceTier.CONTRACT_VERIFIED
+            )
+        return tier
 
     def meets_target_tier(self, n_sessions: int) -> bool:
         return (
@@ -383,7 +448,25 @@ class CampaignSpecV1(_VersionedModel):
         return canonical_json_sha256(self.decoding_config)
 
     def spec_sha256(self) -> str:
-        return self.canonical_sha256()
+        payload: dict[str, Any] = self.model_dump(mode="json")
+        # Omit additive v2.3.0 fields when equal to their v2.2-compatible defaults so
+        # committed v2.2 campaign.yaml/verdict.json pairs retain bit-identical digests,
+        # while any non-default v2.3.0 configuration is cryptographically bound.
+        if payload.get("budget_bound") == "mid":
+            payload.pop("budget_bound", None)
+        if payload.get("min_targeted_items") is None:
+            payload.pop("min_targeted_items", None)
+        if payload.get("targeted_margin") is None:
+            payload.pop("targeted_margin", None)
+        factors_raw = payload.get("factors")
+        if isinstance(factors_raw, list):
+            for factor_dict in factors_raw:
+                if (
+                    isinstance(factor_dict, dict)
+                    and factor_dict.get("active_slices") is None
+                ):
+                    factor_dict.pop("active_slices", None)
+        return canonical_json_sha256(payload)
 
 
 class CheckpointRecordV1(_VersionedModel):
@@ -534,7 +617,8 @@ class RoundSummaryV1(_VersionedModel):
                 FactorDecision.REMOVE_HARMFUL: 0,
                 FactorDecision.KEEP: 1,
                 FactorDecision.SAFE_TO_PRUNE: 2,
-                FactorDecision.INSUFFICIENT_EVIDENCE: 3,
+                FactorDecision.UNTESTED: 3,
+                FactorDecision.INSUFFICIENT_EVIDENCE: 4,
             }
             ordered = sorted(
                 out.factors,
@@ -630,6 +714,12 @@ class VerdictV1(_VersionedModel):
     selected_levels: BinaryLevels = Field(default_factory=dict)
     quality_delta: float | None = Field(default=None, allow_inf_nan=False)
     quality_ci95: tuple[float, float] | None = None
+    noninferiority_p_value: float | None = Field(
+        default=None, ge=0.0, le=1.0, allow_inf_nan=False
+    )
+    noninferiority_lower_bound: float | None = Field(default=None, allow_inf_nan=False)
+    noninferiority_passed: bool = False
+    confirmation_se: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     noise_floor_rms: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     token_delta: int = 0
     n_confirm_sessions: int = Field(default=0, ge=0)
@@ -674,12 +764,21 @@ class VerdictV1(_VersionedModel):
                 )
             min_n = {
                 EvidenceTier.CONTRACT_VERIFIED: 0,
+                EvidenceTier.SMOKE_NO_REGRESSION: TIER1_MIN_SESSIONS,
                 EvidenceTier.CONFIRMATION_VALIDATED: TIER1_MIN_SESSIONS,
                 EvidenceTier.STABILITY_CERTIFIED: TIER2_MIN_SESSIONS,
             }[self.evidence_tier]
             if self.n_confirm_sessions < min_n:
                 raise ValueError(
                     f"promotable {self.evidence_tier.value} verdict requires n_confirm_sessions >= {min_n}."
+                )
+            if (
+                self.evidence_tier.rank >= EvidenceTier.CONFIRMATION_VALIDATED.rank
+                and self.noninferiority_p_value is not None
+                and not self.noninferiority_passed
+            ):
+                raise ValueError(
+                    f"promotable {self.evidence_tier.value} verdict requires noninferiority_passed=True."
                 )
             if (
                 self.evidence_tier == EvidenceTier.STABILITY_CERTIFIED
@@ -696,6 +795,14 @@ class VerdictV1(_VersionedModel):
             and math.isfinite(self.quality_ci95[1])
             and self.quality_ci95[1] < 0.0
         )
+        ni_ok = (
+            True
+            if (
+                min_tier.rank < EvidenceTier.CONFIRMATION_VALIDATED.rank
+                or self.noninferiority_p_value is None
+            )
+            else bool(self.noninferiority_passed)
+        )
         cert_ok = (
             True
             if min_tier != EvidenceTier.STABILITY_CERTIFIED
@@ -707,6 +814,7 @@ class VerdictV1(_VersionedModel):
             and self.safety_regressions == 0
             and not self.failure_codes
             and not ci_negative
+            and ni_ok
             and cert_ok
             and self.evidence_tier.rank >= min_tier.rank
         )

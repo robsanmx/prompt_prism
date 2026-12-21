@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import importlib
 import json
 import math
 import sqlite3
+import sys
+import threading
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..core.llm import LLMClient, LLMResponse
-from ..core.retry import PERMANENT_HTTP_STATUS_CODES, call_with_retry
+from ..core.retry import RateLimitCoordinator, call_with_retry, is_retryable_response
 from ..runner.cache import ResponseCache
 from ..runner.client import LiteLLMClient
 from .errors import AgentHarnessError, ErrorCode
@@ -34,6 +38,7 @@ _CellSpec = tuple[
 ]
 
 DEFAULT_MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
+    # Gemini
     "gemini-3.8-flash": (0.75, 3.75),
     "gemini-3.7-flash": (0.75, 3.75),
     "gemini-3.6-flash": (0.75, 3.75),
@@ -46,16 +51,114 @@ DEFAULT_MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gemini-2.5-flash": (0.30, 2.50),
     "gemini-2.5-pro": (1.25, 10.00),
     "gemini-2.0-flash": (0.10, 0.40),
+    # Anthropic
+    "claude-haiku-4-5": (1.00, 5.00),
     "claude-haiku-4": (1.00, 5.00),
     "claude-3-5-haiku": (0.80, 4.00),
+    "claude-sonnet-4-5": (3.00, 15.00),
     "claude-sonnet-4": (3.00, 15.00),
     "claude-3-5-sonnet": (3.00, 15.00),
     "claude-opus-4": (15.00, 75.00),
+    # OpenAI
+    "gpt-4.1-nano": (0.10, 0.40),
+    "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4.1": (2.00, 8.00),
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4o": (2.50, 10.00),
+    "o4-mini": (1.10, 4.40),
 }
-FALLBACK_PRICING_PER_1M: tuple[float, float] = (3.00, 15.00)
+FALLBACK_PRICING_PER_1M: tuple[float, float] = (10.00, 40.00)
 TAIL_RETRY_MAX_FRACTION: float = 0.05
+
+
+class SpendTracker:
+    """Thread-safe cumulative USD spend tracker with shared cancellation across replay phases."""
+
+    def __init__(self, budget_usd: float) -> None:
+        if (
+            isinstance(budget_usd, bool)
+            or not isinstance(budget_usd, (int, float))
+            or not math.isfinite(float(budget_usd))
+            or float(budget_usd) <= 0.0
+        ):
+            raise ValueError(
+                f"budget_usd must be a finite number > 0, got {budget_usd!r}."
+            )
+        self.budget_usd: float = float(budget_usd)
+        self.cancel_event: threading.Event = threading.Event()
+        self._lock: threading.Lock = threading.Lock()
+        self._spent_usd: float = 0.0
+        self._charged_cells: int = 0
+
+    @property
+    def spent_usd(self) -> float:
+        with self._lock:
+            return round(self._spent_usd, 8)
+
+    @property
+    def remaining_usd(self) -> float:
+        with self._lock:
+            return max(0.0, self.budget_usd - self._spent_usd)
+
+    @property
+    def charged_cells(self) -> int:
+        with self._lock:
+            return self._charged_cells
+
+    @property
+    def exceeded(self) -> bool:
+        with self._lock:
+            return self._spent_usd >= self.budget_usd or self.cancel_event.is_set()
+
+    def check_remaining(self, required_usd: float = 0.0) -> None:
+        """Fail closed with ``COST_LIMIT_EXCEEDED`` if cumulative spend already exhausted the budget."""
+        req = (
+            float(required_usd)
+            if math.isfinite(float(required_usd)) and float(required_usd) > 0.0
+            else 0.0
+        )
+        with self._lock:
+            if (
+                self.cancel_event.is_set()
+                or self._spent_usd >= self.budget_usd
+                or (req > 0.0 and self._spent_usd + req > self.budget_usd)
+            ):
+                spent = round(self._spent_usd, 6)
+                rem = round(max(0.0, self.budget_usd - self._spent_usd), 6)
+                self.cancel_event.set()
+                raise AgentHarnessError.from_code(
+                    ErrorCode.COST_LIMIT_EXCEEDED,
+                    f"Cumulative replay spend ${spent:.4f} + required ${req:.4f} "
+                    f"exceeds budget_usd=${self.budget_usd:.4f} (remaining=${rem:.4f}).",
+                    {
+                        "spent_usd": spent,
+                        "required_usd": round(req, 6),
+                        "budget_usd": self.budget_usd,
+                        "remaining_usd": rem,
+                    },
+                )
+
+    def charge(self, delta_usd: float) -> float:
+        """Charge actual cell cost in USD and abort with ``COST_LIMIT_EXCEEDED`` once ``spent_usd >= budget_usd``."""
+        raw_cost = float(delta_usd)
+        cost = raw_cost if math.isfinite(raw_cost) and raw_cost > 0.0 else 0.0
+        with self._lock:
+            self._spent_usd += cost
+            self._charged_cells += 1
+            total = round(self._spent_usd, 8)
+            if self._spent_usd >= self.budget_usd:
+                self.cancel_event.set()
+                raise AgentHarnessError.from_code(
+                    ErrorCode.COST_LIMIT_EXCEEDED,
+                    f"Live cumulative replay spend ${total:.6f} reached or exceeded "
+                    f"budget_usd=${self.budget_usd:.6f}; aborting pending cells.",
+                    {
+                        "spent_usd": round(total, 6),
+                        "budget_usd": self.budget_usd,
+                        "charged_cells": self._charged_cells,
+                    },
+                )
+            return total
 
 
 def env_id_incumbent_triage() -> str:
@@ -210,7 +313,8 @@ def filter_eligible_checkpoints(
     """Symmetrically drop checkpoints referencing disabled/missing tools across all arms."""
     disabled = {str(t).strip() for t in (disabled_tools or ()) if str(t).strip()}
     norm_arms = _normalize_arms(arms) if arms is not None else []
-    eligible, dropped = [], []
+    eligible: list[CheckpointRecordV1] = []
+    dropped: list[str] = []
     for cp in checkpoints:
         hist_exp = _message_tool_names(cp.messages) | set(cp.expected_tools)
         if disabled and ((hist_exp | _schema_tool_names(cp.tools)) & disabled):
@@ -228,6 +332,50 @@ def filter_eligible_checkpoints(
     return eligible, dropped
 
 
+def _lookup_litellm_pricing(
+    model_id: str, *, allow_import: bool
+) -> tuple[float, float] | None:
+    """Query ``litellm.model_cost`` dynamically for ``(input_usd_per_1m, output_usd_per_1m)``."""
+    litellm_mod: Any = sys.modules.get("litellm")
+    if litellm_mod is None and allow_import:
+        try:
+            litellm_mod = importlib.import_module("litellm")
+        except Exception:
+            return None
+    if litellm_mod is None:
+        return None
+    model_cost = getattr(litellm_mod, "model_cost", None)
+    if not isinstance(model_cost, Mapping):
+        return None
+
+    raw = model_id.strip()
+    lowered = raw.lower()
+    tail_raw = raw.split("/")[-1]
+    tail_lower = lowered.split("/")[-1]
+    candidates = list(dict.fromkeys([raw, lowered, tail_raw, tail_lower]))
+    for key in candidates:
+        entry = model_cost.get(key)
+        if not isinstance(entry, Mapping):
+            continue
+        in_per_tok = entry.get("input_cost_per_token")
+        out_per_tok = entry.get("output_cost_per_token")
+        if (
+            not isinstance(in_per_tok, bool)
+            and not isinstance(out_per_tok, bool)
+            and isinstance(in_per_tok, (int, float))
+            and isinstance(out_per_tok, (int, float))
+            and math.isfinite(float(in_per_tok))
+            and math.isfinite(float(out_per_tok))
+            and float(in_per_tok) >= 0.0
+            and float(out_per_tok) >= 0.0
+        ):
+            return (
+                round(float(in_per_tok) * 1_000_000.0, 6),
+                round(float(out_per_tok) * 1_000_000.0, 6),
+            )
+    return None
+
+
 def _resolve_pricing(
     model_id: str, pricing_override: tuple[float, float] | None = None
 ) -> tuple[float, float]:
@@ -243,11 +391,72 @@ def _resolve_pricing(
                 f"pricing_override must contain non-negative finite floats, got {pricing_override!r}."
             )
         return in_r, out_r
+
+    # 1. If litellm is already loaded (or monkeypatched in tests), consult litellm.model_cost first.
+    loaded_rate = _lookup_litellm_pricing(model_id, allow_import=False)
+    if loaded_rate is not None:
+        return loaded_rate
+
+    # 2. Fast zero-import table lookup for current Gemini / Anthropic / OpenAI models.
     norm = model_id.strip().lower().split("/")[-1]
     for prefix in sorted(DEFAULT_MODEL_PRICING_PER_1M, key=len, reverse=True):
         if norm.startswith(prefix) or prefix in norm:
             return DEFAULT_MODEL_PRICING_PER_1M[prefix]
+
+    # 3. Lazy import litellm for unlisted models before falling back conservatively.
+    dynamic_rate = _lookup_litellm_pricing(model_id, allow_import=True)
+    if dynamic_rate is not None:
+        return dynamic_rate
+
+    warnings.warn(
+        f"No pricing entry found for model {model_id!r} in litellm.model_cost or "
+        f"DEFAULT_MODEL_PRICING_PER_1M; falling back to conservative "
+        f"FALLBACK_PRICING_PER_1M={FALLBACK_PRICING_PER_1M} USD/1M tokens. "
+        "Pass pricing_override=(input_per_1m, output_per_1m) to customize.",
+        UserWarning,
+        stacklevel=2,
+    )
     return FALLBACK_PRICING_PER_1M
+
+
+def _compute_cell_cost_usd(
+    resp: LLMResponse,
+    model_id: str,
+    in_rate: float,
+    out_rate: float,
+    *,
+    pricing_override: tuple[float, float] | None = None,
+) -> float:
+    """Compute actual single-cell USD cost via ``litellm.completion_cost`` or resolved token rates."""
+    if pricing_override is None and resp.raw is not None:
+        litellm_mod: Any = sys.modules.get("litellm")
+        if litellm_mod is None:
+            try:
+                litellm_mod = importlib.import_module("litellm")
+            except Exception:
+                litellm_mod = None
+        completion_cost_fn = (
+            getattr(litellm_mod, "completion_cost", None)
+            if litellm_mod is not None
+            else None
+        )
+        if callable(completion_cost_fn):
+            try:
+                raw_cost = completion_cost_fn(
+                    completion_response=resp.raw, model=model_id
+                )
+                if (
+                    not isinstance(raw_cost, bool)
+                    and isinstance(raw_cost, (int, float))
+                    and math.isfinite(float(raw_cost))
+                    and float(raw_cost) >= 0.0
+                ):
+                    return float(raw_cost)
+            except Exception:
+                pass
+    prompt_tokens = int(resp.token_usage.get("prompt_tokens", 0) or 0)
+    completion_tokens = int(resp.token_usage.get("completion_tokens", 0) or 0)
+    return (prompt_tokens * in_rate + completion_tokens * out_rate) / 1_000_000.0
 
 
 def _read_repo_file_safe(repo_root: Path, rel_path: str) -> tuple[str, str]:
@@ -284,8 +493,6 @@ def make_default_payload_builder(
             ErrorCode.INVALID_SCHEMA,
             "repo_root is required when arm_payload_builder is not supplied.",
         )
-    import sys
-
     from .workspace import (  # Lazy decouple from Task 5
         build_arm_payload,
         splice_campaign,
@@ -361,9 +568,20 @@ def _estimate_from_specs(
     max_spend_usd: float | None,
     pricing_override: tuple[float, float] | None,
     enforce_budget: bool,
+    spend_tracker: SpendTracker | None = None,
 ) -> CostEstimate:
     in_rate, out_rate = _resolve_pricing(campaign.model_id, pricing_override)
-    budget = float(campaign.max_spend_usd if max_spend_usd is None else max_spend_usd)
+    base_budget = float(
+        campaign.max_spend_usd if max_spend_usd is None else max_spend_usd
+    )
+    if spend_tracker is not None:
+        if enforce_budget and spend_tracker.exceeded:
+            spend_tracker.check_remaining(0.0)
+        rem = spend_tracker.remaining_usd
+        effective_budget = min(base_budget, rem) if max_spend_usd is not None else rem
+    else:
+        effective_budget = base_budget
+    est_budget_field = effective_budget if effective_budget > 0.0 else 1e-9
     max_out = int(
         campaign.decoding_config.get("max_tokens")
         or campaign.decoding_config.get("max_output_tokens")
@@ -392,6 +610,13 @@ def _estimate_from_specs(
     est_low = (est_in * in_rate + uncached * min(max_out, 64) * out_rate) / 1_000_000.0
     est_mid = (est_in * in_rate + out_mid * out_rate) / 1_000_000.0
     est_high = (est_in * in_rate + uncached * max_out * out_rate) / 1_000_000.0
+    budget_bound = getattr(campaign, "budget_bound", "mid")
+    gated_usd = est_high if budget_bound == "high" else est_mid
+    within_budget = (
+        gated_usd <= effective_budget
+        if uncached > 0
+        else (spend_tracker is None or not spend_tracker.exceeded)
+    )
     estimate = CostEstimate(
         model_id=campaign.model_id,
         total_cells=len(specs),
@@ -402,14 +627,21 @@ def _estimate_from_specs(
         est_usd_low=round(est_low, 6),
         est_usd=round(est_mid, 6),
         est_usd_high=round(est_high, 6),
-        max_spend_usd=budget,
-        within_budget=est_mid <= budget,
+        max_spend_usd=est_budget_field,
+        within_budget=within_budget,
     )
     if enforce_budget and not estimate.within_budget:
+        bound_label = "est_usd_high" if budget_bound == "high" else "est_usd"
         raise AgentHarnessError.from_code(
             ErrorCode.COST_LIMIT_EXCEEDED,
-            f"Estimated replay cost ${estimate.est_usd:.4f} exceeds max_spend_usd=${budget:.4f}.",
-            estimate.model_dump(mode="json"),
+            f"Estimated replay cost ({bound_label}=${gated_usd:.4f}) exceeds remaining "
+            f"max_spend_usd=${effective_budget:.4f}.",
+            {
+                **estimate.model_dump(mode="json"),
+                "budget_bound": budget_bound,
+                "gated_usd": round(gated_usd, 6),
+                "effective_budget_usd": round(effective_budget, 6),
+            },
         )
     return estimate
 
@@ -428,6 +660,7 @@ def estimate_run_cost(
     max_spend_usd: float | None = None,
     pricing_override: tuple[float, float] | None = None,
     enforce_budget: bool = False,
+    spend_tracker: SpendTracker | None = None,
 ) -> CostEstimate:
     """Probe WAL ``ResponseCache`` read-only and compute cache-aware USD cost bounds."""
     builder = arm_payload_builder or make_default_payload_builder(campaign, repo_root)
@@ -442,6 +675,7 @@ def estimate_run_cost(
             max_spend_usd=max_spend_usd,
             pricing_override=pricing_override,
             enforce_budget=enforce_budget,
+            spend_tracker=spend_tracker,
         )
 
 
@@ -456,6 +690,7 @@ def _invoke_cell(
     retry_base_delay: float,
     retry_max_delay: float,
     retry_jitter: bool,
+    rate_limiter: RateLimitCoordinator | None = None,
 ) -> LLMResponse:
     kw = dict(decoding_config)
     if tools is not None:
@@ -471,12 +706,6 @@ def _invoke_cell(
             else LLMResponse(content="" if resp is None else str(resp), raw=resp)
         )
 
-    def _retryable(resp: LLMResponse) -> bool:
-        status = resp.metadata.get("status_code")
-        return bool(resp.error) and not (
-            isinstance(status, int) and status in PERMANENT_HTTP_STATUS_CODES
-        )
-
     try:
         return call_with_retry(
             _once,
@@ -484,7 +713,8 @@ def _invoke_cell(
             base_delay=retry_base_delay,
             max_delay=retry_max_delay,
             jitter=retry_jitter,
-            retry_if_result=_retryable,
+            retry_if_result=is_retryable_response,
+            rate_limiter=rate_limiter,
         )
     except (ImportError, AgentHarnessError):
         raise
@@ -510,6 +740,8 @@ def _exec_pool(
     specs: Sequence[_CellSpec],
     workers: int,
     fn: Callable[[_CellSpec], ReplayCellResult],
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> list[ReplayCellResult]:
     if workers == 1:
         return [fn(spec) for spec in specs]
@@ -520,6 +752,8 @@ def _exec_pool(
             for fut in concurrent.futures.as_completed(futs):
                 results[futs[fut]] = fut.result()
         except BaseException:
+            if cancel_event is not None:
+                cancel_event.set()
             for p in futs:
                 p.cancel()
             raise
@@ -549,6 +783,8 @@ def run_replay_matrix(
     retry_jitter: bool = True,
     tail_retry_max_fraction: float = TAIL_RETRY_MAX_FRACTION,
     on_cell_complete: Callable[[ReplayCellResult], None] | None = None,
+    rate_limiter: RateLimitCoordinator | None = None,
+    spend_tracker: SpendTracker | None = None,
 ) -> ReplayRunResult:
     """Execute a balanced Mode-A replay grid with WAL crash-resume, cost gate, and bounded tail retry."""
     norm_arms = _normalize_arms(arms)
@@ -569,11 +805,25 @@ def run_replay_matrix(
             max_spend_usd=max_spend_usd,
             pricing_override=pricing_override,
             enforce_budget=enforce_cost_gate,
+            spend_tracker=spend_tracker,
         )
         if not specs:
             return ReplayRunResult(
                 cost_estimate=estimate, dropped_checkpoint_ids=dropped
             )
+
+        in_rate, out_rate = _resolve_pricing(campaign.model_id, pricing_override)
+        eff_budget = float(
+            campaign.max_spend_usd if max_spend_usd is None else max_spend_usd
+        )
+        eff_tracker: SpendTracker | None = (
+            spend_tracker
+            if spend_tracker is not None
+            else (SpendTracker(eff_budget) if enforce_cost_gate else None)
+        )
+        callback_lock = threading.Lock()
+        cost_by_cell: dict[int, float] = {}
+        cost_lock = threading.Lock()
 
         eff_client = client
         if eff_client is None and estimate.uncached_cells > 0:
@@ -591,7 +841,7 @@ def run_replay_matrix(
         def _exec_cell(
             spec: _CellSpec, *, force_live: bool = False
         ) -> ReplayCellResult:
-            _, arm, cp, r_idx, msgs, tools, params = spec
+            idx, arm, cp, r_idx, msgs, tools, params = spec
             hit = (
                 None
                 if (force_live or eff_cache is None)
@@ -606,9 +856,12 @@ def run_replay_matrix(
                     ),
                 )
             )
+            cell_cost = 0.0
             if hit is not None:
                 resp, cached = hit, True
             else:
+                if eff_tracker is not None and eff_tracker.cancel_event.is_set():
+                    eff_tracker.check_remaining(0.0)
                 assert eff_client is not None
                 resp = _invoke_cell(
                     eff_client,
@@ -620,6 +873,7 @@ def run_replay_matrix(
                     retry_base_delay=retry_base_delay,
                     retry_max_delay=retry_max_delay,
                     retry_jitter=retry_jitter,
+                    rate_limiter=rate_limiter,
                 )
                 if not resp.error and eff_cache is not None:
                     _cache_io(
@@ -634,6 +888,16 @@ def run_replay_matrix(
                         ),
                     )
                 cached = False
+                cell_cost = _compute_cell_cost_usd(
+                    resp,
+                    campaign.model_id,
+                    in_rate,
+                    out_rate,
+                    pricing_override=pricing_override,
+                )
+                with cost_lock:
+                    cost_by_cell[idx] = cost_by_cell.get(idx, 0.0) + cell_cost
+
             res = ReplayCellResult(
                 arm_id=arm.arm_id,
                 checkpoint_id=cp.checkpoint_id,
@@ -646,13 +910,21 @@ def run_replay_matrix(
                 error=resp.error,
             )
             if on_cell_complete is not None:
-                on_cell_complete(res)
+                with callback_lock:
+                    on_cell_complete(res)
+            if not cached and eff_tracker is not None:
+                eff_tracker.charge(cell_cost)
             return res
 
         workers = max(
             1, int(campaign.max_workers if max_workers is None else max_workers)
         )
-        final_cells = _exec_pool(specs, workers, _exec_cell)
+        final_cells = _exec_pool(
+            specs,
+            workers,
+            _exec_cell,
+            cancel_event=eff_tracker.cancel_event if eff_tracker is not None else None,
+        )
         failed_idx = [i for i, r in enumerate(final_cells) if r.error is not None]
         tail_retried = 0
         if failed_idx:
@@ -673,17 +945,8 @@ def run_replay_matrix(
                     f"Replay matrix still has {len(still)}/{len(final_cells)} failed cell(s) after tail retry; grid must stay 100% balanced.",
                 )
 
-        in_rate, out_rate = _resolve_pricing(campaign.model_id, pricing_override)
         cached_count = sum(1 for c in final_cells if c.cached)
-        actual_usd = sum(
-            (
-                c.response.token_usage.get("prompt_tokens", 0) * in_rate
-                + c.response.token_usage.get("completion_tokens", 0) * out_rate
-            )
-            / 1_000_000.0
-            for c in final_cells
-            if not c.cached
-        )
+        actual_usd = sum(cost_by_cell.values())
         return ReplayRunResult(
             cells=final_cells,
             cost_estimate=estimate,
@@ -708,6 +971,7 @@ __all__ = [
     "DEFAULT_MODEL_PRICING_PER_1M",
     "FALLBACK_PRICING_PER_1M",
     "TAIL_RETRY_MAX_FRACTION",
+    "SpendTracker",
     "env_id_incumbent_triage",
     "env_id_screen_control",
     "env_id_holdout",

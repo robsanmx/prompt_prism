@@ -13,8 +13,12 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 from scipy import stats as scipy_stats
 
+from ..analysis._bounded_bounds import gaffke_p_upper, gaffke_ucb
 from ..analysis.diagnostics import (
     CalibratedAttributionAudit,
+    CalibratedFactorDiagnostic,
+    NoiseFloorSummary,
+    _benjamini_hochberg,
     run_calibrated_attribution_audit,
 )
 from ..core.factors import Factor
@@ -30,6 +34,8 @@ from ..design.recommender import recommend_design
 from .errors import AgentHarnessError, ErrorCode
 from .models import (
     MAX_ROUND_SUMMARY_BYTES,
+    TIER1_MIN_SESSIONS,
+    TIER2_MIN_SESSIONS,
     CampaignSpecV1,
     CheckpointRecordV1,
     EvidenceTier,
@@ -42,6 +48,7 @@ from .models import (
     SurfaceType,
     VerdictV1,
     canonical_partition_sha256,
+    cert_min_n_zero_flip,
 )
 from .runner import ReplayArm, ReplayCellResult
 
@@ -64,6 +71,7 @@ class ScreeningAttributionResult(BaseModel):
     factor_decisions: dict[str, FactorDecision] = Field(default_factory=dict)
     synthesized_levels: dict[str, int] = Field(default_factory=dict)
     expected_additive_delta: float = 0.0
+    expected_additive_se: float = 0.0
     noise_floor_rms: float = 0.0
     n_sessions: int = 0
     n_runs: int = 0
@@ -76,6 +84,10 @@ class VertexCheckResult(BaseModel):
     vertex_delta: float = 0.0
     expected_additive_delta: float = 0.0
     additive_discrepancy: float = 0.0
+    vertex_se: float | None = None
+    vertex_ci95: tuple[float, float] | None = None
+    discrepancy_se: float | None = None
+    vertex_p_value: float | None = None
     safety_regressions: int = Field(default=0, ge=0)
     paired_repairs: int = Field(default=0, ge=0)
     paired_regressions: int = Field(default=0, ge=0)
@@ -133,7 +145,9 @@ def enforce_session_independence(
 ) -> tuple[list[CheckpointRecordV1], list[str]]:
     """Enforce ``<= 1`` checkpoint per ``(session_id, slice_id)`` (fail-closed if ``strict=True``)."""
     seen: set[tuple[str, str]] = set()
-    kept, dropped, dup_keys = [], [], []
+    kept: list[CheckpointRecordV1] = []
+    dropped: list[str] = []
+    dup_keys: list[tuple[str, str]] = []
     for cp in checkpoints:
         key = (cp.session_id, cp.slice_id)
         if key in seen:
@@ -258,17 +272,156 @@ def triage_incumbent_flakiness(
     )
 
 
+def build_agent_coverage_map(
+    campaign: CampaignSpecV1,
+    checkpoints: Sequence[CheckpointRecordV1],
+) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str]]:
+    """Deterministically map factors to targeted and active-slice session IDs.
+
+    Returns ``(targeted_sessions_by_factor, active_sessions_by_factor, baseline_sessions)``.
+    """
+    all_sessions: set[str] = {cp.session_id for cp in checkpoints}
+    available_slices: set[str] = {cp.slice_id for cp in checkpoints}
+    has_l1_l2 = (
+        campaign.surface_type == SurfaceType.SKILL_MD
+        and "L1_routing" in available_slices
+        and "L2_execution" in available_slices
+    )
+
+    targeted_by_factor: dict[str, set[str]] = {}
+    active_by_factor: dict[str, set[str]] = {}
+
+    for factor in campaign.factors:
+        if factor.active_slices is not None:
+            allowed_slices = set(factor.active_slices)
+            active_sessions = {
+                cp.session_id for cp in checkpoints if cp.slice_id in allowed_slices
+            }
+        elif has_l1_l2:
+            target_slice = (
+                "L1_routing" if factor.frontmatter_key is not None else "L2_execution"
+            )
+            active_sessions = {
+                cp.session_id for cp in checkpoints if cp.slice_id == target_slice
+            }
+        else:
+            active_sessions = set(all_sessions)
+        active_by_factor[factor.factor_id] = active_sessions
+
+        target_tag_set = set(factor.target_tags)
+        targeted_sessions: set[str] = set()
+        for cp in checkpoints:
+            cp_tags = set(cp.surface_tags)
+            matched = (
+                factor.factor_id in cp_tags
+                or bool(target_tag_set & (cp_tags | {cp.slice_id}))
+                or (
+                    campaign.surface_type == SurfaceType.MCP_TOOLS
+                    and factor.tool_name is not None
+                    and (
+                        factor.tool_name
+                        in (
+                            *cp.expected_tools,
+                            *cp.allowed_tools,
+                            *cp.forbidden_tools,
+                        )
+                        or f"tool:{factor.tool_name}" in cp_tags
+                    )
+                )
+            )
+            if matched and cp.session_id in active_sessions:
+                targeted_sessions.add(cp.session_id)
+        targeted_by_factor[factor.factor_id] = targeted_sessions
+
+    all_targeted: set[str] = (
+        set().union(*targeted_by_factor.values()) if targeted_by_factor else set()
+    )
+    baseline_sessions: set[str] = all_sessions - all_targeted
+    return targeted_by_factor, active_by_factor, baseline_sessions
+
+
+def _recompute_merged_verdict(
+    diag: CalibratedFactorDiagnostic,
+    *,
+    n_eff_f: int,
+    q_bh: float,
+    q_bh_flip: float | None,
+    q_bh_t: float | None,
+    q_bh_t_flip: float | None,
+    alpha: float,
+    has_coverage: bool,
+    min_targeted_items: int,
+    small_n_threshold: int = 100,
+) -> str:
+    """Recompute pruning verdict after unified cross-slice Benjamini-Hochberg adjustment."""
+    oriented = float(diag.oriented_effect)
+    n_t = diag.n_targeted
+    oriented_t = diag.oriented_effect_targeted
+    p_ni_t = diag.p_noninferiority_targeted
+    stab_verdict = diag.stability_verdict
+
+    use_flip_f = n_eff_f < small_n_threshold and q_bh_flip is not None
+    f_sig = (
+        (max(q_bh, q_bh_flip) < alpha)
+        if (use_flip_f and q_bh_flip is not None)
+        else (q_bh < alpha)
+    )
+    f_helps = f_sig and oriented > 0.0
+    f_hurts = f_sig and oriented < 0.0
+
+    use_flip_t = n_t is not None and n_t < small_n_threshold and q_bh_t_flip is not None
+    t_sig = q_bh_t is not None and (
+        (max(q_bh_t, q_bh_t_flip) < alpha)
+        if (use_flip_t and q_bh_t_flip is not None)
+        else (q_bh_t < alpha)
+    )
+    t_helps = t_sig and oriented_t is not None and oriented_t > 0.0
+    t_hurts = t_sig and oriented_t is not None and oriented_t < 0.0
+
+    if f_helps and t_hurts:
+        return "CONFLICT_REVIEW"
+    if f_helps:
+        return "KEEP"
+    if f_hurts and has_coverage and (n_t is None or n_t < min_targeted_items):
+        return "CONFLICT_REVIEW"
+    if f_hurts and t_helps:
+        return "CONFLICT_REVIEW"
+    if f_hurts and stab_verdict == "STABILIZING":
+        return "CONFLICT_REVIEW"
+    if f_hurts and has_coverage and not t_hurts and (p_ni_t is None or p_ni_t >= alpha):
+        return "CONFLICT_REVIEW"
+    if f_hurts:
+        return "REMOVE_HARMFUL"
+    if has_coverage and (n_t is None or n_t == 0):
+        return "UNTESTED"
+    if has_coverage and n_t is not None and n_t < min_targeted_items:
+        return "INCONCLUSIVE_NEED_MORE_ITEMS"
+    if t_helps:
+        return "KEEP_TARGETED"
+    if t_hurts and stab_verdict == "STABILIZING":
+        return "CONFLICT_REVIEW"
+    if t_hurts:
+        return "REMOVE_HARMFUL"
+    if stab_verdict == "STABILIZING":
+        return "KEEP"
+    if diag.tost_p_value < alpha and (
+        not has_coverage or (p_ni_t is not None and p_ni_t < alpha)
+    ):
+        return "SAFE_TO_PRUNE"
+    return "INCONCLUSIVE_NEED_MORE_ITEMS"
+
+
 def run_screening_attribution(
     campaign: CampaignSpecV1,
     cells: Sequence[ReplayCellResult],
     checkpoints: Sequence[CheckpointRecordV1],
     *,
     cell_scorer: CellScorer | None = None,
-    n_sign_flip: int = 500,
+    n_sign_flip: int = 2000,
     seed: int = 42,
     strict_independence: bool = False,
 ) -> ScreeningAttributionResult:
-    """Wrap ``run_calibrated_attribution_audit`` over native ``{0, 1}`` screening cells (all items kept)."""
+    """Wrap ``run_calibrated_attribution_audit`` over native ``{0, 1}`` screening cells with slice & coverage gating."""
     dedup_cps, _ = enforce_session_independence(checkpoints, strict=strict_independence)
     cp_by_id = {cp.checkpoint_id: cp for cp in dedup_cps}
     ev = None if cell_scorer is not None else _build_default_evaluator(campaign.scoring)
@@ -283,6 +436,8 @@ def run_screening_attribution(
         )
         row: dict[str, Any] = {
             "session_id": cell.session_id,
+            "checkpoint_id": cp.checkpoint_id,
+            "slice_id": cp.slice_id,
             "arm_id": cell.arm_id,
             target_col: sc,
             "_safety_ok": 1.0 if safe else 0.0,
@@ -292,37 +447,353 @@ def run_screening_attribution(
         rows.append(row)
 
     df = pd.DataFrame(rows)
-    tok_costs = {
+    tok_costs: dict[str, int] = {
         f.factor_id: int(f.token_estimate)
         for f in campaign.factors
         if f.token_estimate is not None
     }
-    audit = run_calibrated_attribution_audit(
-        data=df,
-        factor_cols=factor_ids,
-        target_col=target_col,
-        sample_col="session_id",
-        alpha=campaign.alpha,
-        maximize=True,
-        equivalence_margin=campaign.equivalence_margin,
-        token_costs=tok_costs or None,
-        n_sign_flip=n_sign_flip,
-        seed=seed,
-        bounded_unit_interval=True,
-        model_id=campaign.model_id,
+
+    targeted_map, active_map, _baseline_sessions = build_agent_coverage_map(
+        campaign, dedup_cps
+    )
+    available_slices: set[str] = {cp.slice_id for cp in dedup_cps}
+    has_l1_l2 = (
+        campaign.surface_type == SurfaceType.SKILL_MD
+        and "L1_routing" in available_slices
+        and "L2_execution" in available_slices
+    )
+    active_cp_ids_by_factor: dict[str, set[str]] = {}
+    for f in campaign.factors:
+        if f.active_slices is not None:
+            allowed_slices = set(f.active_slices)
+            active_cp_ids_by_factor[f.factor_id] = {
+                cp.checkpoint_id for cp in dedup_cps if cp.slice_id in allowed_slices
+            }
+        elif has_l1_l2:
+            target_slice = (
+                "L1_routing" if f.frontmatter_key is not None else "L2_execution"
+            )
+            active_cp_ids_by_factor[f.factor_id] = {
+                cp.checkpoint_id for cp in dedup_cps if cp.slice_id == target_slice
+            }
+        else:
+            active_cp_ids_by_factor[f.factor_id] = {
+                cp.checkpoint_id for cp in dedup_cps
+            }
+
+    has_tag_metadata = any(
+        bool(f.target_tags) or f.tool_name is not None for f in campaign.factors
+    ) or any(bool(cp.surface_tags) for cp in dedup_cps)
+    has_any_targeted_hit = any(bool(sids) for sids in targeted_map.values())
+    explicit_cov_cfg = (
+        campaign.min_targeted_items is not None or campaign.targeted_margin is not None
+    )
+    use_coverage = bool((has_tag_metadata and has_any_targeted_hit) or explicit_cov_cfg)
+    eff_min_targeted = (
+        int(campaign.min_targeted_items)
+        if campaign.min_targeted_items is not None
+        else 40
     )
 
-    diag_by_id = {d.factor_id: d for d in audit.factors}
+    # Group factors by identical active checkpoint sets so L1_routing frontmatter factors
+    # and L2_execution body factors are audited strictly on their active injection slices.
+    slice_groups: dict[frozenset[str], list[FactorSpec]] = {}
+    for f in campaign.factors:
+        key = frozenset(active_cp_ids_by_factor[f.factor_id])
+        slice_groups.setdefault(key, []).append(f)
+
+    def _run_group_audit(
+        group_cp_ids: frozenset[str],
+        group_factors: Sequence[FactorSpec],
+    ) -> tuple[
+        CalibratedAttributionAudit | None, dict[str, CalibratedFactorDiagnostic], int
+    ]:
+        g_fids = [gf.factor_id for gf in group_factors]
+        df_g = df[df["checkpoint_id"].isin(group_cp_ids)] if not df.empty else df
+        if df_g.empty or int(df_g["session_id"].nunique()) < 1:
+            empty_diags = {
+                gf.factor_id: CalibratedFactorDiagnostic(
+                    factor_id=gf.factor_id,
+                    mean_level_0=0.0,
+                    mean_level_1=0.0,
+                    effect_delta=0.0,
+                    oriented_effect=0.0,
+                    se_item_clustered=0.0,
+                    t_statistic=0.0,
+                    p_value_clustered=1.0,
+                    q_value_bh=1.0,
+                    ci95_low=0.0,
+                    ci95_high=0.0,
+                    tost_p_value=1.0,
+                    pruning_verdict="UNTESTED",
+                    token_cost=tok_costs.get(gf.factor_id),
+                    n_targeted=0 if use_coverage else None,
+                    coverage_source="human" if use_coverage else "none",
+                )
+                for gf in group_factors
+            }
+            return None, empty_diags, 0
+
+        g_cov = {fid: targeted_map[fid] for fid in g_fids} if use_coverage else None
+        g_toks = {fid: tok_costs[fid] for fid in g_fids if fid in tok_costs}
+        g_audit = run_calibrated_attribution_audit(
+            data=df_g,
+            factor_cols=g_fids,
+            target_col=target_col,
+            sample_col="session_id",
+            alpha=campaign.alpha,
+            maximize=True,
+            equivalence_margin=campaign.equivalence_margin,
+            token_costs=g_toks or None,
+            n_sign_flip=n_sign_flip,
+            seed=seed,
+            coverage=g_cov,
+            min_targeted_items=eff_min_targeted,
+            targeted_margin=campaign.targeted_margin,
+            coverage_source="human" if use_coverage else None,
+            overlap_policy="warn",
+            bounded_unit_interval=True,
+            model_id=campaign.model_id,
+        )
+        return (
+            g_audit,
+            {d.factor_id: d for d in g_audit.factors},
+            int(g_audit.n_items),
+        )
+
+    if len(slice_groups) == 1:
+        only_cp_ids, only_factors = next(iter(slice_groups.items()))
+        single_audit, diag_by_id, _ = _run_group_audit(only_cp_ids, only_factors)
+        if single_audit is None:
+            empty_nf = NoiseFloorSummary(
+                n_items=0,
+                rms_observed=0.0,
+                rms_item_noise=0.0,
+                rms_signal_corrected=0.0,
+                noise_variance_share_pct=0.0,
+                small_sample_warning=True,
+            )
+            audit = CalibratedAttributionAudit(
+                target_metric=target_col,
+                maximize=True,
+                alpha=campaign.alpha,
+                equivalence_margin=campaign.equivalence_margin,
+                targeted_margin=(
+                    campaign.targeted_margin
+                    if campaign.targeted_margin is not None
+                    else (
+                        max(2.0 * campaign.equivalence_margin, 0.08)
+                        if use_coverage
+                        else None
+                    )
+                ),
+                min_targeted_items=eff_min_targeted if use_coverage else None,
+                n_items=0,
+                n_runs=0,
+                noise_floor=empty_nf,
+                factors=[diag_by_id[fid] for fid in factor_ids],
+                coverage_source="human" if use_coverage else "none",
+                model_id=campaign.model_id,
+                warnings=["No active screening sessions matched factor active_slices."],
+            )
+        else:
+            audit = single_audit
+    else:
+        group_audits: list[CalibratedAttributionAudit] = []
+        raw_diag_by_id: dict[str, CalibratedFactorDiagnostic] = {}
+        n_eff_by_fid: dict[str, int] = {}
+        merged_warnings: list[str] = []
+        for g_cp_ids, g_factors in slice_groups.items():
+            g_audit, g_diags, g_n_items = _run_group_audit(g_cp_ids, g_factors)
+            if g_audit is not None:
+                group_audits.append(g_audit)
+                for w in g_audit.warnings:
+                    if w not in merged_warnings:
+                        merged_warnings.append(w)
+            else:
+                w_empty = (
+                    f"No active screening sessions matched active_slices for factor(s) "
+                    f"{[gf.factor_id for gf in g_factors]}; marked UNTESTED."
+                )
+                if w_empty not in merged_warnings:
+                    merged_warnings.append(w_empty)
+            for gf in g_factors:
+                raw_diag_by_id[gf.factor_id] = g_diags[gf.factor_id]
+                n_eff_by_fid[gf.factor_id] = g_n_items
+
+        ordered_raw = [raw_diag_by_id[fid] for fid in factor_ids]
+        unified_q = _benjamini_hochberg([d.p_value_clustered for d in ordered_raw])
+
+        unified_q_flip: list[float | None] = [None for _ in ordered_raw]
+        flip_idx = [
+            i for i, d in enumerate(ordered_raw) if d.p_value_sign_flip is not None
+        ]
+        if flip_idx:
+            bh_flip = _benjamini_hochberg(
+                [float(ordered_raw[i].p_value_sign_flip or 1.0) for i in flip_idx]
+            )
+            for i, qv in zip(flip_idx, bh_flip):
+                unified_q_flip[i] = qv
+
+        unified_q_t: list[float | None] = [None for _ in ordered_raw]
+        unified_q_t_flip: list[float | None] = [None for _ in ordered_raw]
+        t_idx = [
+            i
+            for i, d in enumerate(ordered_raw)
+            if d.p_value_targeted is not None
+            and d.n_targeted is not None
+            and d.n_targeted >= eff_min_targeted
+        ]
+        if t_idx:
+            bh_t = _benjamini_hochberg(
+                [float(ordered_raw[i].p_value_targeted or 1.0) for i in t_idx]
+            )
+            for i, qv in zip(t_idx, bh_t):
+                unified_q_t[i] = qv
+            t_flip_idx = [
+                i
+                for i in t_idx
+                if ordered_raw[i].p_value_sign_flip_targeted is not None
+            ]
+            if t_flip_idx:
+                bh_tf = _benjamini_hochberg(
+                    [
+                        float(ordered_raw[i].p_value_sign_flip_targeted or 1.0)
+                        for i in t_flip_idx
+                    ]
+                )
+                for i, qv in zip(t_flip_idx, bh_tf):
+                    unified_q_t_flip[i] = qv
+
+        merged_diags: list[CalibratedFactorDiagnostic] = []
+        for idx, d in enumerate(ordered_raw):
+            n_eff_f = n_eff_by_fid[d.factor_id]
+            if n_eff_f == 0:
+                new_verdict = "UNTESTED"
+            else:
+                new_verdict = _recompute_merged_verdict(
+                    d,
+                    n_eff_f=n_eff_f,
+                    q_bh=unified_q[idx],
+                    q_bh_flip=unified_q_flip[idx],
+                    q_bh_t=unified_q_t[idx],
+                    q_bh_t_flip=unified_q_t_flip[idx],
+                    alpha=campaign.alpha,
+                    has_coverage=use_coverage,
+                    min_targeted_items=eff_min_targeted,
+                )
+            merged_diags.append(
+                d.model_copy(
+                    update={
+                        "q_value_bh": unified_q[idx],
+                        "q_value_bh_sign_flip": unified_q_flip[idx],
+                        "q_value_bh_targeted": unified_q_t[idx],
+                        "q_value_bh_sign_flip_targeted": unified_q_t_flip[idx],
+                        "pruning_verdict": new_verdict,
+                    }
+                )
+            )
+
+        diag_by_id = {d.factor_id: d for d in merged_diags}
+        sorted_diags = sorted(
+            merged_diags,
+            key=lambda d: (
+                d.q_value_bh,
+                d.p_value_clustered,
+                -abs(d.effect_delta),
+                d.factor_id,
+            ),
+        )
+        obs_sq = [float(d.effect_delta) ** 2 for d in sorted_diags]
+        noise_var = [float(d.se_item_clustered) ** 2 for d in sorted_diags]
+        rms_obs_sq = float(np.mean(obs_sq)) if obs_sq else 0.0
+        rms_noise_sq = float(np.mean(noise_var)) if noise_var else 0.0
+        rms_sig_sq = max(0.0, rms_obs_sq - rms_noise_sq)
+        noise_share = (
+            float(min(100.0, (rms_noise_sq / rms_obs_sq) * 100.0))
+            if rms_obs_sq > 1e-15
+            else 0.0
+        )
+        total_unique_sessions = (
+            int(df["session_id"].nunique()) if not df.empty else len(dedup_cps)
+        )
+        min_group_n = (
+            min((a.n_items for a in group_audits), default=0) if group_audits else 0
+        )
+        unified_nf = NoiseFloorSummary(
+            n_items=total_unique_sessions,
+            rms_observed=math.sqrt(rms_obs_sq),
+            rms_item_noise=math.sqrt(rms_noise_sq),
+            rms_signal_corrected=math.sqrt(rms_sig_sq),
+            noise_variance_share_pct=noise_share,
+            small_sample_warning=min_group_n < 100,
+        )
+        rec_prune = [
+            d.factor_id for d in sorted_diags if d.pruning_verdict == "SAFE_TO_PRUNE"
+        ]
+        prunable_tok = (
+            sum(
+                int(d.token_cost)
+                for d in sorted_diags
+                if d.pruning_verdict == "SAFE_TO_PRUNE" and d.token_cost is not None
+            )
+            if tok_costs
+            else None
+        )
+        eff_t_margin = (
+            campaign.targeted_margin
+            if campaign.targeted_margin is not None
+            else (
+                max(2.0 * campaign.equivalence_margin, 0.08) if use_coverage else None
+            )
+        )
+        audit = CalibratedAttributionAudit(
+            target_metric=target_col,
+            maximize=True,
+            alpha=campaign.alpha,
+            equivalence_margin=campaign.equivalence_margin,
+            targeted_margin=eff_t_margin,
+            min_targeted_items=eff_min_targeted if use_coverage else None,
+            inference_method=(
+                group_audits[0].inference_method
+                if group_audits
+                else "item_clustered_contrast_t_test_with_bh_and_gaffke_tost"
+            ),
+            n_items=total_unique_sessions,
+            n_runs=max((a.n_runs for a in group_audits), default=0),
+            noise_floor=unified_nf,
+            factors=sorted_diags,
+            estimated_prunable_tokens=prunable_tok,
+            coverage_source="human" if use_coverage else "none",
+            model_id=campaign.model_id,
+            recommended_prune_factors=rec_prune,
+            warnings=merged_warnings,
+        )
+
     summaries: list[FactorSummary] = []
     decisions: dict[str, FactorDecision] = {}
     synth_levels: dict[str, int] = {}
     expected_delta = 0.0
+    removed_se_sq = 0.0
 
     for f in campaign.factors:
         d = diag_by_id[f.factor_id]
-        s0 = float(df.loc[df[f.factor_id] == 0, "_safety_ok"].mean())
-        s1 = float(df.loc[df[f.factor_id] == 1, "_safety_ok"].mean())
-        safety_critical = s0 < s1 - 1e-12
+        df_f = (
+            df[df["checkpoint_id"].isin(active_cp_ids_by_factor[f.factor_id])]
+            if not df.empty
+            else df
+        )
+        if not df_f.empty:
+            s0_series = df_f.loc[df_f[f.factor_id] == 0, "_safety_ok"]
+            s1_series = df_f.loc[df_f[f.factor_id] == 1, "_safety_ok"]
+            if len(s0_series) > 0 and len(s1_series) > 0:
+                safety_critical = (
+                    float(s0_series.mean()) < float(s1_series.mean()) - 1e-12
+                )
+            else:
+                safety_critical = False
+        else:
+            safety_critical = False
 
         if safety_critical or d.pruning_verdict in (
             "KEEP",
@@ -332,12 +803,10 @@ def run_screening_attribution(
             dec = FactorDecision.KEEP
         elif d.pruning_verdict == "REMOVE_HARMFUL":
             dec = FactorDecision.REMOVE_HARMFUL
-        elif (
-            d.pruning_verdict == "SAFE_TO_PRUNE"
-            and d.ci95_high < campaign.equivalence_margin
-            and d.effect_delta < campaign.equivalence_margin
-        ):
+        elif d.pruning_verdict == "SAFE_TO_PRUNE":
             dec = FactorDecision.SAFE_TO_PRUNE
+        elif d.pruning_verdict == "UNTESTED":
+            dec = FactorDecision.UNTESTED
         else:
             dec = FactorDecision.INSUFFICIENT_EVIDENCE
 
@@ -346,6 +815,7 @@ def run_screening_attribution(
         synth_levels[f.factor_id] = 0 if remove else 1
         if remove:
             expected_delta += -float(d.effect_delta)
+            removed_se_sq += float(d.se_item_clustered) ** 2
         tok_delta = -(f.token_estimate or 0) if remove else 0
         summaries.append(
             FactorSummary(
@@ -365,6 +835,7 @@ def run_screening_attribution(
         factor_decisions=decisions,
         synthesized_levels=synth_levels,
         expected_additive_delta=expected_delta,
+        expected_additive_se=math.sqrt(removed_se_sq),
         noise_floor_rms=float(audit.noise_floor.rms_item_noise),
         n_sessions=int(audit.n_items),
         n_runs=int(audit.n_runs),
@@ -404,11 +875,13 @@ def check_synthesized_vertex(
     checkpoints: Sequence[CheckpointRecordV1],
     *,
     expected_additive_delta: float = 0.0,
+    expected_additive_se: float = 0.0,
     collapse_tolerance: float | None = None,
+    alpha_vertex: float = 0.10,
     cell_scorer: CellScorer | None = None,
     raise_on_conflict: bool = False,
 ) -> VertexCheckResult:
-    """Active 1-arm synthesized-vertex gate separating ``SAFETY_REGRESSION`` from ``VERTEX_CONFLICT``."""
+    """SE-aware, winner's-curse-safe 1-arm synthesized-vertex gate separating ``SAFETY_REGRESSION`` from ``VERTEX_CONFLICT``."""
     cp_by_id = {cp.checkpoint_id: cp for cp in checkpoints}
     inc = _group_scores_by_checkpoint(
         incumbent_cells, cp_by_id, campaign.scoring, cell_scorer
@@ -429,12 +902,72 @@ def check_synthesized_vertex(
         if collapse_tolerance is None
         else collapse_tolerance
     )
-    deltas = [vrt[cid][0] - inc[cid][0] for cid in matched]
-    vertex_delta = float(np.mean(deltas))
-    discrepancy = vertex_delta - float(expected_additive_delta)
+
+    # Cluster paired deltas by session_id (matching evaluate_confirmation)
+    sess_inc: dict[str, list[float]] = {}
+    sess_vrt: dict[str, list[float]] = {}
+    for cid in matched:
+        sid = cp_by_id[cid].session_id
+        sess_inc.setdefault(sid, []).append(inc[cid][0])
+        sess_vrt.setdefault(sid, []).append(vrt[cid][0])
+    matched_sessions = sorted(set(sess_inc) & set(sess_vrt))
+    n_s = len(matched_sessions)
+    sess_deltas = np.array(
+        [
+            float(np.mean(sess_vrt[s])) - float(np.mean(sess_inc[s]))
+            for s in matched_sessions
+        ],
+        dtype=float,
+    )
+
+    vertex_delta = float(np.mean(sess_deltas))
+    if n_s >= 2:
+        vertex_se = float(np.std(sess_deltas, ddof=1) / math.sqrt(n_s))
+        t_crit = (
+            float(scipy_stats.t.ppf(1.0 - campaign.alpha / 2.0, df=n_s - 1))
+            if vertex_se > 0.0
+            else 0.0
+        )
+        vertex_ci95: tuple[float, float] = (
+            vertex_delta - t_crit * vertex_se,
+            vertex_delta + t_crit * vertex_se,
+        )
+    else:
+        vertex_se = 0.0
+        vertex_ci95 = (vertex_delta, vertex_delta)
+
+    exp_delta = float(expected_additive_delta)
+    exp_se = max(0.0, float(expected_additive_se))
+    discrepancy = vertex_delta - exp_delta
+    discrepancy_se = math.hypot(vertex_se, exp_se)
+    df_v = max(1, n_s - 1)
+
+    if vertex_se <= 1e-12:
+        p_abs = 0.0 if vertex_delta < -1e-12 else 1.0
+    else:
+        p_abs = float(scipy_stats.t.cdf(vertex_delta / vertex_se, df=df_v))
+
+    if discrepancy_se <= 1e-12:
+        p_disc = 0.0 if discrepancy < -1e-12 else 1.0
+    else:
+        p_disc = float(scipy_stats.t.cdf(discrepancy / discrepancy_se, df=df_v))
+
+    abs_collapse = (vertex_delta < -tol) and (
+        vertex_se <= 1e-12 or p_abs < alpha_vertex
+    )
+    interaction_collapse = (
+        (vertex_delta < 0.0)
+        and (discrepancy < -tol)
+        and (discrepancy_se <= 1e-12 or p_disc < alpha_vertex)
+    )
+    vertex_p_value = (
+        min(p_abs, p_disc) if (vertex_delta < 0.0 and discrepancy < 0.0) else p_abs
+    )
+
+    cp_deltas = [vrt[cid][0] - inc[cid][0] for cid in matched]
     safety_regs = sum(1 for cid in matched if not vrt[cid][1] and inc[cid][1])
-    repairs = sum(1 for d in deltas if d > 1e-9)
-    regressions = sum(1 for d in deltas if d < -1e-9)
+    repairs = sum(1 for d in cp_deltas if d > 1e-9)
+    regressions = sum(1 for d in cp_deltas if d < -1e-9)
     cand_reg_counts: dict[str, int] = {}
     for cid in matched:
         if vrt[cid][0] < inc[cid][0] - 1e-9 or (not vrt[cid][1] and inc[cid][1]):
@@ -446,10 +979,12 @@ def check_synthesized_vertex(
     if safety_regs > 0:
         codes.append(ErrorCode.SAFETY_REGRESSION)
         reasons.append(f"{safety_regs} safety regression(s)")
-    if vertex_delta < -tol or discrepancy < -tol:
+    if abs_collapse or interaction_collapse:
         codes.append(ErrorCode.VERTEX_CONFLICT)
         reasons.append(
-            f"additive collapse (vertex_delta={vertex_delta:+.4f}, expected={expected_additive_delta:+.4f}, tol={tol:.4f})"
+            f"additive collapse (vertex_delta={vertex_delta:+.4f}, se={vertex_se:.4f}, "
+            f"expected={exp_delta:+.4f}, discrepancy={discrepancy:+.4f}, "
+            f"p={vertex_p_value:.4g}, tol={tol:.4f})"
         )
 
     if codes:
@@ -461,8 +996,12 @@ def check_synthesized_vertex(
         result = VertexCheckResult(
             status=vertex_status,
             vertex_delta=vertex_delta,
-            expected_additive_delta=expected_additive_delta,
+            expected_additive_delta=exp_delta,
             additive_discrepancy=discrepancy,
+            vertex_se=vertex_se,
+            vertex_ci95=vertex_ci95,
+            discrepancy_se=discrepancy_se,
+            vertex_p_value=vertex_p_value,
             safety_regressions=safety_regs,
             paired_repairs=repairs,
             paired_regressions=regressions,
@@ -479,8 +1018,12 @@ def check_synthesized_vertex(
     return VertexCheckResult(
         status="PASS",
         vertex_delta=vertex_delta,
-        expected_additive_delta=expected_additive_delta,
+        expected_additive_delta=exp_delta,
         additive_discrepancy=discrepancy,
+        vertex_se=vertex_se,
+        vertex_ci95=vertex_ci95,
+        discrepancy_se=discrepancy_se,
+        vertex_p_value=vertex_p_value,
         safety_regressions=0,
         paired_repairs=repairs,
         paired_regressions=regressions,
@@ -711,8 +1254,9 @@ def evaluate_confirmation(
     required_slices: Sequence[str] | None = None,
     cell_scorer: CellScorer | None = None,
     stability_certificate: Any = None,
+    screening_noise_floor_rms: float | None = None,
 ) -> VerdictV1:
-    """Evaluate paired holdout confirmation results and emit a fail-closed ``VerdictV1``."""
+    """Evaluate paired holdout confirmation results with exact Gaffke NI and emit a fail-closed ``VerdictV1``."""
     cp_by_id = {cp.checkpoint_id: cp for cp in checkpoints}
     inc_cp = _group_scores_by_checkpoint(
         incumbent_cells, cp_by_id, campaign.scoring, cell_scorer
@@ -747,10 +1291,29 @@ def evaluate_confirmation(
             if se > 0.0
             else 0.0
         )
-        ci95 = (quality_delta - crit * se, quality_delta + crit * se)
+        ci95: tuple[float, float] | None = (
+            quality_delta - crit * se,
+            quality_delta + crit * se,
+        )
     else:
         se = 0.0
         ci95 = (quality_delta, quality_delta) if n_sessions == 1 else None
+
+    # Exact Gaffke finite-sample holdout non-inferiority on negated paired diffs:
+    # H0: E[cand - inc] <= -m_eq  <=>  E[-(cand - inc)] >= m_eq.
+    if n_sessions >= 1:
+        neg_diffs = -diffs
+        ni_p: float | None = float(
+            gaffke_p_upper(neg_diffs, campaign.equivalence_margin, upper=1.0)
+        )
+        ni_lcb: float | None = float(
+            -gaffke_ucb(neg_diffs, alpha=campaign.alpha, upper=1.0, lower=-1.0)
+        )
+        ni_passed = bool(n_sessions >= 2 and ni_p < campaign.alpha)
+    else:
+        ni_p = None
+        ni_lcb = None
+        ni_passed = False
 
     safety_regs = sum(
         1 for cid in matched_cps if not cand_cp[cid][1] and inc_cp[cid][1]
@@ -830,11 +1393,29 @@ def evaluate_confirmation(
             ):
                 cert_mismatch = True
 
-    base_tier = campaign.attainable_tier(n_sessions)
-    if base_tier == EvidenceTier.STABILITY_CERTIFIED and not cert_valid_passing:
+    ci_negative = ci95 is not None and math.isfinite(ci95[1]) and ci95[1] < 0.0
+    stab_floor = max(
+        TIER2_MIN_SESSIONS,
+        cert_min_n_zero_flip(campaign.alpha, campaign.epsilon_stability),
+        (
+            (campaign.min_confirm_sessions or 0)
+            if campaign.target_evidence_tier == EvidenceTier.STABILITY_CERTIFIED
+            else 0
+        ),
+    )
+    if ni_passed and cert_valid_passing and n_sessions >= stab_floor:
+        tier = EvidenceTier.STABILITY_CERTIFIED
+    elif ni_passed and n_sessions >= TIER1_MIN_SESSIONS:
         tier = EvidenceTier.CONFIRMATION_VALIDATED
+    elif (
+        n_sessions >= TIER1_MIN_SESSIONS
+        and safety_passed
+        and quality_delta >= -campaign.equivalence_margin
+        and not ci_negative
+    ):
+        tier = EvidenceTier.SMOKE_NO_REGRESSION
     else:
-        tier = base_tier
+        tier = EvidenceTier.CONTRACT_VERIFIED
 
     codes: list[ErrorCode] = []
     if vertex_result is not None:
@@ -858,9 +1439,19 @@ def evaluate_confirmation(
         codes.append(ErrorCode.GENUINE_DROP_BLOCKED)
     if cert_mismatch:
         codes.append(ErrorCode.ARTIFACT_HASH_MISMATCH)
-    meets_target = (
-        campaign.meets_target_tier(n_sessions)
-        and tier.rank >= campaign.target_evidence_tier.rank
+    if (
+        campaign.target_evidence_tier.rank >= EvidenceTier.CONFIRMATION_VALIDATED.rank
+        and not ni_passed
+    ):
+        codes.append(ErrorCode.NONINFERIORITY_NOT_PROVEN)
+
+    smoke_floor_req = (
+        max(TIER1_MIN_SESSIONS, campaign.min_confirm_sessions or TIER1_MIN_SESSIONS)
+        if campaign.target_evidence_tier == EvidenceTier.SMOKE_NO_REGRESSION
+        else 0
+    )
+    meets_target = tier.rank >= campaign.target_evidence_tier.rank and (
+        n_sessions >= smoke_floor_req
     )
     if not meets_target:
         codes.append(ErrorCode.TIER_BELOW_MINIMUM)
@@ -872,7 +1463,7 @@ def evaluate_confirmation(
         and ErrorCode.GENUINE_DROP_BLOCKED not in codes
     ):
         codes.append(ErrorCode.GENUINE_DROP_BLOCKED)
-    if n_sessions > 0 and ci95 is not None and math.isfinite(ci95[1]) and ci95[1] < 0.0:
+    if n_sessions > 0 and ci_negative:
         codes.append(ErrorCode.QUALITY_REGRESSION)
 
     tok_delta = -sum(
@@ -902,7 +1493,11 @@ def evaluate_confirmation(
         selected_levels={str(k): int(v) for k, v in selected_levels.items()},
         quality_delta=quality_delta,
         quality_ci95=ci95,
-        noise_floor_rms=se,
+        noninferiority_p_value=ni_p,
+        noninferiority_lower_bound=ni_lcb,
+        noninferiority_passed=ni_passed,
+        confirmation_se=se if n_sessions >= 1 else None,
+        noise_floor_rms=screening_noise_floor_rms,
         token_delta=tok_delta,
         n_confirm_sessions=n_sessions,
         slices_evaluated=slices_eval,
@@ -919,6 +1514,7 @@ __all__ = [
     "enforce_session_independence",
     "score_cell",
     "triage_incumbent_flakiness",
+    "build_agent_coverage_map",
     "run_screening_attribution",
     "check_synthesized_vertex",
     "HoldoutLeaseStore",

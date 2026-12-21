@@ -12,7 +12,11 @@ import pytest
 from prompt_prism.agent.errors import AgentHarnessError, ErrorCode, ExitCode
 from prompt_prism.agent.models import CampaignSpecV1, CheckpointRecordV1, SurfaceType
 from prompt_prism.agent.runner import (
+    DEFAULT_MODEL_PRICING_PER_1M,
+    FALLBACK_PRICING_PER_1M,
     ReplayArm,
+    SpendTracker,
+    _resolve_pricing,
     build_cache_params,
     env_id_holdout,
     env_id_incumbent_triage,
@@ -23,6 +27,7 @@ from prompt_prism.agent.runner import (
     run_replay_matrix,
 )
 from prompt_prism.core.llm import LLMClient, LLMResponse
+from prompt_prism.core.retry import RateLimitCoordinator
 
 TOOL_READ = {
     "type": "function",
@@ -718,8 +723,278 @@ def test_edge_cases_empty_grid_invalid_repeats_lazy_workspace_and_multithreaded_
         )
 
     # 7. Gemini 3.x models resolve exact per-1M pricing instead of expensive fallback
-    from prompt_prism.agent.runner import _resolve_pricing
-
     assert _resolve_pricing("gemini/gemini-3.5-flash-lite", None) == (0.30, 2.50)
     assert _resolve_pricing("gemini/gemini-3.1-flash-lite", None) == (0.25, 1.50)
     assert _resolve_pricing("gemini/gemini-3.8-flash", None) == (0.75, 3.75)
+
+
+def test_spend_tracker_multi_phase_and_live_overrun_aborts_with_cost_limit_exceeded(
+    tmp_path,
+):
+    # Invalid budget_usd rejected
+    for bad_budget in (0.0, -1.0, float("nan"), True):
+        with pytest.raises(ValueError):
+            SpendTracker(bad_budget)  # type: ignore[arg-type]
+
+    # 1. Multi-phase cumulative SpendTracker across two run_replay_matrix phases
+    #    Pricing override = ($1000/1M in, $1000/1M out) -> 1000 tokens = $1.00
+    camp = _make_campaign(max_spend_usd=10.0, max_workers=1)
+    arms = [ReplayArm(arm_id="inc", levels={"F1": 1})]
+    cps = [_make_checkpoint(i) for i in range(4)]
+
+    def _expensive_handler(prompt, kwargs, call_num):
+        return LLMResponse(
+            content="ok",
+            token_usage={"prompt_tokens": 500, "completion_tokens": 500},
+        )
+
+    # Each cell costs $0.001 at ($1.00, $1.00)/1M; 4 cells = $0.004; budget = $0.006 -> phase 1 OK, phase 2 aborts!
+    tracker = SpendTracker(budget_usd=0.006)
+    res_p1 = run_replay_matrix(
+        camp,
+        arms,
+        cps,
+        env_id="phase_1",
+        client=_RecordingClient(handler=_expensive_handler),
+        cache_path=tmp_path / "multi_phase.db",
+        arm_payload_builder=_simple_builder,
+        pricing_override=(1.0, 1.0),
+        spend_tracker=tracker,
+    )
+    assert len(res_p1.cells) == 4
+    assert tracker.spent_usd == pytest.approx(0.004, abs=1e-6)
+    assert tracker.charged_cells == 4
+    assert tracker.exceeded is False
+
+    # Phase 2: budget remaining is $0.002; live execution hits >= $0.006 after 2 cells and aborts!
+    c_p2 = _RecordingClient(handler=_expensive_handler)
+    with pytest.raises(AgentHarnessError) as exc_p2:
+        run_replay_matrix(
+            camp,
+            arms,
+            cps,
+            env_id="phase_2",
+            client=c_p2,
+            cache_path=tmp_path / "multi_phase.db",
+            arm_payload_builder=_simple_builder,
+            pricing_override=(1.0, 1.0),
+            spend_tracker=tracker,
+        )
+    assert exc_p2.value.code == ErrorCode.COST_LIMIT_EXCEEDED
+    assert exc_p2.value.exit_code == ExitCode.BUDGET_OR_POWER_BLOCKED
+    assert tracker.cancel_event.is_set() is True
+    assert len(c_p2.calls) == 2  # Aborted mid-grid before cells 2 and 3!
+
+    # Phase 3 against an already-exhausted tracker aborts immediately with 0 calls
+    c_p3 = _RecordingClient(handler=_expensive_handler)
+    with pytest.raises(AgentHarnessError) as exc_p3:
+        run_replay_matrix(
+            camp,
+            arms,
+            cps,
+            env_id="phase_3",
+            client=c_p3,
+            cache_path=tmp_path / "multi_phase.db",
+            arm_payload_builder=_simple_builder,
+            pricing_override=(1.0, 1.0),
+            spend_tracker=tracker,
+        )
+    assert exc_p3.value.code == ErrorCode.COST_LIMIT_EXCEEDED
+    assert len(c_p3.calls) == 0
+
+
+def test_runner_rate_limit_coordinator_litellm_pricing_budget_bound_and_locked_callback(
+    monkeypatch, tmp_path
+):
+    import inspect
+    import re
+    import threading
+    import time
+
+    import prompt_prism.agent.runner as runner_mod
+
+    # 1. Zero duplicate _is_retryable* definitions inside prompt_prism/agent/runner.py
+    src = inspect.getsource(runner_mod)
+    assert not re.search(r"\bdef\s+_?(?:is_)?retryable", src)
+
+    # 2. RateLimitCoordinator wiring: 429 + Retry-After triggers coordinator backoff, permanent 422 fast-fails
+    limiter = RateLimitCoordinator(max_cooldown=30.0)
+    recorded_backoffs: list[float] = []
+    acquired_calls: list[float] = []
+    orig_record_backoff = limiter.record_backoff
+    orig_acquire = limiter.acquire
+
+    def _spy_backoff(delay_s: float) -> float:
+        recorded_backoffs.append(delay_s)
+        return orig_record_backoff(delay_s)
+
+    def _spy_acquire(*, sleep_fn=None) -> float:
+        slept = orig_acquire(sleep_fn=sleep_fn)
+        acquired_calls.append(slept)
+        return slept
+
+    monkeypatch.setattr(limiter, "record_backoff", _spy_backoff)
+    monkeypatch.setattr(limiter, "acquire", _spy_acquire)
+    attempts = {"n": 0}
+
+    def _rate_limited(prompt, kwargs, call_num):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return LLMResponse(
+                content="",
+                error="429 Too Many Requests",
+                metadata={"status_code": 429, "retry_after": 0.02},
+            )
+        return LLMResponse(
+            content="ok",
+            token_usage={"prompt_tokens": 20, "completion_tokens": 10},
+        )
+
+    camp = _make_campaign(max_workers=1)
+    res_rl = run_replay_matrix(
+        camp,
+        {"inc": {"F1": 1}},
+        [_make_checkpoint(0)],
+        client=_RecordingClient(handler=_rate_limited),
+        arm_payload_builder=_simple_builder,
+        retry_limit=2,
+        retry_base_delay=0.01,
+        retry_jitter=False,
+        rate_limiter=limiter,
+    )
+    assert len(res_rl.cells) == 1
+    assert attempts["n"] == 2
+    assert recorded_backoffs == [0.02]
+    assert len(acquired_calls) == 2
+    assert acquired_calls[1] > 0.0
+
+    # Permanent 422 fails fast on attempt 1 via core.retry.is_retryable_response
+    c_422 = _RecordingClient(
+        handler=lambda _p, _kw, _n: LLMResponse(
+            content="", error="422 Unprocessable", metadata={"status_code": 422}
+        )
+    )
+    with pytest.raises(AgentHarnessError) as exc_422:
+        run_replay_matrix(
+            camp,
+            {"inc": {"F1": 1}},
+            [_make_checkpoint(0)],
+            client=c_422,
+            arm_payload_builder=_simple_builder,
+            retry_limit=3,
+            retry_base_delay=0.001,
+        )
+    assert exc_422.value.code == ErrorCode.PROVIDER_ERROR
+    assert len(c_422.calls) == 1
+
+    # 3. Dynamic litellm.model_cost lookup, updated DEFAULT_MODEL_PRICING_PER_1M, and fallback UserWarning
+    for expected_key in (
+        "gpt-4.1-mini",
+        "gpt-4.1",
+        "gpt-4o-mini",
+        "o4-mini",
+        "claude-3-5-haiku",
+        "claude-haiku-4-5",
+        "claude-sonnet-4",
+        "claude-sonnet-4-5",
+    ):
+        assert expected_key in DEFAULT_MODEL_PRICING_PER_1M
+    assert FALLBACK_PRICING_PER_1M == (10.0, 40.0)
+
+    fake_litellm = types.ModuleType("litellm")
+    fake_litellm.model_cost = {  # type: ignore[attr-defined]
+        "custom-provider/dynamic-model-2026": {
+            "input_cost_per_token": 1.25e-6,
+            "output_cost_per_token": 5.0e-6,
+        }
+    }
+    fake_litellm.completion_cost = lambda completion_response, model: 0.0077  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+
+    assert _resolve_pricing("custom-provider/dynamic-model-2026") == (1.25, 5.0)
+    with pytest.warns(UserWarning, match="FALLBACK_PRICING_PER_1M"):
+        assert _resolve_pricing("totally-unknown/model-999") == FALLBACK_PRICING_PER_1M
+
+    # litellm.completion_cost is used when resp.raw is present and pricing_override is None
+    raw_client = _RecordingClient(
+        handler=lambda _p, _kw, _n: LLMResponse(
+            content="ok",
+            raw={"id": "cmpl_1"},
+            token_usage={"prompt_tokens": 10, "completion_tokens": 5},
+        )
+    )
+    res_cc = run_replay_matrix(
+        camp,
+        {"inc": {"F1": 1}},
+        [_make_checkpoint(0)],
+        client=raw_client,
+        arm_payload_builder=_simple_builder,
+    )
+    assert res_cc.actual_cost_usd == pytest.approx(0.0077, abs=1e-6)
+
+    # 4. budget_bound="mid" vs "high" preflight gating
+    est_probe = estimate_run_cost(
+        _make_campaign(
+            model_id="anthropic/claude-sonnet-4",
+            decoding_config={"temperature": 0.0, "max_tokens": 1024},
+        ),
+        {"inc": {"F1": 1}},
+        [_make_checkpoint(i) for i in range(10)],
+        arm_payload_builder=_simple_builder,
+    )
+    assert est_probe.est_usd < est_probe.est_usd_high
+    mid_between = (est_probe.est_usd + est_probe.est_usd_high) / 2.0
+
+    camp_mid = _make_campaign(
+        model_id="anthropic/claude-sonnet-4",
+        decoding_config={"temperature": 0.0, "max_tokens": 1024},
+        max_spend_usd=mid_between,
+        budget_bound="mid",
+    )
+    est_mid = estimate_run_cost(
+        camp_mid,
+        {"inc": {"F1": 1}},
+        [_make_checkpoint(i) for i in range(10)],
+        arm_payload_builder=_simple_builder,
+        enforce_budget=True,
+    )
+    assert est_mid.within_budget is True
+
+    camp_high = camp_mid.model_copy(update={"budget_bound": "high"})
+    with pytest.raises(AgentHarnessError) as exc_high_bound:
+        estimate_run_cost(
+            camp_high,
+            {"inc": {"F1": 1}},
+            [_make_checkpoint(i) for i in range(10)],
+            arm_payload_builder=_simple_builder,
+            enforce_budget=True,
+        )
+    assert exc_high_bound.value.code == ErrorCode.COST_LIMIT_EXCEEDED
+
+    # 5. Serialized on_cell_complete under multi-worker pool (max concurrent invocations == 1)
+    active_count = 0
+    max_concurrent = 0
+    seen_cells = 0
+    probe_lock = threading.Lock()
+
+    def _serialized_cb(_res):
+        nonlocal active_count, max_concurrent, seen_cells
+        with probe_lock:
+            active_count += 1
+            if active_count > max_concurrent:
+                max_concurrent = active_count
+        time.sleep(0.01)
+        with probe_lock:
+            active_count -= 1
+            seen_cells += 1
+
+    run_replay_matrix(
+        _make_campaign(max_workers=4),
+        {"inc": {"F1": 1}},
+        [_make_checkpoint(i) for i in range(8)],
+        client=_RecordingClient(),
+        arm_payload_builder=_simple_builder,
+        on_cell_complete=_serialized_cb,
+    )
+    assert seen_cells == 8
+    assert max_concurrent == 1

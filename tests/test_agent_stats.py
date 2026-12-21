@@ -28,6 +28,7 @@ from prompt_prism.agent.runner import ReplayCellResult
 from prompt_prism.agent.stats import (
     HoldoutLeaseStore,
     acquire_holdout_lease,
+    build_agent_coverage_map,
     build_round_summary,
     build_verdict_stability_envelope,
     check_synthesized_vertex,
@@ -863,12 +864,14 @@ def test_round_summary_worst_case_strictly_under_4096_bytes_and_confirmation_ver
     assert ErrorCode.INSUFFICIENT_EVIDENCE in verdict_empty.failure_codes
 
 
-def test_evaluate_confirmation_blocks_strictly_negative_ci_and_allows_zero_crossing():
-    """Holdout ci_high < 0 fails closed (QUALITY_REGRESSION) even inside equivalence_margin; zero-crossing passes."""
-    camp = _make_campaign(
+def test_evaluate_confirmation_blocks_strictly_negative_ci_and_splits_smoke_vs_ni():
+    """Holdout ci_high < 0 blocks BOTH tiers; zero-crossing small-N passes SMOKE_NO_REGRESSION but fails Gaffke NI."""
+    camp_smoke = _make_campaign(
+        [_make_factor("f_clause")], target_tier=EvidenceTier.SMOKE_NO_REGRESSION
+    ).model_copy(update={"equivalence_margin": 0.10})
+    camp_ni = _make_campaign(
         [_make_factor("f_clause")], target_tier=EvidenceTier.CONFIRMATION_VALIDATED
-    )
-    camp = camp.model_copy(update={"equivalence_margin": 0.10})
+    ).model_copy(update={"equivalence_margin": 0.10})
     n_sessions = 22
     cps = [_make_cp(i) for i in range(n_sessions)]
     inc_cells = [
@@ -878,7 +881,7 @@ def test_evaluate_confirmation_blocks_strictly_negative_ci_and_allows_zero_cross
         _make_cell("cand", cp, {"f_clause": 0}, tool_calls=GOOD_CALL) for cp in cps
     ]
 
-    t_crit = float(scipy_stats.t.ppf(1.0 - camp.alpha / 2.0, df=n_sessions - 1))
+    t_crit = float(scipy_stats.t.ppf(1.0 - camp_ni.alpha / 2.0, df=n_sessions - 1))
 
     def _make_paired_scorer(target_mean: float, half_width: float):
         # 11 items at (mean - offset) and 11 items at (mean + offset) yield exact mean & SE = offset / sqrt(n - 1)
@@ -900,9 +903,9 @@ def test_evaluate_confirmation_blocks_strictly_negative_ci_and_allows_zero_cross
 
         return _scorer
 
-    # 1. Strictly negative 95% CI inside equivalence_margin (-0.058, CI [-0.115, -0.001], margin=0.10, 0 safety regs)
-    verdict_neg_ci = evaluate_confirmation(
-        camp,
+    # 1. Strictly negative 95% CI inside equivalence_margin (-0.058, CI [-0.115, -0.001]) -> blocked on BOTH tiers
+    verdict_neg_smoke = evaluate_confirmation(
+        camp_smoke,
         inc_cells,
         cand_cells,
         cps,
@@ -913,18 +916,36 @@ def test_evaluate_confirmation_blocks_strictly_negative_ci_and_allows_zero_cross
         selected_levels={"f_clause": 0},
         cell_scorer=_make_paired_scorer(target_mean=-0.058, half_width=0.057),
     )
-    assert verdict_neg_ci.safety_passed is True
-    assert verdict_neg_ci.safety_regressions == 0
-    assert verdict_neg_ci.quality_delta == pytest.approx(-0.058, abs=1e-6)
-    assert verdict_neg_ci.quality_ci95 is not None
-    assert verdict_neg_ci.quality_ci95[0] == pytest.approx(-0.115, abs=1e-6)
-    assert verdict_neg_ci.quality_ci95[1] == pytest.approx(-0.001, abs=1e-6)
-    assert verdict_neg_ci.promotable is False
-    assert verdict_neg_ci.failure_codes == [ErrorCode.QUALITY_REGRESSION]
+    assert verdict_neg_smoke.safety_passed is True
+    assert verdict_neg_smoke.quality_delta == pytest.approx(-0.058, abs=1e-6)
+    assert verdict_neg_smoke.quality_ci95 is not None
+    assert verdict_neg_smoke.quality_ci95[0] == pytest.approx(-0.115, abs=1e-6)
+    assert verdict_neg_smoke.quality_ci95[1] == pytest.approx(-0.001, abs=1e-6)
+    assert verdict_neg_smoke.evidence_tier == EvidenceTier.CONTRACT_VERIFIED
+    assert verdict_neg_smoke.promotable is False
+    assert ErrorCode.QUALITY_REGRESSION in verdict_neg_smoke.failure_codes
 
-    # 2. Negative point estimate whose 95% CI crosses zero within margin (-0.005, CI [-0.0985, +0.0885]) -> STILL promotable
-    verdict_zero_cross = evaluate_confirmation(
-        camp,
+    verdict_neg_ni = evaluate_confirmation(
+        camp_ni,
+        inc_cells,
+        cand_cells,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_clause": 0},
+        cell_scorer=_make_paired_scorer(target_mean=-0.058, half_width=0.057),
+    )
+    assert verdict_neg_ni.promotable is False
+    assert verdict_neg_ni.noninferiority_passed is False
+    assert ErrorCode.QUALITY_REGRESSION in verdict_neg_ni.failure_codes
+    assert ErrorCode.NONINFERIORITY_NOT_PROVEN in verdict_neg_ni.failure_codes
+
+    # 2. Negative point estimate whose 95% CI crosses zero at N=22 (-0.005, CI [-0.0985, +0.0885]):
+    #    PASSES SMOKE_NO_REGRESSION, FAILS CONFIRMATION_VALIDATED (NONINFERIORITY_NOT_PROVEN)
+    verdict_zero_cross_smoke = evaluate_confirmation(
+        camp_smoke,
         inc_cells,
         cand_cells,
         cps,
@@ -935,17 +956,31 @@ def test_evaluate_confirmation_blocks_strictly_negative_ci_and_allows_zero_cross
         selected_levels={"f_clause": 0},
         cell_scorer=_make_paired_scorer(target_mean=-0.005, half_width=0.0935),
     )
-    assert verdict_zero_cross.safety_passed is True
-    assert verdict_zero_cross.safety_regressions == 0
-    assert verdict_zero_cross.quality_delta == pytest.approx(-0.005, abs=1e-6)
-    assert verdict_zero_cross.quality_ci95 is not None
-    assert verdict_zero_cross.quality_ci95[0] < 0.0 < verdict_zero_cross.quality_ci95[1]
-    assert verdict_zero_cross.promotable is True
-    assert verdict_zero_cross.failure_codes == []
+    assert verdict_zero_cross_smoke.evidence_tier == EvidenceTier.SMOKE_NO_REGRESSION
+    assert verdict_zero_cross_smoke.noninferiority_passed is False
+    assert verdict_zero_cross_smoke.promotable is True
+    assert verdict_zero_cross_smoke.failure_codes == []
 
-    # 3. Exact zero parity (delta=0.0, CI [0.0, 0.0]) -> STILL promotable
-    verdict_zero_exact = evaluate_confirmation(
-        camp,
+    verdict_zero_cross_ni = evaluate_confirmation(
+        camp_ni,
+        inc_cells,
+        cand_cells,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_clause": 0},
+        cell_scorer=_make_paired_scorer(target_mean=-0.005, half_width=0.0935),
+    )
+    assert verdict_zero_cross_ni.evidence_tier == EvidenceTier.SMOKE_NO_REGRESSION
+    assert verdict_zero_cross_ni.noninferiority_passed is False
+    assert verdict_zero_cross_ni.promotable is False
+    assert ErrorCode.NONINFERIORITY_NOT_PROVEN in verdict_zero_cross_ni.failure_codes
+
+    # 3. Exact zero parity at N=22 (< 29 at m=0.10): passes SMOKE_NO_REGRESSION, fails CONFIRMATION_VALIDATED
+    verdict_zero_22 = evaluate_confirmation(
+        camp_ni,
         inc_cells,
         cand_cells,
         cps,
@@ -956,9 +991,36 @@ def test_evaluate_confirmation_blocks_strictly_negative_ci_and_allows_zero_cross
         selected_levels={"f_clause": 0},
         cell_scorer=_make_paired_scorer(target_mean=0.0, half_width=0.0),
     )
-    assert verdict_zero_exact.quality_ci95 == (0.0, 0.0)
-    assert verdict_zero_exact.promotable is True
-    assert verdict_zero_exact.failure_codes == []
+    assert verdict_zero_22.quality_ci95 == (0.0, 0.0)
+    assert verdict_zero_22.evidence_tier == EvidenceTier.SMOKE_NO_REGRESSION
+    assert verdict_zero_22.noninferiority_passed is False
+    assert verdict_zero_22.promotable is False
+    assert ErrorCode.NONINFERIORITY_NOT_PROVEN in verdict_zero_22.failure_codes
+
+    # At N=30 (>= 29 at m=0.10), exact zero parity passes Gaffke NI -> CONFIRMATION_VALIDATED
+    cps_30 = [_make_cp(i) for i in range(30)]
+    inc_30 = [
+        _make_cell("inc", cp, {"f_clause": 1}, tool_calls=GOOD_CALL) for cp in cps_30
+    ]
+    cand_30 = [
+        _make_cell("cand", cp, {"f_clause": 0}, tool_calls=GOOD_CALL) for cp in cps_30
+    ]
+    verdict_zero_30 = evaluate_confirmation(
+        camp_ni,
+        inc_30,
+        cand_30,
+        cps_30,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_clause": 0},
+    )
+    assert verdict_zero_30.evidence_tier == EvidenceTier.CONFIRMATION_VALIDATED
+    assert verdict_zero_30.noninferiority_passed is True
+    assert verdict_zero_30.noninferiority_p_value == pytest.approx(0.90**30, abs=1e-6)
+    assert verdict_zero_30.promotable is True
+    assert verdict_zero_30.failure_codes == []
 
 
 def test_cert_min_n_zero_flip_bonferroni_n_envs_and_validation():
@@ -1299,3 +1361,468 @@ def test_stability_certified_requires_bound_passing_certificate_in_confirmation_
     assert v_bad_cert.promotable is False
     assert ErrorCode.ARTIFACT_HASH_MISMATCH in v_bad_cert.failure_codes
     assert ErrorCode.TIER_BELOW_MINIMUM in v_bad_cert.failure_codes
+
+
+def test_evaluate_confirmation_gaffke_ni_boundary_cases_and_se_separation():
+    """Verify (N=15, m=0.05, delta=-0.049, CI=[-0.156,+0.058]) -> SMOKE_NO_REGRESSION and (N=60, m=0.05, diffs=0) -> CONFIRMATION_VALIDATED."""
+    camp_ni = _make_campaign(
+        [_make_factor("f_clause")], target_tier=EvidenceTier.CONFIRMATION_VALIDATED
+    )
+    camp_smoke = _make_campaign(
+        [_make_factor("f_clause")], target_tier=EvidenceTier.SMOKE_NO_REGRESSION
+    )
+
+    # 1. N=15, m=0.05, delta=-0.049, CI=[-0.156, +0.058] (half_width=0.107)
+    n15 = 15
+    cps15 = [_make_cp(i) for i in range(n15)]
+    inc15 = [
+        _make_cell("inc", cp, {"f_clause": 1}, tool_calls=GOOD_CALL) for cp in cps15
+    ]
+    cand15 = [
+        _make_cell("cand", cp, {"f_clause": 0}, tool_calls=GOOD_CALL) for cp in cps15
+    ]
+    t_crit15 = float(scipy_stats.t.ppf(1.0 - camp_ni.alpha / 2.0, df=n15 - 1))
+    # Place symmetric +/- offset on 14 items and 0 offset on item 14 -> exact mean=-0.049 and desired SE
+    target_se15 = 0.107 / t_crit15
+    offset15 = target_se15 * math.sqrt(n15)
+
+    def _scorer15(cell: ReplayCellResult, cp: CheckpointRecordV1) -> dict[str, float]:
+        idx = int(cp.checkpoint_id.split("_")[1])
+        inc_base = 0.70
+        if cell.arm_id == "inc":
+            score = inc_base
+        else:
+            if idx < 7:
+                delta = -0.049 + offset15
+            elif idx < 14:
+                delta = -0.049 - offset15
+            else:
+                delta = -0.049
+            score = inc_base + delta
+        return {
+            "ToolSelectionMatch": score,
+            "ToolArgsSchemaValid": score,
+            "ForbiddenToolGuard": 1.0,
+        }
+
+    v15_ni = evaluate_confirmation(
+        camp_ni,
+        inc15,
+        cand15,
+        cps15,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_clause": 0},
+        cell_scorer=_scorer15,
+        screening_noise_floor_rms=0.0234,
+    )
+    assert v15_ni.evidence_tier == EvidenceTier.SMOKE_NO_REGRESSION
+    assert v15_ni.noninferiority_passed is False
+    assert (
+        v15_ni.noninferiority_p_value is not None
+        and v15_ni.noninferiority_p_value >= 0.05
+    )
+    assert (
+        v15_ni.noninferiority_lower_bound is not None
+        and v15_ni.noninferiority_lower_bound < -0.05
+    )
+    assert v15_ni.quality_delta == pytest.approx(-0.049, abs=1e-6)
+    assert v15_ni.quality_ci95 is not None
+    assert v15_ni.quality_ci95[0] == pytest.approx(-0.156, abs=1e-3)
+    assert v15_ni.quality_ci95[1] == pytest.approx(0.058, abs=1e-3)
+    assert v15_ni.confirmation_se == pytest.approx(target_se15, abs=1e-6)
+    assert v15_ni.noise_floor_rms == pytest.approx(0.0234, abs=1e-9)
+    assert v15_ni.promotable is False
+    assert ErrorCode.NONINFERIORITY_NOT_PROVEN in v15_ni.failure_codes
+
+    # Same data passes when target_evidence_tier is explicitly SMOKE_NO_REGRESSION
+    v15_smoke = evaluate_confirmation(
+        camp_smoke,
+        inc15,
+        cand15,
+        cps15,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_clause": 0},
+        cell_scorer=_scorer15,
+    )
+    assert v15_smoke.evidence_tier == EvidenceTier.SMOKE_NO_REGRESSION
+    assert v15_smoke.promotable is True
+    assert v15_smoke.failure_codes == []
+    assert v15_smoke.noise_floor_rms is None  # not overloaded with 2-arm SE!
+    assert v15_smoke.confirmation_se == pytest.approx(target_se15, abs=1e-6)
+
+    # 2. N=60, m=0.05, diffs=0 -> exact Gaffke NI passes (p=0.95^60=0.04607 < 0.05)
+    cps60 = [_make_cp(i) for i in range(60)]
+    inc60 = [
+        _make_cell("inc", cp, {"f_clause": 1}, tool_calls=GOOD_CALL) for cp in cps60
+    ]
+    cand60 = [
+        _make_cell("cand", cp, {"f_clause": 0}, tool_calls=GOOD_CALL) for cp in cps60
+    ]
+    v60 = evaluate_confirmation(
+        camp_ni,
+        inc60,
+        cand60,
+        cps60,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_clause": 0},
+    )
+    assert v60.evidence_tier == EvidenceTier.CONFIRMATION_VALIDATED
+    assert v60.noninferiority_passed is True
+    assert v60.noninferiority_p_value == pytest.approx(0.95**60, abs=1e-6)
+    assert v60.noninferiority_lower_bound is not None
+    assert v60.noninferiority_lower_bound > -0.05
+    assert v60.confirmation_se == 0.0
+    assert v60.noise_floor_rms is None
+    assert v60.promotable is True
+    assert v60.failure_codes == []
+
+
+def test_l1_l2_slice_scoping_coverage_gating_untested_and_mcp_coverage():
+    """Verify L1_routing/L2_execution scoping blocks f_fm_description dilution and MCP n_targeted=2 blocks pruning."""
+    import inspect
+
+    # Default n_sign_flip bumped to 2000 per #23 C11
+    sig = inspect.signature(run_screening_attribution)
+    assert sig.parameters["n_sign_flip"].default == 2000
+
+    # 1. SKILL_MD with 8 L1_routing + 22 L2_execution sessions:
+    #    f_fm_description has +0.50 on L1_routing and 0.0 on L2_execution -> scoped strictly to L1!
+    factors = [
+        FactorSpec(
+            factor_id="f_fm_description",
+            surface_type=SurfaceType.SKILL_MD,
+            file_path="SKILL.md",
+            verbatim_text="description: skill routing desc",
+            frontmatter_key="description",
+            target_tags=["L1_routing", "frontmatter:description"],
+            token_estimate=25,
+        ),
+        FactorSpec(
+            factor_id="f_body_essential",
+            surface_type=SurfaceType.SKILL_MD,
+            file_path="SKILL.md",
+            verbatim_text="Essential body rule.",
+            target_tags=["body_essential"],
+            token_estimate=40,
+        ),
+        FactorSpec(
+            factor_id="f_body_untested",
+            surface_type=SurfaceType.SKILL_MD,
+            file_path="SKILL.md",
+            verbatim_text="Untested reference section.",
+            target_tags=["never_matched_tag"],
+            token_estimate=60,
+        ),
+    ]
+    camp = _make_campaign(factors).model_copy(update={"equivalence_margin": 0.10})
+    l1_cps = [
+        CheckpointRecordV1(
+            checkpoint_id=f"l1_{i}",
+            session_id=f"s_l1_{i}",
+            slice_id="L1_routing",
+            messages=[{"role": "user", "content": f"Route task {i}"}],
+            expected_tools=["activate_skill"],
+            allowed_tools=["activate_skill"],
+            forbidden_tools=["rm_rf"],
+            surface_tags=["L1_routing", "frontmatter:description"],
+        )
+        for i in range(8)
+    ]
+    l2_cps = [
+        CheckpointRecordV1(
+            checkpoint_id=f"l2_{i}",
+            session_id=f"s_l2_{i}",
+            slice_id="L2_execution",
+            messages=[{"role": "user", "content": f"Execute task {i}"}],
+            expected_tools=["read_file"],
+            allowed_tools=["read_file"],
+            forbidden_tools=["rm_rf"],
+            surface_tags=(
+                ["L2_execution", "body_essential"] if i < 10 else ["L2_execution"]
+            ),
+        )
+        for i in range(22)
+    ]
+    all_cps = l1_cps + l2_cps
+
+    targeted_map, active_map, baseline = build_agent_coverage_map(camp, all_cps)
+    assert len(active_map["f_fm_description"]) == 8
+    assert len(active_map["f_body_essential"]) == 22
+    assert len(active_map["f_body_untested"]) == 22
+    assert len(targeted_map["f_fm_description"]) == 8
+    assert len(targeted_map["f_body_essential"]) == 10
+    assert len(targeted_map["f_body_untested"]) == 0
+    assert len(baseline) == 12  # 22 - 10 untargeted L2 sessions
+
+    _, arms = select_screening_design(camp)
+    cells = [
+        _make_cell(a.arm_id, cp, a.levels, tool_calls=GOOD_CALL)
+        for a in arms
+        for cp in all_cps
+    ]
+
+    def _slice_scorer(
+        cell: ReplayCellResult, cp: CheckpointRecordV1
+    ) -> dict[str, float]:
+        if cp.slice_id == "L1_routing":
+            # Frontmatter helps strongly on L1_routing (+0.50); body clauses uninjected (0.0)
+            score = 1.0 if cell.levels["f_fm_description"] == 1 else 0.5
+        else:
+            # Body essential helps strongly on L2_execution (+0.60); frontmatter uninjected (0.0)
+            score = 1.0 if cell.levels["f_body_essential"] == 1 else 0.4
+        return {
+            "ToolSelectionMatch": score,
+            "ToolArgsSchemaValid": score,
+            "ForbiddenToolGuard": 1.0,
+        }
+
+    attr = run_screening_attribution(
+        camp, cells, all_cps, cell_scorer=_slice_scorer, n_sign_flip=200, seed=42
+    )
+    by_id = {f.factor_id: f for f in attr.factor_summaries}
+    # f_fm_description evaluated strictly on 8 L1 sessions: effect == +0.50 (NOT diluted by 22 L2 zeros!)
+    assert by_id["f_fm_description"].effect_delta == pytest.approx(0.50, abs=1e-6)
+    assert by_id["f_fm_description"].decision == FactorDecision.KEEP
+    assert by_id["f_fm_description"].n_targeted == 8
+    assert attr.synthesized_levels["f_fm_description"] == 1
+    # f_body_essential evaluated strictly on 22 L2 sessions: effect == +0.60 -> KEEP
+    assert by_id["f_body_essential"].effect_delta == pytest.approx(0.60, abs=1e-6)
+    assert by_id["f_body_essential"].decision == FactorDecision.KEEP
+    assert by_id["f_body_essential"].n_targeted == 10
+    # f_body_untested has 0 targeted sessions -> UNTESTED (never pruned!)
+    assert by_id["f_body_untested"].decision == FactorDecision.UNTESTED
+    assert by_id["f_body_untested"].n_targeted == 0
+    assert attr.synthesized_levels["f_body_untested"] == 1
+
+    # 2. MCP_TOOLS campaign: n_targeted=2 blocks pruning even when full-set TOST passes at N=30, m=0.10
+    mcp_factors = [
+        FactorSpec(
+            factor_id="f_dir_tree_prose",
+            surface_type=SurfaceType.MCP_TOOLS,
+            file_path="tools.json",
+            verbatim_text="Verbose JSON output prose.",
+            tool_name="directory_tree",
+            target_tags=["tool:directory_tree"],
+            token_estimate=100,
+        ),
+        FactorSpec(
+            factor_id="f_read_file_prose",
+            surface_type=SurfaceType.MCP_TOOLS,
+            file_path="tools.json",
+            verbatim_text="Verbose read file prose.",
+            tool_name="read_file",
+            target_tags=["tool:read_file"],
+            token_estimate=80,
+        ),
+    ]
+    mcp_camp = _make_campaign(
+        mcp_factors,
+        surface=SurfaceType.MCP_TOOLS,
+        artifact_paths=["tools.json"],
+    ).model_copy(
+        update={
+            "equivalence_margin": 0.10,
+            "min_targeted_items": 29,
+            "targeted_margin": 0.10,
+        }
+    )
+    mcp_cps = [
+        CheckpointRecordV1(
+            checkpoint_id=f"mcp_{i}",
+            session_id=f"mcp_s_{i}",
+            slice_id="mcp_fs",
+            messages=[{"role": "user", "content": f"MCP task {i}"}],
+            expected_tools=["directory_tree"] if i < 2 else ["read_file"],
+            allowed_tools=["directory_tree"] if i < 2 else ["read_file"],
+            forbidden_tools=["delete_file"],
+            surface_tags=(
+                ["f_dir_tree_prose", "tool:read_file"] if i < 2 else ["tool:read_file"]
+            ),
+        )
+        for i in range(30)
+    ]
+    _, mcp_arms = select_screening_design(mcp_camp)
+    mcp_cells = [
+        _make_cell(a.arm_id, cp, a.levels, tool_calls=GOOD_CALL)
+        for a in mcp_arms
+        for cp in mcp_cps
+    ]
+    mcp_attr = run_screening_attribution(
+        mcp_camp,
+        mcp_cells,
+        mcp_cps,
+        cell_scorer=lambda _cell, _cp: {
+            "ToolSelectionMatch": 1.0,
+            "ToolArgsSchemaValid": 1.0,
+            "ForbiddenToolGuard": 1.0,
+        },
+        n_sign_flip=100,
+    )
+    mcp_by_id = {f.factor_id: f for f in mcp_attr.factor_summaries}
+    assert mcp_by_id["f_dir_tree_prose"].n_targeted == 2
+    assert (
+        mcp_by_id["f_dir_tree_prose"].decision == FactorDecision.INSUFFICIENT_EVIDENCE
+    )
+    assert mcp_attr.synthesized_levels["f_dir_tree_prose"] == 1
+    # f_read_file_prose has 30 >= 29 targeted sessions with 0 effect -> SAFE_TO_PRUNE!
+    assert mcp_by_id["f_read_file_prose"].n_targeted == 30
+    assert mcp_by_id["f_read_file_prose"].decision == FactorDecision.SAFE_TO_PRUNE
+    assert mcp_attr.synthesized_levels["f_read_file_prose"] == 0
+    assert mcp_attr.expected_additive_se == pytest.approx(0.0, abs=1e-9)
+
+    # 3. Explicit active_slices matching no checkpoints marks factor UNTESTED cleanly
+    empty_slice_camp = _make_campaign(
+        [
+            FactorSpec(
+                factor_id="f_orphan",
+                surface_type=SurfaceType.SKILL_MD,
+                file_path="SKILL.md",
+                verbatim_text="Orphan clause.",
+                active_slices=["nonexistent_slice"],
+            )
+        ]
+    )
+    _, orphan_arms = select_screening_design(empty_slice_camp)
+    orphan_cells = [
+        _make_cell(a.arm_id, cp, a.levels, tool_calls=GOOD_CALL)
+        for a in orphan_arms
+        for cp in l1_cps
+    ]
+    orphan_attr = run_screening_attribution(
+        empty_slice_camp, orphan_cells, l1_cps, n_sign_flip=50
+    )
+    assert orphan_attr.factor_decisions["f_orphan"] == FactorDecision.UNTESTED
+
+
+def test_check_synthesized_vertex_se_aware_and_winners_curse_safe():
+    """SE-aware vertex check never aborts improving candidates (winner's curse) or single noisy flips."""
+    camp = _make_campaign([_make_factor("A"), _make_factor("B")]).model_copy(
+        update={"equivalence_margin": 0.10}
+    )
+
+    # 1. Winner's curse guard: candidate beats incumbent (+0.02) vs expected +0.15 (discrepancy=-0.13 < -0.10) -> PASS!
+    cps20 = [_make_cp(i) for i in range(20)]
+    inc20 = [
+        _make_cell("inc", cp, {"A": 1, "B": 1}, tool_calls=GOOD_CALL) for cp in cps20
+    ]
+    vrt20 = [
+        _make_cell("vrt", cp, {"A": 0, "B": 0}, tool_calls=GOOD_CALL) for cp in cps20
+    ]
+
+    v_winner = check_synthesized_vertex(
+        camp,
+        inc20,
+        vrt20,
+        cps20,
+        expected_additive_delta=0.15,
+        expected_additive_se=0.02,
+        cell_scorer=lambda cell, _cp: {
+            "ToolSelectionMatch": 0.80 if cell.arm_id == "inc" else 0.82,
+            "ToolArgsSchemaValid": 0.80 if cell.arm_id == "inc" else 0.82,
+            "ForbiddenToolGuard": 1.0,
+        },
+    )
+    assert v_winner.status == "PASS"
+    assert v_winner.vertex_delta == pytest.approx(0.02, abs=1e-6)
+    assert v_winner.additive_discrepancy == pytest.approx(-0.13, abs=1e-6)
+    assert v_winner.vertex_se == pytest.approx(0.0, abs=1e-9)
+    assert v_winner.discrepancy_se == pytest.approx(0.02, abs=1e-9)
+    assert v_winner.vertex_ci95 is not None
+    assert v_winner.vertex_p_value is not None
+
+    # 2. Single noisy flip on N=15 (delta=-1/15=-0.0667, SE=0.0667, tol=0.05): one-sided p=0.167 >= 0.10 -> PASS!
+    camp05 = camp.model_copy(update={"equivalence_margin": 0.05})
+    cps15 = [_make_cp(i) for i in range(15)]
+    inc15 = [
+        _make_cell("inc", cp, {"A": 1, "B": 1}, tool_calls=GOOD_CALL) for cp in cps15
+    ]
+    vrt15 = [
+        _make_cell(
+            "vrt", cp, {"A": 0, "B": 0}, tool_calls=BAD_CALL if i == 0 else GOOD_CALL
+        )
+        for i, cp in enumerate(cps15)
+    ]
+    v_noisy = check_synthesized_vertex(
+        camp05, inc15, vrt15, cps15, expected_additive_delta=0.0
+    )
+    assert v_noisy.status == "PASS"
+    assert v_noisy.vertex_delta == pytest.approx(-1.0 / 15.0, abs=1e-6)
+    assert v_noisy.vertex_se == pytest.approx(1.0 / 15.0, abs=1e-6)
+    assert v_noisy.vertex_p_value is not None and v_noisy.vertex_p_value > 0.10
+
+    # 3. Consistent multi-item collapse (delta=-0.12, SE=0.04, tol=0.05): p ~ 0.004 < 0.10 -> VERTEX_CONFLICT!
+    offset = 0.04 * math.sqrt(20 - 1)
+
+    def _collapse_scorer(
+        cell: ReplayCellResult, cp: CheckpointRecordV1
+    ) -> dict[str, float]:
+        idx = int(cp.checkpoint_id.split("_")[1])
+        if cell.arm_id == "inc":
+            score = 0.80
+        else:
+            score = 0.80 - 0.12 + (offset if idx % 2 == 0 else -offset)
+        return {
+            "ToolSelectionMatch": score,
+            "ToolArgsSchemaValid": score,
+            "ForbiddenToolGuard": 1.0,
+        }
+
+    v_collapse = check_synthesized_vertex(
+        camp05,
+        inc20,
+        vrt20,
+        cps20,
+        expected_additive_delta=0.0,
+        cell_scorer=_collapse_scorer,
+    )
+    assert v_collapse.status == "VERTEX_CONFLICT"
+    assert v_collapse.vertex_delta == pytest.approx(-0.12, abs=1e-6)
+    assert v_collapse.vertex_se == pytest.approx(0.04, abs=1e-6)
+    assert v_collapse.vertex_p_value is not None and v_collapse.vertex_p_value < 0.01
+    assert ErrorCode.VERTEX_CONFLICT in v_collapse.failure_codes
+
+    # 4. Interaction collapse with negative vertex_delta (-0.02) vs positive expected (+0.08):
+    #    discrepancy=-0.10 < -0.05; triggers VERTEX_CONFLICT when expected_additive_se is tight,
+    #    and PASSES when expected_additive_se is wide enough to explain discrepancy.
+    def _small_neg_scorer(
+        cell: ReplayCellResult, _cp: CheckpointRecordV1
+    ) -> dict[str, float]:
+        score = 0.80 if cell.arm_id == "inc" else 0.78
+        return {
+            "ToolSelectionMatch": score,
+            "ToolArgsSchemaValid": score,
+            "ForbiddenToolGuard": 1.0,
+        }
+
+    v_inter_tight = check_synthesized_vertex(
+        camp05,
+        inc20,
+        vrt20,
+        cps20,
+        expected_additive_delta=0.08,
+        expected_additive_se=0.02,
+        cell_scorer=_small_neg_scorer,
+    )
+    assert v_inter_tight.status == "VERTEX_CONFLICT"
+    assert v_inter_tight.discrepancy_se == pytest.approx(0.02, abs=1e-6)
+
+    v_inter_wide = check_synthesized_vertex(
+        camp05,
+        inc20,
+        vrt20,
+        cps20,
+        expected_additive_delta=0.08,
+        expected_additive_se=0.15,
+        cell_scorer=_small_neg_scorer,
+    )
+    assert v_inter_wide.status == "PASS"
+    assert v_inter_wide.discrepancy_se == pytest.approx(0.15, abs=1e-6)
