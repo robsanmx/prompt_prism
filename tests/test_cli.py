@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from prompt_prism.cli.main import main as cli_main
+from prompt_prism.core.exit_codes import ExitCode
 
 
 def _run_cli_inproc(capsys: Any, argv: Sequence[str]) -> tuple[int, str, str]:
@@ -41,7 +42,7 @@ def test_cli_list_designs(capsys):
     rc_bad, stdout_bad, stderr_bad = _run_cli_inproc(
         capsys, ["list-designs", "--factors", "0"]
     )
-    assert rc_bad == 1
+    assert rc_bad == int(ExitCode.INVALID_SCHEMA)
     assert stdout_bad == ""
     assert "--factors must be >= 1" in stderr_bad
 
@@ -57,21 +58,21 @@ def test_cli_generate_design(capsys):
     rc_bad_k, out_bad_k, err_bad_k = _run_cli_inproc(
         capsys, ["design", "--factors", "0"]
     )
-    assert rc_bad_k == 1
+    assert rc_bad_k == int(ExitCode.INVALID_SCHEMA)
     assert out_bad_k == ""
     assert "--factors must be >= 1" in err_bad_k
 
     rc_bad_r, out_bad_r, err_bad_r = _run_cli_inproc(
         capsys, ["design", "--factors", "5", "--runs", "0"]
     )
-    assert rc_bad_r == 1
+    assert rc_bad_r == int(ExitCode.INVALID_SCHEMA)
     assert out_bad_r == ""
     assert "--runs must be >= 1" in err_bad_r
 
     rc_impossible, out_imp, err_imp = _run_cli_inproc(
         capsys, ["design", "--factors", "50", "--runs", "4"]
     )
-    assert rc_impossible == 1
+    assert rc_impossible == int(ExitCode.INVALID_SCHEMA)
     assert out_imp == ""
     assert "Error:" in err_imp
 
@@ -372,7 +373,7 @@ def test_cli_certify_and_verify_cert_fail_closed(tmp_path, capsys):
     assert rc_human == 0, err_human
     assert "Valid:               True" in out_human
 
-    # 2. Provider model version swap fails closed (exit code 1, no passing badge)
+    # 2. Provider model version swap fails closed (exit code 4 INTEGRITY_OR_DRIFT, no passing badge)
     verify_drift_args = [
         "verify-cert",
         "--cert",
@@ -392,7 +393,7 @@ def test_cli_certify_and_verify_cert_fail_closed(tmp_path, capsys):
         "word_paraphrase_1",
     ]
     rc_drift, out_drift, _ = _run_cli_inproc(capsys, [*verify_drift_args, "--json"])
-    assert rc_drift == 1
+    assert rc_drift == int(ExitCode.INTEGRITY_OR_DRIFT)
     v_drift = json.loads(out_drift)
     assert v_drift["valid"] is False
     assert v_drift["evidence_state"] == "predicted"
@@ -400,7 +401,7 @@ def test_cli_certify_and_verify_cert_fail_closed(tmp_path, capsys):
     assert "OUT-OF-ENVELOPE" in v_drift["badge_label"]
 
     rc_drift_h, out_drift_h, _ = _run_cli_inproc(capsys, verify_drift_args)
-    assert rc_drift_h == 1
+    assert rc_drift_h == int(ExitCode.INTEGRITY_OR_DRIFT)
     assert "Refusal Reasons:" in out_drift_h
 
 
@@ -490,7 +491,7 @@ def test_cli_design_plan_optional_factors_consistency_and_nested_outputs(
     rc_mis, out_mis, err_mis = _run_cli_inproc(
         capsys, ["design", "--factors", "4", "--plan", "2(5-1)V"]
     )
-    assert rc_mis == 1
+    assert rc_mis == int(ExitCode.INVALID_SCHEMA)
     assert out_mis == ""
     assert "Conflicting arguments" in err_mis
 
@@ -498,13 +499,13 @@ def test_cli_design_plan_optional_factors_consistency_and_nested_outputs(
     rc_unk, out_unk, err_unk = _run_cli_inproc(
         capsys, ["design", "--plan", "bogus_plan_999"]
     )
-    assert rc_unk == 1
+    assert rc_unk == int(ExitCode.INVALID_SCHEMA)
     assert out_unk == ""
     assert "not found in catalog" in err_unk
 
     # Neither --factors nor --plan fails cleanly to stderr
     rc_none, out_none, err_none = _run_cli_inproc(capsys, ["design"])
-    assert rc_none == 1
+    assert rc_none == int(ExitCode.INVALID_SCHEMA)
     assert out_none == ""
     assert "Specify --factors" in err_none
 
@@ -519,7 +520,7 @@ def test_cli_error_streams_malformed_inputs(tmp_path, capsys):
         capsys,
         ["diagnose", "--data", str(tmp_path / "missing.csv"), "--target", "a"],
     )
-    assert rc_nf == 1
+    assert rc_nf == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "not found" in err_nf
 
     # Malformed JSONL & non-object JSONL & empty CSV fail cleanly to stderr (no traceback)
@@ -528,7 +529,7 @@ def test_cli_error_streams_malformed_inputs(tmp_path, capsys):
     rc_jsonl, _, err_jsonl = _run_cli_inproc(
         capsys, ["diagnose", "--data", str(bad_jsonl), "--target", "a"]
     )
-    assert rc_jsonl == 1
+    assert rc_jsonl == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "Error:" in err_jsonl
     assert "Traceback" not in err_jsonl
 
@@ -537,7 +538,7 @@ def test_cli_error_streams_malformed_inputs(tmp_path, capsys):
     rc_arr, _, err_arr = _run_cli_inproc(
         capsys, ["diagnose", "--data", str(arr_jsonl), "--target", "a"]
     )
-    assert rc_arr == 1
+    assert rc_arr == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "expected JSON object" in err_arr
 
     empty_csv = tmp_path / "empty.csv"
@@ -545,7 +546,7 @@ def test_cli_error_streams_malformed_inputs(tmp_path, capsys):
     rc_csv, _, err_csv = _run_cli_inproc(
         capsys, ["diagnose", "--data", str(empty_csv), "--target", "a"]
     )
-    assert rc_csv == 1
+    assert rc_csv == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "Error:" in err_csv
     assert "Traceback" not in err_csv
 
@@ -553,7 +554,7 @@ def test_cli_error_streams_malformed_inputs(tmp_path, capsys):
     rc_mt, _, err_mt = _run_cli_inproc(
         capsys, ["diagnose", "--data", str(data_p), "--target", "nonexistent_metric"]
     )
-    assert rc_mt == 1
+    assert rc_mt == int(ExitCode.INVALID_SCHEMA)
     assert "not found in dataset" in err_mt
 
     # Bad --token-costs (non-int, float, negative, missing key, missing '=') exit cleanly via stderr
@@ -570,7 +571,7 @@ def test_cli_error_streams_malformed_inputs(tmp_path, capsys):
                 bad_cost,
             ],
         )
-        assert rc_tc == 1
+        assert rc_tc == int(ExitCode.INVALID_SCHEMA)
         assert "Error:" in err_tc
         assert "Traceback" not in err_tc
 
@@ -680,7 +681,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
     rc_disjoint, _, err_disjoint = _run_cli_inproc(
         capsys, [*base_args, "--data", str(disjoint_csv)]
     )
-    assert rc_disjoint == 1
+    assert rc_disjoint == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "Strict 1:1 'sample_id' pairing violated" in err_disjoint
 
     # 2. Duplicate sample_ids in ref or pert MUST be rejected
@@ -689,7 +690,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
     dup_csv = tmp_path / "dup.csv"
     pd.DataFrame(dup_rows).to_csv(dup_csv, index=False)
     rc_dup, _, err_dup = _run_cli_inproc(capsys, [*base_args, "--data", str(dup_csv)])
-    assert rc_dup == 1
+    assert rc_dup == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "Duplicate 'sample_id'" in err_dup
 
     dup_pert_rows = _build_cert_rows(30)
@@ -699,7 +700,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
     rc_dup_p, _, err_dup_p = _run_cli_inproc(
         capsys, [*base_args, "--data", str(dup_pert_csv)]
     )
-    assert rc_dup_p == 1
+    assert rc_dup_p == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "Duplicate 'sample_id' value(s) in perturbation environment" in err_dup_p
 
     # 3. Extra sample_id in pert MUST be rejected
@@ -717,7 +718,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
     rc_extra, _, err_extra = _run_cli_inproc(
         capsys, [*base_args, "--data", str(extra_csv)]
     )
-    assert rc_extra == 1
+    assert rc_extra == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "extra/unmatched sample_id" in err_extra
 
     # 4. Null/blank returned_model_version MUST NOT be silently dropped
@@ -728,7 +729,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
     rc_null_ver, _, err_null_ver = _run_cli_inproc(
         capsys, [*base_args, "--data", str(null_ver_csv)]
     )
-    assert rc_null_ver == 1
+    assert rc_null_ver == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "missing/null value(s)" in err_null_ver
 
     blank_ver_rows = _build_cert_rows(30)
@@ -738,7 +739,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
     rc_blank_ver, _, err_blank_ver = _run_cli_inproc(
         capsys, [*base_args, "--data", str(blank_ver_csv)]
     )
-    assert rc_blank_ver == 1
+    assert rc_blank_ver == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "empty/blank value(s)" in err_blank_ver
 
     # 4b. Certify validation edge cases (missing col, null env/sample, missing ref, bad version-col, ref in --envs, absent env)
@@ -749,7 +750,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
     rc_mc, _, err_mc = _run_cli_inproc(
         capsys, [*base_args, "--data", str(missing_col_csv)]
     )
-    assert rc_mc == 1
+    assert rc_mc == int(ExitCode.INVALID_SCHEMA)
     assert "required column 'env_id' not found" in err_mc
 
     null_env_rows = _build_cert_rows(10)
@@ -759,7 +760,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
     rc_ne, _, err_ne = _run_cli_inproc(
         capsys, [*base_args, "--data", str(null_env_csv)]
     )
-    assert rc_ne == 1
+    assert rc_ne == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "missing/null values" in err_ne
 
     null_sid_rows = _build_cert_rows(10)
@@ -769,7 +770,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
     rc_ns, _, err_ns = _run_cli_inproc(
         capsys, [*base_args, "--data", str(null_sid_csv)]
     )
-    assert rc_ns == 1
+    assert rc_ns == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "missing/null values" in err_ns
 
     no_ref_csv = tmp_path / "no_ref.csv"
@@ -777,7 +778,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
         no_ref_csv, index=False
     )
     rc_nr, _, err_nr = _run_cli_inproc(capsys, [*base_args, "--data", str(no_ref_csv)])
-    assert rc_nr == 1
+    assert rc_nr == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "reference environment 'ref' not found" in err_nr
 
     ok_small_csv = tmp_path / "small.csv"
@@ -785,14 +786,14 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
     rc_ref_in_envs, _, err_ref_in_envs = _run_cli_inproc(
         capsys, [*base_args, "--data", str(ok_small_csv), "--envs", "ref", "fmt_ws"]
     )
-    assert rc_ref_in_envs == 1
+    assert rc_ref_in_envs == int(ExitCode.INVALID_SCHEMA)
     assert "cannot also be listed in --envs" in err_ref_in_envs
 
     rc_bad_vc, _, err_bad_vc = _run_cli_inproc(
         capsys,
         [*base_args, "--data", str(ok_small_csv), "--version-col", "no_such_col"],
     )
-    assert rc_bad_vc == 1
+    assert rc_bad_vc == int(ExitCode.INVALID_SCHEMA)
     assert "not found in dataset" in err_bad_vc
 
     # Non-numeric ref & pert scores fail cleanly
@@ -801,7 +802,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
     bad_num_csv = tmp_path / "bad_num.csv"
     pd.DataFrame(bad_num_rows).to_csv(bad_num_csv, index=False)
     rc_bn, _, err_bn = _run_cli_inproc(capsys, [*base_args, "--data", str(bad_num_csv)])
-    assert rc_bn == 1
+    assert rc_bn == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "Non-numeric values" in err_bn
 
     bad_pnum_rows = _build_cert_rows(10)
@@ -811,7 +812,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
     rc_bpn, _, err_bpn = _run_cli_inproc(
         capsys, [*base_args, "--data", str(bad_pnum_csv)]
     )
-    assert rc_bpn == 1
+    assert rc_bpn == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "Non-numeric values" in err_bpn
 
     # 5. --minimize catches lower-is-better regression as FAIL (and verify-cert MUST NOT report confirmation-validated)
@@ -866,7 +867,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
             "--json",
         ],
     )
-    assert rc_verify_fail == 1
+    assert rc_verify_fail == int(ExitCode.GATE_FAIL)
     v_fail = json.loads(out_verify_fail)
     assert v_fail["valid"] is False
     assert v_fail["evidence_state"] == "predicted"
@@ -931,7 +932,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
     assert rc_ok == 0, err_ok
     assert json.loads(out_ok)["valid"] is True
 
-    # Stricter --max-epsilon refuses cert
+    # Stricter --max-epsilon refuses cert with GATE_FAIL (2)
     rc_eps, out_eps, _ = _run_cli_inproc(
         capsys,
         [
@@ -943,25 +944,25 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
             "0.01",
         ],
     )
-    assert rc_eps == 1
+    assert rc_eps == int(ExitCode.GATE_FAIL)
     assert any(
         "epsilon_exceeds_max" in r for r in json.loads(out_eps)["mismatch_reasons"]
     )
 
-    # Missing --minimize fails closed
+    # Missing --minimize fails closed with INTEGRITY_OR_DRIFT (4)
     rc_dir, out_dir, _ = _run_cli_inproc(
         capsys, [*verify_base, "--prompt-sha256", "sha_prompt_abc"]
     )
-    assert rc_dir == 1
+    assert rc_dir == int(ExitCode.INTEGRITY_OR_DRIFT)
     assert any(
         "maximize_mismatch" in r for r in json.loads(out_dir)["mismatch_reasons"]
     )
 
-    # Wrong --prompt-sha256 fails closed
+    # Wrong --prompt-sha256 fails closed with INTEGRITY_OR_DRIFT (4)
     rc_prompt, out_prompt, _ = _run_cli_inproc(
         capsys, [*verify_base, "--minimize", "--prompt-sha256", "sha_prompt_CHANGED"]
     )
-    assert rc_prompt == 1
+    assert rc_prompt == int(ExitCode.INTEGRITY_OR_DRIFT)
     assert any(
         "prompt_sha256_mismatch" in r
         for r in json.loads(out_prompt)["mismatch_reasons"]
@@ -988,7 +989,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
             "fmt_ws",
         ],
     )
-    assert rc_miss_cert == 1
+    assert rc_miss_cert == int(ExitCode.INTEGRITY_OR_DRIFT)
     assert "not found" in err_miss_cert
 
     bad_cert = tmp_path / "bad_cert.json"
@@ -1013,7 +1014,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
             "fmt_ws",
         ],
     )
-    assert rc_bad_cert == 1
+    assert rc_bad_cert == int(ExitCode.INVALID_SCHEMA)
     assert "Error:" in err_bad_cert
     assert "Traceback" not in err_bad_cert
 
@@ -1029,7 +1030,7 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
                 bad_dec,
             ],
         )
-        assert rc_bad_dec == 1
+        assert rc_bad_dec == int(ExitCode.INVALID_SCHEMA)
         assert "Error:" in err_bad_dec
         assert "Traceback" not in err_bad_dec
 
@@ -1103,7 +1104,7 @@ def test_cli_diagnose_jsonl_and_testset_coverage_branches(tmp_path, capsys):
             str(ts_dir),
         ],
     )
-    assert rc_unfrozen == 1
+    assert rc_unfrozen == int(ExitCode.INTEGRITY_OR_DRIFT)
     assert "not frozen" in err_unfrozen
 
     # Missing TestSet dir rejected cleanly
@@ -1119,7 +1120,7 @@ def test_cli_diagnose_jsonl_and_testset_coverage_branches(tmp_path, capsys):
             str(tmp_path / "no_ts"),
         ],
     )
-    assert rc_miss_ts == 1
+    assert rc_miss_ts == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "Error:" in err_miss_ts
 
     # Freeze and run with factor-name alias token cost ("clause_a=120") + JSONL data
@@ -1170,7 +1171,7 @@ def test_cli_diagnose_jsonl_and_testset_coverage_branches(tmp_path, capsys):
             "discovery",
         ],
     )
-    assert rc_split == 1
+    assert rc_split == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "Pass --split confirmation" in err_split
 
     # Mixed discovery + confirmation data triggers split leakage warning on --split all

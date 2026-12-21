@@ -1,0 +1,322 @@
+"""CLI handlers and parser registration for ``agent {import, export, export-skills-eval}``."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import Any, Dict, Tuple
+
+from ...core.exit_codes import ExitCode
+from .common import _log, _run_handler
+
+
+def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+    from ...agent.errors import AgentHarnessError, ErrorCode
+    from ...agent.importers import (
+        import_agent_traces,
+        import_otel_genai,
+        import_sessions,
+        split_screen_holdout,
+    )
+
+    sources = [
+        bool(args.from_agent_trace),
+        bool(args.from_jsonl),
+        bool(args.from_otel),
+    ]
+    if sum(sources) != 1:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            "Specify exactly one of --from-agent-trace <dir>, --from-jsonl <path>, or --from-otel <path>.",
+        )
+
+    dedupe = not bool(args.no_deduplicate)
+    tools_path = Path(args.tools) if args.tools else None
+    rules_path = Path(args.rules) if args.rules else None
+    if args.from_agent_trace:
+        _log(f"Importing agent-trace v1 sessions from {args.from_agent_trace}...")
+        report = import_agent_traces(
+            Path(args.from_agent_trace),
+            default_slice_id=args.slice_id,
+            deduplicate=dedupe,
+            tools_path=tools_path,
+            rules_path=rules_path,
+        )
+    elif args.from_otel:
+        _log(f"Importing OTel GenAI spans from {args.from_otel}...")
+        report = import_otel_genai(
+            Path(args.from_otel),
+            default_slice_id=args.slice_id,
+            deduplicate=dedupe,
+            tools_path=tools_path,
+            rules_path=rules_path,
+        )
+    else:
+        _log(f"Importing JSONL session transcripts from {args.from_jsonl}...")
+        report = import_sessions(
+            Path(args.from_jsonl),
+            default_slice_id=args.slice_id,
+            deduplicate=dedupe,
+            tools_path=tools_path,
+            rules_path=rules_path,
+        )
+
+    for warning in report.warnings:
+        _log(f"WARNING: {warning}")
+
+    split_res = split_screen_holdout(
+        report.checkpoints,
+        holdout_fraction=float(args.holdout_fraction),
+        seed=int(args.seed),
+        out_dir=Path(args.out_dir),
+    )
+    _log(
+        f"Imported {report.sessions_imported} session(s) -> "
+        f"screen={len(split_res.screen)} ({len(split_res.screen_sessions)} sessions), "
+        f"holdout={len(split_res.holdout)} ({len(split_res.holdout_sessions)} sessions), "
+        f"skipped={len(report.skipped)}."
+    )
+    return (
+        {
+            "ok": True,
+            "command": "import",
+            "source_format": report.source_format,
+            "import_mode": report.import_mode,
+            "rules_matched_checkpoints": report.rules_matched_checkpoints,
+            "warnings": list(report.warnings),
+            "sessions_imported": report.sessions_imported,
+            "deduplicated_count": report.deduplicated_count,
+            "skipped": report.skipped,
+            "screen_count": len(split_res.screen),
+            "holdout_count": len(split_res.holdout),
+            "screen_sessions": split_res.screen_sessions,
+            "holdout_sessions": split_res.holdout_sessions,
+            "screen_path": split_res.screen_path,
+            "holdout_path": split_res.holdout_path,
+            "screen_partition_sha256": split_res.screen_partition_sha256,
+            "holdout_partition_sha256": split_res.holdout_partition_sha256,
+        },
+        int(ExitCode.OK),
+    )
+
+
+def _handle_export(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+    from ...agent.importers import (
+        export_promptfoo,
+        export_skills_eval,
+        load_checkpoints_jsonl,
+    )
+
+    checkpoints = load_checkpoints_jsonl(Path(args.checkpoints))
+    if args.format == "promptfoo":
+        _log(
+            f"Exporting 2-arm Promptfoo bundle ({len(checkpoints)} cases) to {args.out_dir}..."
+        )
+        exported = export_promptfoo(
+            repo_root=Path(args.repo),
+            patch_path=Path(args.patch),
+            checkpoints_path=checkpoints,
+            out_dir=Path(args.out_dir),
+            model_id=args.model,
+            surface_type=args.surface,
+        )
+        _log(
+            f"Exported promptfooconfig.yaml ({exported['case_count']} cases), baseline/, and winner/."
+        )
+    else:
+        _log(
+            f"Exporting 2-arm skills eval bundle ({len(checkpoints)} cases) to {args.out_dir}..."
+        )
+        exported = export_skills_eval(
+            repo_root=Path(args.repo),
+            candidate_patch=Path(args.patch),
+            checkpoints=checkpoints,
+            out_dir=Path(args.out_dir),
+            skill_name=args.skill_name,
+        )
+        _log(
+            f"Exported cases.json ({exported['case_count']} cases), baseline/, and winner/."
+        )
+    return (
+        {"ok": True, "command": "export", "format": args.format, **exported},
+        int(ExitCode.OK),
+    )
+
+
+def _handle_export_skills_eval(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+    from ...agent.importers import export_skills_eval, load_checkpoints_jsonl
+
+    checkpoints = load_checkpoints_jsonl(Path(args.checkpoints))
+    _log(
+        f"Exporting 2-arm skills eval bundle ({len(checkpoints)} cases) to {args.out_dir}..."
+    )
+    exported = export_skills_eval(
+        repo_root=Path(args.repo),
+        candidate_patch=Path(args.patch),
+        checkpoints=checkpoints,
+        out_dir=Path(args.out_dir),
+        skill_name=args.skill_name,
+    )
+    _log(
+        f"Exported cases.json ({exported['case_count']} cases), baseline/, and winner/."
+    )
+    return ({"ok": True, "command": "export-skills-eval", **exported}, int(ExitCode.OK))
+
+
+def register_import_export_subcommands(agent_sub: Any) -> None:
+    """Register ``import``, ``export``, and ``export-skills-eval`` on ``agent_sub``."""
+    # agent import
+    p_imp = agent_sub.add_parser(
+        "import",
+        help="Import .agent-traces/ v1 sessions, JSONL transcripts, or OTel GenAI spans into session-stratified splits",
+    )
+    p_imp.add_argument(
+        "--from-agent-trace",
+        type=str,
+        default=None,
+        help="Path to .agent-traces/ session or parent directory (default: none)",
+    )
+    p_imp.add_argument(
+        "--from-jsonl",
+        type=str,
+        default=None,
+        help="Path to Claude Code / Codex JSONL transcript file or directory (default: none)",
+    )
+    p_imp.add_argument(
+        "--from-otel",
+        type=str,
+        default=None,
+        help="Path to OpenTelemetry GenAI semantic convention JSONL/JSON span file or directory (default: none)",
+    )
+    p_imp.add_argument(
+        "--tools",
+        type=str,
+        default=None,
+        help="Optional OpenAI, MCP, or Anthropic tools JSON file to attach normalized tools[] and arg schemas (default: none)",
+    )
+    p_imp.add_argument(
+        "--rules",
+        type=str,
+        default=None,
+        help="Optional YAML/JSON deterministic rubric rules file enriching checkpoints with expected/forbidden tools and arg schemas (default: none)",
+    )
+    p_imp.add_argument(
+        "--out-dir",
+        type=str,
+        required=True,
+        help="Output directory for screen.jsonl & holdout.jsonl",
+    )
+    p_imp.add_argument(
+        "--slice-id",
+        type=str,
+        default="default",
+        help="Default slice_id assigned when trace metadata omits one (default: default)",
+    )
+    p_imp.add_argument(
+        "--holdout-fraction",
+        type=float,
+        default=0.5,
+        help="Fraction of distinct sessions routed to holdout.jsonl in (0, 1) (default: 0.5)",
+    )
+    p_imp.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic hash seed for session-level screen/holdout splitting (default: 42)",
+    )
+    p_imp.add_argument(
+        "--no-deduplicate",
+        action="store_true",
+        help="Keep multiple checkpoints per (session_id, slice_id) instead of deduplicating",
+    )
+    p_imp.set_defaults(_handler=lambda a: _run_handler(_handle_import, a))
+
+    # agent export (unified exporter: promptfoo or skills-eval)
+    p_export = agent_sub.add_parser(
+        "export",
+        help="Export 2-arm (baseline vs winner) eval bundles in Promptfoo or skills-eval format",
+    )
+    p_export.add_argument(
+        "--format",
+        type=str,
+        choices=("promptfoo", "skills-eval"),
+        required=True,
+        help="Target 2-arm export format: promptfoo or skills-eval",
+    )
+    p_export.add_argument(
+        "--repo",
+        type=str,
+        default=".",
+        help="Target repository root containing baseline artifacts (default: .)",
+    )
+    p_export.add_argument(
+        "--patch", type=str, required=True, help="Path to candidate.patch"
+    )
+    p_export.add_argument(
+        "--checkpoints", type=str, required=True, help="Path to checkpoints JSONL"
+    )
+    p_export.add_argument(
+        "--out-dir",
+        type=str,
+        required=True,
+        help="Output directory for baseline/, winner/, and eval config",
+    )
+    p_export.add_argument(
+        "--model",
+        type=str,
+        default="openai:gpt-4o-mini",
+        help="Provider/model identifier for promptfoo export (default: openai:gpt-4o-mini)",
+    )
+    p_export.add_argument(
+        "--skill-name",
+        type=str,
+        default=None,
+        help="Optional default skill_name metadata for skills-eval export (default: inferred per checkpoint)",
+    )
+    p_export.add_argument(
+        "--surface",
+        type=str,
+        choices=("skill_md", "instructions_md", "mcp_tools"),
+        default=None,
+        help="Optional explicit surface type for promptfoo export (default: auto-detected)",
+    )
+    p_export.set_defaults(_handler=lambda a: _run_handler(_handle_export, a))
+
+    # agent export-skills-eval (backward-compatible alias)
+    p_exp = agent_sub.add_parser(
+        "export-skills-eval",
+        help="Export 2-arm (baseline vs winner) cases.json and fixtures for agent-strace skills eval",
+    )
+    p_exp.add_argument(
+        "--repo",
+        type=str,
+        default=".",
+        help="Target repository root containing baseline skill artifacts (default: .)",
+    )
+    p_exp.add_argument(
+        "--patch", type=str, required=True, help="Path to candidate.patch"
+    )
+    p_exp.add_argument(
+        "--checkpoints", type=str, required=True, help="Path to checkpoints JSONL"
+    )
+    p_exp.add_argument(
+        "--out-dir",
+        type=str,
+        required=True,
+        help="Output directory for cases.json + baseline/ + winner/",
+    )
+    p_exp.add_argument(
+        "--skill-name",
+        type=str,
+        default=None,
+        help="Optional default skill_name metadata written into cases.json (default: inferred per checkpoint)",
+    )
+    p_exp.set_defaults(_handler=lambda a: _run_handler(_handle_export_skills_eval, a))
+
+
+__all__ = [
+    "_handle_export",
+    "_handle_export_skills_eval",
+    "_handle_import",
+    "register_import_export_subcommands",
+]
