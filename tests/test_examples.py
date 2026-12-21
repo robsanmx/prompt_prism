@@ -1,7 +1,7 @@
 """
 End-to-end verification tests for all PromptPrism example scripts.
 
-Verifies that all 5 examples compile, execute cleanly offline with zero
+Verifies that all 4 examples compile, execute cleanly offline with zero
 RuntimeWarnings, produce genuine non-zero factor variance and item-specific
 responses, render real interpolated context, handle missing optional extras
 gracefully, and leave zero artifacts (PNGs / SQLite DBs) in CWD.
@@ -56,7 +56,6 @@ def test_examples_py_compile():
         "rag_prompt_optimization.py",
         "deepeval_golden_dataset_optimization.py",
         "prompt_optimization_tutorial.py",
-        "napkin_math_demo.py",
     }.issubset(names)
 
     for py_file in py_files:
@@ -119,7 +118,6 @@ def test_v2_1_clause_attribution_and_pruning_runs(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.legacy
 def test_rag_prompt_optimization_runs(tmp_path, monkeypatch):
     _strip_provider_keys(monkeypatch)
     repo_root = Path(__file__).parent.parent
@@ -246,7 +244,6 @@ def test_deepeval_live_geval_metric_builder_valid_args(monkeypatch):
 
 
 @pytest.mark.viz
-@pytest.mark.legacy
 def test_prompt_optimization_tutorial_runs(tmp_path, monkeypatch):
     _strip_provider_keys(monkeypatch)
     repo_root = Path(__file__).parent.parent
@@ -296,33 +293,3 @@ def test_prompt_optimization_tutorial_runs(tmp_path, monkeypatch):
     if HAS_MATPLOTLIB:
         assert (explicit_out / "main_effects_plot.png").is_file()
         assert (explicit_out / "pareto_effects_plot.png").is_file()
-
-
-@pytest.mark.legacy
-def test_napkin_math_demo_runs(tmp_path, monkeypatch, capsys):
-    _strip_provider_keys(monkeypatch)
-    repo_root = Path(__file__).parent.parent
-    monkeypatch.syspath_prepend(str(repo_root))
-    monkeypatch.chdir(tmp_path)
-
-    from examples import napkin_math_demo
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        napkin_math_demo.main()
-
-    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
-    assert not runtime_warnings, "Unexpected RuntimeWarning(s): " + "; ".join(
-        str(w.message) for w in runtime_warnings
-    )
-    dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
-    assert any("ANOVAEngine" in str(w.message) for w in dep_warnings)
-
-    stdout = capsys.readouterr().out
-    assert "Napkin Math Demo" in stdout
-    assert "WITH RCBD blocking on sample_id" in stdout
-    assert "WITHOUT blocking" in stdout
-    assert "Napkin arithmetic: marginal contrasts" in stdout
-
-    # Zero artifacts written into CWD
-    assert list(tmp_path.iterdir()) == []

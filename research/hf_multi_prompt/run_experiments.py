@@ -47,11 +47,10 @@ import statsmodels
 from statsmodels.stats.multitest import multipletests
 
 from prompt_prism import (
-    ANOVAEngine,
     FractionalFactorialGenerator,
     FullFactorialGenerator,
-    OptimalPromptFinder,
 )
+from research._legacy import ANOVAEngine, OptimalPromptFinder
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = ROOT / "research" / "hf_multi_prompt" / "data"
@@ -5339,10 +5338,10 @@ def main() -> None:
             "paper_hf/main.tex": sha256_file(PAPER_DIR / "main.tex"),
             "paper_hf/references.bib": sha256_file(PAPER_DIR / "references.bib"),
             "prompt_prism/analysis/anova.py": sha256_file(
-                ROOT / "prompt_prism" / "analysis" / "anova.py"
+                ROOT / "research" / "_legacy" / "anova.py"
             ),
             "prompt_prism/analysis/optimizer.py": sha256_file(
-                ROOT / "prompt_prism" / "analysis" / "optimizer.py"
+                ROOT / "research" / "_legacy" / "optimizer.py"
             ),
             "prompt_prism/design/catalog.py": sha256_file(
                 ROOT / "prompt_prism" / "design" / "catalog.py"
@@ -5457,10 +5456,10 @@ def refresh_paper_outputs_from_saved_results() -> None:
         "paper_hf/main.tex": sha256_file(PAPER_DIR / "main.tex"),
         "paper_hf/references.bib": sha256_file(PAPER_DIR / "references.bib"),
         "prompt_prism/analysis/anova.py": sha256_file(
-            ROOT / "prompt_prism" / "analysis" / "anova.py"
+            ROOT / "research" / "_legacy" / "anova.py"
         ),
         "prompt_prism/analysis/optimizer.py": sha256_file(
-            ROOT / "prompt_prism" / "analysis" / "optimizer.py"
+            ROOT / "research" / "_legacy" / "optimizer.py"
         ),
         "prompt_prism/design/catalog.py": sha256_file(
             ROOT / "prompt_prism" / "design" / "catalog.py"

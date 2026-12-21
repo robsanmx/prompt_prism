@@ -1,17 +1,15 @@
 """
-YAML/JSON configuration and LLM client loaders for PromptPrism test set generation.
+YAML/JSON configuration loaders for PromptPrism test set generation.
 
 Supports:
 - Loading binary/general Factor definitions (`factors.yaml` / `factors.json`) via Pydantic schemas
 - Loading PromptTemplate definitions (`template.yaml` / `template.json`) via Pydantic schemas
 - Loading optional seed example files (`.jsonl`, `.json`, `.yaml`, `.csv`)
-- Resolving `--client module:callable` (core) and optional `--model <name>` via LiteLLM (`cloud` extra)
 """
 
 from __future__ import annotations
 
 import json
-import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
 
@@ -20,10 +18,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..core.factors import Factor, FactorSet, FactorType
-from ..core.llm import LLMClient
 from ..runner.client import LiteLLMClient
-from ..runner.loader import load_client_from_spec as _runner_load_client_from_spec
-from ..runner.loader import resolve_cli_client as _runner_resolve_cli_client
 from ..template.composer import PromptSection, PromptTemplate, TemplateMode
 
 _VALID_CLAUSE_ROLES = frozenset({"conditional_rule", "global_scaffold"})
@@ -453,50 +448,9 @@ def load_seed_examples_file(path: Union[str, Path]) -> List[Dict[str, Any]]:
     return out
 
 
-def load_client_from_spec(spec: str) -> LLMClient:
-    """Deprecated alias for :func:`prompt_prism.runner.loader.load_client_from_spec`.
-
-    Scheduled for removal in v3.0.0.
-    """
-    warnings.warn(
-        "prompt_prism.testgen.loaders.load_client_from_spec is deprecated and will be "
-        "removed in v3.0.0; import from prompt_prism.runner.loader instead.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    return _runner_load_client_from_spec(spec)
-
-
-def resolve_cli_client(
-    *,
-    client_spec: Optional[str] = None,
-    model: Optional[str] = None,
-    role: str = "generator",
-    temperature: Optional[float] = None,
-) -> LLMClient:
-    """Deprecated alias for :func:`prompt_prism.runner.loader.resolve_cli_client`.
-
-    Scheduled for removal in v3.0.0.
-    """
-    warnings.warn(
-        "prompt_prism.testgen.loaders.resolve_cli_client is deprecated and will be "
-        "removed in v3.0.0; import from prompt_prism.runner.loader instead.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    return _runner_resolve_cli_client(
-        client_spec=client_spec,
-        model=model,
-        role=role,
-        temperature=temperature,
-    )
-
-
 __all__ = [
     "LiteLLMClient",
-    "load_client_from_spec",
     "load_factors_file",
     "load_seed_examples_file",
     "load_template_file",
-    "resolve_cli_client",
 ]

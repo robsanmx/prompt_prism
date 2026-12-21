@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from prompt_prism.analysis.anova import ANOVAEngine
+from research._legacy.anova import ANOVAEngine
 from prompt_prism.design.generators import FractionalFactorialGenerator
 from research.experiments.manifest import ExperimentManifest, ProvenanceRecord, sha256_hash
 

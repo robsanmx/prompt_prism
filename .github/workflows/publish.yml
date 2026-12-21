@@ -148,7 +148,7 @@ jobs:
             -o addopts="" \
             "$REPO_ROOT/tests" \
             --ignore="$REPO_ROOT/tests/research" \
-            -m "not legacy and not viz and not deepeval and not live_provider" \
+            -m "not viz and not deepeval and not live_provider" \
             -v --strict-markers
 
       - name: Upload build artifacts

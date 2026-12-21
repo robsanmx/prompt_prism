@@ -150,6 +150,8 @@ def test_unified_skills_and_demo_fixtures_byte_parity_and_no_stale_versions():
             if path.is_file() and "2.1.0" in path.read_text(encoding="utf-8"):
                 stale_hits.append(str(path.relative_to(REPO_ROOT)))
     assert stale_hits == [], f"Stale 2.1.0 references found in skills: {stale_hits}"
+    # Deprecated underscore skill path has been removed
+    assert not (REPO_ROOT / ".agents" / "skills" / "prompt_prism").exists()
 
 
 def test_skill_md_frontmatter_context_firewall_and_verified_cli_flags():

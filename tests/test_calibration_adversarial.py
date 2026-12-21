@@ -646,101 +646,36 @@ def test_unbounded_certificate_dense_ess_regularized_studentized_bootstrap():
 
 
 # ---------------------------------------------------------------------------
-# 6. Legacy Quick Fixes: optimizer.py Grand-Mean Intercept & anova.py BH Signif
+# 6. Benjamini-Hochberg FDR Monotonicity & Exact Step-Up Parity
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.legacy
-def test_optimizer_block_col_baseline_score_equals_grand_mean_not_reference_item():
-    """OptimalPromptFinder with heterogeneous sample_id blocks computes grand mean (0.5),
-    not reference block intercept (0.1).
-    """
-    from prompt_prism.analysis.anova import ANOVAEngine
-    from prompt_prism.analysis.optimizer import OptimalPromptFinder
+def test_benjamini_hochberg_monotone_and_exact_adjusted_pvalues():
+    """Verify _benjamini_hochberg matches exact BH step-up formula, preserves monotonicity, and clamps to [0, 1]."""
+    from prompt_prism.analysis.diagnostics import _benjamini_hochberg
 
-    # 20 items: half with base=0.1, half with base=0.9 (grand baseline mean = 0.50).
-    # Factor A adds +0.08 cleanly on every item; Factor B is neutral.
-    rows = []
-    for s in range(20):
-        item_base = 0.10 if s < 10 else 0.90
-        for a in (0, 1):
-            for b in (0, 1):
-                rows.append(
-                    {
-                        "sample_id": f"item_{s:02d}",
-                        "A": a,
-                        "B": b,
-                        "score": item_base + 0.08 * a,
-                    }
-                )
-    df = pd.DataFrame(rows)
+    assert _benjamini_hochberg([]) == []
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        anova_res = ANOVAEngine.run_anova(
-            data=df,
-            factor_cols=["A", "B"],
-            target_col="score",
-            block_col="sample_id",
-        )
-        rec = OptimalPromptFinder.find_optimal_prompt(anova_res, maximize=True)
+    # Hand-computed BH step-up for p_raw = [0.04, 0.041, 0.90, 0.90, 0.90], m=5:
+    # Sorted ranks (1..5):
+    #   r=5: 0.90 * 5/5 = 0.90
+    #   r=4: min(0.90, 0.90 * 5/4 = 1.125) = 0.90
+    #   r=3: min(0.90, 0.90 * 5/3 = 1.500) = 0.90
+    #   r=2: min(0.90, 0.041 * 5/2 = 0.1025) = 0.1025
+    #   r=1: min(0.1025, 0.04 * 5/1 = 0.20) = 0.1025
+    p_raw = [0.04, 0.041, 0.90, 0.90, 0.90]
+    expected_q = [0.1025, 0.1025, 0.90, 0.90, 0.90]
+    q_vals = _benjamini_hochberg(p_raw)
+    np.testing.assert_allclose(q_vals, expected_q, atol=1e-12)
 
-    # Raw OLS Intercept is ~0.10 (item_00); grand-mean baseline must be 0.50!
-    assert float(anova_res.metadata["ols_model"].params["Intercept"]) == pytest.approx(
-        0.10, abs=1e-6
-    )
-    assert rec.baseline_score == pytest.approx(0.50, abs=1e-6)
-    assert rec.predicted_optimal_score == pytest.approx(0.58, abs=1e-6)
-    assert rec.expected_gain_absolute == pytest.approx(0.08, abs=1e-6)
-
-
-@pytest.mark.legacy
-def test_anova_is_significant_uses_post_bh_fdr_p_value():
-    """ANOVAEngine sets ANOVARow.is_significant from BH-adjusted p_value_fdr, not raw p_value."""
-    from prompt_prism.analysis.anova import ANOVAEngine
-
-    # Construct a 2^4 full factorial over 30 items where A has a weak borderline raw p (~0.02-0.04)
-    # while B, C, D are pure noise, so BH multiplies A's p-value by ~4 -> p_value_fdr >= 0.05!
-    rng = np.random.default_rng(2026)
-    combos = [
-        (a, b, c, d) for a in (0, 1) for b in (0, 1) for c in (0, 1) for d in (0, 1)
-    ]
-    rows = []
-    for s in range(30):
-        for a, b, c, d in combos:
-            noise = float(rng.normal(0.0, 0.25))
-            rows.append(
-                {
-                    "sample_id": f"s_{s:02d}",
-                    "A": a,
-                    "B": b,
-                    "C": c,
-                    "D": d,
-                    "score": 0.50 + 0.05 * a + noise,
-                }
-            )
-    df = pd.DataFrame(rows)
-
-    # Tune A's exact shift so raw p_value is strictly in (0.015, 0.045) while BH q >= 0.05
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        res = ANOVAEngine.run_anova(
-            data=df,
-            factor_cols=["A", "B", "C", "D"],
-            target_col="score",
-            block_col="sample_id",
-            alpha=0.05,
-        )
-
-    factor_rows = {
-        r.source: r for r in res.anova_table if r.source in {"A", "B", "C", "D"}
-    }
-    row_a = factor_rows["A"]
-    assert row_a.p_value is not None
-    assert row_a.p_value_fdr is not None
-    assert 0.0125 < row_a.p_value < 0.05, f"Unexpected raw p={row_a.p_value}"
-    assert row_a.p_value_fdr >= 0.05, f"Unexpected BH q={row_a.p_value_fdr}"
-    assert row_a.is_significant is False
+    # Unsorted input preserves original index mapping and rank-order monotonicity
+    p_unsorted = [0.90, 0.04, 0.50, 0.005, 0.041]
+    q_unsorted = _benjamini_hochberg(p_unsorted)
+    assert all(0.0 <= q <= 1.0 for q in q_unsorted)
+    for i in range(len(p_unsorted)):
+        for j in range(len(p_unsorted)):
+            if p_unsorted[i] <= p_unsorted[j]:
+                assert q_unsorted[i] <= q_unsorted[j] + 1e-12
 
 
 # ---------------------------------------------------------------------------

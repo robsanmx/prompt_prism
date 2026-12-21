@@ -9,8 +9,7 @@ Demonstrates:
   across N=20 RAG benchmark items (including unanswerable out-of-context items).
 - Primary calibrated attribution and TOST pruning via ``exp.diagnose()`` and
   static prompt materialization via ``exp.build_prompt_template(audit)``.
-- Optional secondary legacy exploratory ANOVA (only when ``prompt-prism[legacy]``
-  is installed) and DeepEval judge call estimation (only when ``prompt-prism[deepeval]``
+- Optional DeepEval judge call estimation (only when ``prompt-prism[deepeval]``
   is installed), with zero files written to CWD.
 """
 
@@ -19,7 +18,6 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import re
-import warnings
 from typing import Any, Dict, List, Sequence, Tuple, Union
 
 import prompt_prism
@@ -397,21 +395,7 @@ def main() -> Dict[str, Any]:
     )
     assert "{context}" not in _flatten_prompt(sample_pruned)
 
-    # 6. Secondary Exploratory Output: Legacy ANOVA (only if [legacy] is installed)
-    legacy_report = None
-    if _has_optional_module("statsmodels"):
-        print("\n" + "-" * 74)
-        print("Secondary Exploratory Output: Legacy RCBD ANOVA ([legacy] installed)")
-        print("-" * 74)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            legacy_report = exp.analyze()
-        print(
-            f"Legacy ANOVA R^2={legacy_report.anova_result.r_squared:.4f} "
-            f"(secondary exploratory only; use exp.diagnose() for pruning decisions)."
-        )
-
-    # 7. Optional DeepEval Judge budget preview (in-memory JudgeCache, zero files in CWD)
+    # 6. Optional DeepEval Judge budget preview (in-memory JudgeCache, zero files in CWD)
     if _has_optional_module("deepeval"):
         from prompt_prism.evaluation.deepeval_metrics import deepeval_metric
         from prompt_prism.evaluation.judge_cache import JudgeCache
@@ -453,7 +437,6 @@ def main() -> Dict[str, Any]:
         "results": results,
         "audit": audit,
         "pruned_template": pruned_template,
-        "legacy_report": legacy_report,
     }
 
 

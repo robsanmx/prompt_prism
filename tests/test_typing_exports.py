@@ -38,7 +38,9 @@ def test_root_package_all_lazy_exports_and_type_checking_parity():
     tc_names = _extract_type_checking_names(init_path)
     all_set = set(prompt_prism.__all__)
     lazy_set = set(prompt_prism._LAZY_EXPORTS.keys())
-    deprecated_set = set(prompt_prism._DEPRECATED_EXPORTS.keys())
+
+    # _DEPRECATED_EXPORTS has been retired
+    assert not hasattr(prompt_prism, "_DEPRECATED_EXPORTS")
 
     # Every lazy export must appear in __all__ and in TYPE_CHECKING
     assert lazy_set.issubset(all_set), f"Missing from __all__: {lazy_set - all_set}"
@@ -47,14 +49,11 @@ def test_root_package_all_lazy_exports_and_type_checking_parity():
     ), f"Missing from TYPE_CHECKING: {lazy_set - tc_names}"
 
     # Every public __all__ name except __version__ (imported directly) must appear in TYPE_CHECKING
-    expected_tc = (all_set - {"__version__"}) | deprecated_set
+    expected_tc = all_set - {"__version__"}
     assert expected_tc == tc_names, (
         f"TYPE_CHECKING mismatch: extra={tc_names - expected_tc}, "
         f"missing={expected_tc - tc_names}"
     )
-
-    # Deprecated exports stay out of __all__
-    assert not (deprecated_set & all_set)
 
     # Resolve all non-optional exports via getattr
     optional_guarded = set()
@@ -63,12 +62,9 @@ def test_root_package_all_lazy_exports_and_type_checking_parity():
             {
                 "plot_main_effects",
                 "plot_pareto_effects",
-                "plot_interaction_effects",
                 "generate_ascii_pareto",
             }
         )
-    if importlib.util.find_spec("statsmodels") is None:
-        optional_guarded.update({"ANOVAEngine", "ANOVAResult", "ANOVARow"})
     for name in sorted(all_set - optional_guarded):
         assert hasattr(prompt_prism, name), f"prompt_prism missing exported {name!r}"
 
@@ -141,11 +137,28 @@ def test_subpackage_lazy_getattr_and_dir_contracts():
     import prompt_prism.cli as cli_pkg
     import prompt_prism.evaluation as eval_pkg
 
-    # Root __dir__, lazy agent attribute, deprecated warning, and missing attr
+    # Root __dir__, lazy agent attribute, and retired legacy exports raise AttributeError
     assert set(prompt_prism.__all__).issubset(set(dir(prompt_prism)))
     assert prompt_prism.agent is agent_pkg
-    with pytest.warns(DeprecationWarning, match="PROMOTED_TO_DEFAULT_PUBLIC_API"):
-        _ = getattr(prompt_prism, "PROMOTED_TO_DEFAULT_PUBLIC_API")
+    for retired in (
+        "ANOVAEngine",
+        "ANOVAResult",
+        "ANOVARow",
+        "EffectAnalyzer",
+        "FactorEffect",
+        "InteractionEffect",
+        "OptimalPromptFinder",
+        "OptimalPromptRecommendation",
+        "ExperimentalTwoStageSelector",
+        "build_selection_report_from_recommendation",
+        "AnalysisReport",
+        "PromptSelectionReport",
+        "PROMOTED_TO_DEFAULT_PUBLIC_API",
+        "REAL_V4_REGISTERED_VERDICT",
+        "plot_interaction_effects",
+    ):
+        with pytest.raises(AttributeError):
+            _ = getattr(prompt_prism, retired)
     with pytest.raises(AttributeError):
         _ = getattr(prompt_prism, "_definitely_missing_export_")
     with pytest.raises(AttributeError):

@@ -511,12 +511,11 @@ def test_auto_detect_binary_factors_excludes_v2_2_agent_metrics_and_metadata():
 def test_top_level_exports_all_type_checking_and_module_entrypoint():
     all_set = set(prompt_prism.__all__)
     lazy_set = set(prompt_prism._LAZY_EXPORTS.keys())
-    deprecated_set = set(prompt_prism._DEPRECATED_EXPORTS.keys())
 
+    assert not hasattr(prompt_prism, "_DEPRECATED_EXPORTS")
     assert lazy_set.issubset(all_set), f"Missing from __all__: {lazy_set - all_set}"
     assert "agent" in all_set
     assert "__version__" in all_set
-    assert deprecated_set.isdisjoint(all_set)
 
     # AST-verify every _LAZY_EXPORTS symbol + 'agent' is imported inside `if TYPE_CHECKING:`
     init_src = (REPO_ROOT / "prompt_prism" / "__init__.py").read_text(encoding="utf-8")

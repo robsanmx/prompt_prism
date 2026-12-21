@@ -1,4 +1,4 @@
-"""CLI subcommands for calibrated diagnostics (`diagnose`) and legacy ANOVA (`analyze`)."""
+"""CLI subcommand for calibrated prompt diagnostics (`diagnose`)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from .common import (
     auto_detect_binary_factors,
-    ensure_parent_dir,
     exit_error,
     load_tabular,
     parse_token_costs,
@@ -23,68 +22,7 @@ if TYPE_CHECKING:
 
 
 def register_subcommands(subparsers: Any) -> None:
-    """Register ``analyze`` and ``diagnose`` subcommands."""
-    # Command: analyze (legacy pooled-RCBD ANOVA)
-    analyze_parser = subparsers.add_parser(
-        "analyze",
-        help="Run legacy ANOVA and optimal prompt analysis on experiment results CSV/JSONL (evidence tier: predicted)",
-    )
-    analyze_parser.add_argument(
-        "--data",
-        "-d",
-        type=str,
-        required=True,
-        help="Path to experiment results CSV or JSONL",
-    )
-    analyze_parser.add_argument(
-        "--target", "-t", type=str, required=True, help="Target metric column name"
-    )
-    analyze_parser.add_argument(
-        "--factors",
-        "-f",
-        nargs="+",
-        help="Factor column names (auto-detected if omitted)",
-    )
-    analyze_parser.add_argument(
-        "--block-by",
-        "-b",
-        type=str,
-        default="sample_id",
-        help="Blocking column (default: sample_id)",
-    )
-    analyze_parser.add_argument(
-        "--alpha",
-        "-a",
-        type=float,
-        default=0.05,
-        help="Significance alpha threshold (default: 0.05)",
-    )
-    analyze_parser.add_argument(
-        "--strategy",
-        "-s",
-        type=str,
-        choices=("additive", "screen_best", "interaction_2fi", "auto"),
-        default="additive",
-        help="Selection strategy (default: additive)",
-    )
-    analyze_parser.add_argument(
-        "--include-interactions",
-        action="store_true",
-        help="Fit 2-factor interaction terms (recommended on Resolution V+ designs)",
-    )
-    analyze_parser.add_argument(
-        "--minimize",
-        action="store_true",
-        help="Minimize target metric instead of maximizing (e.g. for latency or error rate)",
-    )
-    analyze_parser.add_argument(
-        "--output-report",
-        "-o",
-        type=str,
-        help="Save report to Markdown (.md) or HTML (.html)",
-    )
-    analyze_parser.set_defaults(_handler=handle_analyze)
-
+    """Register the ``diagnose`` subcommand."""
     # Command: diagnose (calibrated item-clustered attribution, noise floor & TOST token pruning)
     diag_parser = subparsers.add_parser(
         "diagnose",
@@ -296,64 +234,6 @@ def _prepare_diagnose_testset(
     return ts, cov_spec, resolved_tok_costs
 
 
-def handle_analyze(args: argparse.Namespace) -> None:
-    """Handle ``prompt-prism analyze``."""
-    df = load_tabular(Path(args.data))
-    if args.target not in df.columns:
-        exit_error(
-            f"target column '{args.target}' not found in dataset. Columns: {list(df.columns)}"
-        )
-
-    f_cols = args.factors or auto_detect_binary_factors(
-        df, args.target, extra_exclude=[args.block_by]
-    )
-    if not f_cols:
-        exit_error("no binary factor columns detected. Pass --factors explicitly.")
-
-    block_col = (
-        args.block_by if (args.block_by and args.block_by in df.columns) else None
-    )
-    maximize = not args.minimize
-
-    from ..analysis.anova import ANOVAEngine
-    from ..analysis.optimizer import OptimalPromptFinder
-    from ..reporting.reporter import AnalysisReport
-    from ..visualization.plots import generate_ascii_pareto
-
-    try:
-        anova_res = ANOVAEngine.run_anova(
-            data=df,
-            factor_cols=f_cols,
-            target_col=args.target,
-            block_col=block_col,
-            include_interactions=args.include_interactions,
-            alpha=args.alpha,
-            maximize=maximize,
-        )
-        opt_rec = OptimalPromptFinder.find_optimal_prompt(
-            anova_res, maximize=maximize, strategy=args.strategy
-        )
-    except (ImportError, ValueError, KeyError) as exc:
-        exit_error(str(exc))
-
-    print("\n" + generate_ascii_pareto(anova_res) + "\n")
-    print(opt_rec.summary_markdown)
-    print(
-        "\n[Evidence Tier: predicted] Single-stage screen output only (not confirmation-validated "
-        "or stability-certified). Run `prompt-prism diagnose` for calibrated item-clustered t-tests "
-        "& TOST token-bloat pruning, and `prompt-prism certify` on untouched perturbation data."
-    )
-
-    if args.output_report:
-        out_p = ensure_parent_dir(args.output_report)
-        rep = AnalysisReport(anova_result=anova_res, optimal_recommendation=opt_rec)
-        if args.output_report.lower().endswith(".html"):
-            write_text_utf8(out_p, rep.to_html())
-        else:
-            write_text_utf8(out_p, rep.to_markdown())
-        print(f"\nSaved report to {args.output_report}\n")
-
-
 def handle_diagnose(args: argparse.Namespace) -> None:
     """Handle ``prompt-prism diagnose``."""
     df = load_tabular(Path(args.data))
@@ -432,7 +312,6 @@ def handle_diagnose(args: argparse.Namespace) -> None:
 
 
 __all__ = [
-    "handle_analyze",
     "handle_diagnose",
     "register_subcommands",
 ]

@@ -1,199 +1,23 @@
 """
-Tests for Visualization and Reporting modules.
+Tests for Visualization module (`plot_main_effects`, `plot_pareto_effects`, `generate_ascii_pareto`).
 """
 
 import subprocess
 import sys
-import warnings
 
-import numpy as np
-import pandas as pd
 import pytest
 
 import prompt_prism.visualization.plots as plots_mod
-from prompt_prism.analysis.anova import ANOVAEngine, ANOVAResult
 from prompt_prism.analysis.diagnostics import (
     CalibratedAttributionAudit,
     CalibratedFactorDiagnostic,
     NoiseFloorSummary,
 )
-from prompt_prism.analysis.effects import FactorEffect, InteractionEffect
-from prompt_prism.analysis.optimizer import OptimalPromptFinder
-from prompt_prism.core.models import ExperimentResults, Trial
-from prompt_prism.design.generators import FractionalFactorialGenerator
-from prompt_prism.reporting.reporter import AnalysisReport
 from prompt_prism.visualization.plots import (
     generate_ascii_pareto,
-    plot_interaction_effects,
     plot_main_effects,
     plot_pareto_effects,
 )
-
-
-@pytest.fixture
-def sample_anova_result():
-    design = FractionalFactorialGenerator.from_plan_id("2(5-1)V")
-    base_df = design.to_dataframe()
-
-    records = []
-    np.random.seed(42)
-    for s_id in range(8):
-        for _, row in base_df.iterrows():
-            a, b, c, d, e = row["A"], row["B"], row["C"], row["D"], row["E"]
-            score = 0.5 + 0.3 * a - 0.2 * b + 0.1 * c + np.random.normal(0, 0.05)
-            records.append(
-                {
-                    "run_id": row["run_id"],
-                    "sample_id": s_id,
-                    "A": a,
-                    "B": b,
-                    "C": c,
-                    "D": d,
-                    "E": e,
-                    "accuracy": float(np.clip(score, 0.0, 1.0)),
-                }
-            )
-    df = pd.DataFrame(records)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        return ANOVAEngine.run_anova(
-            data=df,
-            factor_cols=["A", "B", "C", "D", "E"],
-            target_col="accuracy",
-            include_interactions=True,
-        )
-
-
-@pytest.mark.viz
-@pytest.mark.legacy
-def test_plot_main_effects(sample_anova_result, tmp_path, capsys):
-    save_file = str(tmp_path / "main_effects.png")
-    fig = plot_main_effects(sample_anova_result, save_path=save_file)
-    assert fig is not None
-    assert (tmp_path / "main_effects.png").exists()
-    assert "findfont" not in capsys.readouterr().err
-
-
-@pytest.mark.viz
-@pytest.mark.legacy
-def test_plot_pareto_effects(sample_anova_result, tmp_path, capsys):
-    save_file = str(tmp_path / "pareto.png")
-    fig = plot_pareto_effects(sample_anova_result, save_path=save_file)
-    assert fig is not None
-    assert (tmp_path / "pareto.png").exists()
-    assert "findfont" not in capsys.readouterr().err
-
-
-@pytest.mark.viz
-@pytest.mark.legacy
-def test_plot_interaction_effects(sample_anova_result, tmp_path):
-    save_file = str(tmp_path / "interactions.png")
-    fig = plot_interaction_effects(sample_anova_result, save_path=save_file)
-    assert fig is not None
-    assert (tmp_path / "interactions.png").exists()
-
-
-@pytest.mark.legacy
-def test_generate_ascii_pareto(sample_anova_result):
-    ascii_chart = generate_ascii_pareto(sample_anova_result)
-    assert "Pareto Chart of Standardized Effects" in ascii_chart
-    assert "Factor ID" in ascii_chart
-    assert "accuracy" in ascii_chart
-
-
-@pytest.mark.legacy
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")
-def test_analysis_report_export(sample_anova_result, tmp_path):
-    opt = OptimalPromptFinder.find_optimal_prompt(sample_anova_result)
-    report = AnalysisReport(
-        anova_result=sample_anova_result,
-        optimal_recommendation=opt,
-        title="Sample Experiment Report",
-    )
-
-    md = report.to_markdown(save_path=tmp_path / "report.md")
-    html = report.to_html(save_path=tmp_path / "report.html")
-
-    assert "# Sample Experiment Report" in md
-    assert "Evidence Tier: predicted" in md
-    assert "pooled-RCBD" in md
-    assert "Factor Main Effects Ranking" in md
-    assert "Analysis of Variance (ANOVA) Table" in md
-    assert "MUST ENABLE" not in md
-    assert "MUST REMOVE/DISABLE" not in md
-    assert "Recommended to Omit to Save Tokens" not in md
-    assert "<!DOCTYPE html>" in html
-    assert (tmp_path / "report.md").exists()
-    assert (tmp_path / "report.html").exists()
-
-
-@pytest.mark.legacy
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")
-def test_report_direction_consistency(tmp_path):
-    # R19: Verify section 1 recommendation and section 2 action badges agree for maximize & minimize
-    design = FractionalFactorialGenerator.from_plan_id("2(5-1)V")
-    base_df = design.to_dataframe()
-    records = []
-    np.random.seed(42)
-    for s_id in range(5):
-        for _, row in base_df.iterrows():
-            a, b = row["A"], row["B"]
-            # A increases toxicity, B decreases toxicity
-            tox = 0.5 + 0.3 * a - 0.25 * b + np.random.normal(0, 0.02)
-            records.append(
-                {
-                    "run_id": row["run_id"],
-                    "sample_id": s_id,
-                    "A": a,
-                    "B": b,
-                    "C": row["C"],
-                    "D": row["D"],
-                    "E": row["E"],
-                    "toxicity": float(np.clip(tox, 0.0, 1.0)),
-                }
-            )
-
-    trials = [
-        Trial(
-            trial_id=f"t_{i}",
-            run_id=r["run_id"],
-            sample_id=r["sample_id"],
-            factor_levels={
-                "A": r["A"],
-                "B": r["B"],
-                "C": r["C"],
-                "D": r["D"],
-                "E": r["E"],
-            },
-            metrics={"toxicity": r["toxicity"]},
-        )
-        for i, r in enumerate(records)
-    ]
-    exp_res = ExperimentResults(experiment_id="exp_tox", design=design, trials=trials)
-
-    # 1. Maximize report
-    rep_max = AnalysisReport.generate(
-        experiment_results=exp_res,
-        target_metric="toxicity",
-        maximize=True,
-    )
-    md_max = rep_max.to_markdown()
-    assert "🟢 ENABLE" in md_max
-    assert "**A**" in md_max
-    assert rep_max.optimal_recommendation.optimal_factor_levels["A"] == 1
-    assert rep_max.optimal_recommendation.optimal_factor_levels["B"] == 0
-
-    # 2. Minimize report
-    rep_min = AnalysisReport.generate(
-        experiment_results=exp_res,
-        target_metric="toxicity",
-        maximize=False,
-    )
-    md_min = rep_min.to_markdown()
-    assert "🟢 ENABLE" in md_min
-    assert "**B**" in md_min
-    assert rep_min.optimal_recommendation.optimal_factor_levels["B"] == 1
-    assert rep_min.optimal_recommendation.optimal_factor_levels["A"] == 0
 
 
 def _sample_calibrated_audit(
@@ -263,6 +87,22 @@ def _sample_calibrated_audit(
                 tost_p_value=0.001,
                 pruning_verdict="SAFE_TO_PRUNE",
             ),
+            CalibratedFactorDiagnostic(
+                factor_id="D",
+                factor_name="conflict_clause",
+                mean_level_0=0.50,
+                mean_level_1=0.55,
+                effect_delta=0.05,
+                oriented_effect=0.05,
+                se_item_clustered=0.02,
+                t_statistic=2.5,
+                p_value_clustered=0.015,
+                q_value_bh=0.02,
+                ci95_low=0.01,
+                ci95_high=0.09,
+                tost_p_value=0.9,
+                pruning_verdict="CONFLICT_REVIEW",
+            ),
         ],
     )
 
@@ -284,6 +124,7 @@ def test_plots_calibrated_audit_and_lazy_oo_matplotlib_no_pyplot(tmp_path, capsy
     assert "[KEEP]" in ascii_out
     assert "[REMOVE_HARMFUL]" in ascii_out
     assert "[SAFE_TO_PRUNE]" in ascii_out
+    assert "[CONFLICT_REVIEW]" in ascii_out
 
     # Subprocess check: importing plots.py does NOT import matplotlib, and plotting NEVER imports pyplot!
     script = (
@@ -319,8 +160,7 @@ def test_plots_calibrated_audit_and_lazy_oo_matplotlib_no_pyplot(tmp_path, capsy
 
 
 @pytest.mark.viz
-@pytest.mark.legacy
-def test_plots_guard_none_nan_inf_t_stat_and_nan_interactions(tmp_path):
+def test_plots_guard_none_nan_inf_t_stat_empty_and_invalid_input(tmp_path):
     # 1. CalibratedAttributionAudit with t_statistic=None (zero-variance separation)
     audit_zero_var = _sample_calibrated_audit(include_none_t=True)
     ascii_zero = generate_ascii_pareto(audit_zero_var)
@@ -331,105 +171,29 @@ def test_plots_guard_none_nan_inf_t_stat_and_nan_interactions(tmp_path):
     )
     assert fig_zero is not None
 
-    # 2. Legacy ANOVAResult with NaN and inf t-statistics does not crash
-    bad_t_anova = ANOVAResult(
-        target_metric="score",
-        formula="score ~ C(A) + C(B) + C(C)",
-        main_effects=[
-            FactorEffect(
-                factor_id="A",
-                factor_name="nan_factor",
-                mean_level_0=0.5,
-                mean_level_1=0.8,
-                effect_delta=0.3,
-                relative_change_pct=60.0,
-                t_statistic=float("nan"),
-                p_value=0.5,
-                is_significant=False,
-            ),
-            FactorEffect(
-                factor_id="B",
-                factor_name="inf_factor",
-                mean_level_0=0.5,
-                mean_level_1=0.9,
-                effect_delta=0.4,
-                relative_change_pct=80.0,
-                t_statistic=float("inf"),
-                p_value=0.001,
-                is_significant=True,
-                action_recommendation="ENABLE",
-            ),
-            FactorEffect(
-                factor_id="C",
-                factor_name="finite_factor",
-                mean_level_0=0.5,
-                mean_level_1=0.6,
-                effect_delta=0.1,
-                relative_change_pct=20.0,
-                t_statistic=2.5,
-                p_value=0.02,
-                is_significant=True,
-                action_recommendation="ENABLE",
-            ),
-        ],
-        interactions=[
-            InteractionEffect(
-                factor_1="A",
-                factor_2="B",
-                effect_delta=float("nan"),
-                is_synergistic=False,
-                is_antagonistic=False,
-                mean_00=0.5,
-                mean_01=0.6,
-                mean_10=0.7,
-                mean_11=float("nan"),
-            )
-        ],
-    )
-    ascii_bad = generate_ascii_pareto(bad_t_anova)
+    # 2. NaN and inf t-statistics in CalibratedAttributionAudit render cleanly without crashing
+    audit_bad_t = _sample_calibrated_audit(include_none_t=False)
+    audit_bad_t.factors[0].t_statistic = float("nan")
+    audit_bad_t.factors[1].t_statistic = float("inf")
+    ascii_bad = generate_ascii_pareto(audit_bad_t)
     assert "NaN" in ascii_bad
     assert "inf" in ascii_bad
-    assert plot_pareto_effects(bad_t_anova) is not None
-    # All interactions are NaN -> plot_interaction_effects returns None
-    assert plot_interaction_effects(bad_t_anova) is None
+    assert plot_pareto_effects(audit_bad_t) is not None
 
-    # Adding one valid interaction plots cleanly while filtering NaN interaction
-    bad_t_anova.interactions.append(
-        InteractionEffect(
-            factor_1="B",
-            factor_2="C",
-            effect_delta=0.15,
-            is_synergistic=True,
-            is_antagonistic=False,
-            mean_00=0.4,
-            mean_01=0.5,
-            mean_10=0.6,
-            mean_11=0.9,
-        )
-    )
-    assert plot_interaction_effects(bad_t_anova) is not None
+    # 3. Empty factor list returns None / friendly ASCII string
+    empty_audit = audit_zero_var.model_copy(update={"factors": []})
+    assert plot_main_effects(empty_audit) is None
+    assert plot_pareto_effects(empty_audit) is None
+    assert generate_ascii_pareto(empty_audit) == "No effects computed."
+
+    # 4. Non-audit object raises TypeError
+    with pytest.raises(TypeError, match="CalibratedAttributionAudit"):
+        generate_ascii_pareto(object())  # type: ignore[arg-type]
 
 
-@pytest.mark.legacy
-def test_plots_return_none_when_has_matplotlib_false(sample_anova_result, monkeypatch):
+def test_plots_return_none_when_has_matplotlib_false(monkeypatch):
+    audit = _sample_calibrated_audit(include_none_t=False)
     monkeypatch.setattr(plots_mod, "HAS_MATPLOTLIB", False)
-    assert plot_main_effects(sample_anova_result) is None
-    assert plot_pareto_effects(sample_anova_result) is None
-    assert plot_interaction_effects(sample_anova_result) is None
-
-
-@pytest.mark.legacy
-def test_analysis_report_deprecation_none_anova_and_html_xss_escape():
-    with pytest.warns(DeprecationWarning, match="AnalysisReport"):
-        report = AnalysisReport(
-            anova_result=None,
-            title='XSS <script>alert("owned")</script>',
-        )
-
-    md = report.to_markdown()
-    assert "Evidence Tier: predicted" in md
-    assert "**Model R²:** `N/A`" in md
-
-    html_out = report.to_html()
-    assert "<script>" not in html_out
-    assert "&lt;script&gt;alert(&quot;owned&quot;)&lt;/script&gt;" in html_out
+    assert plot_main_effects(audit) is None
+    assert plot_pareto_effects(audit) is None
+    assert "Pareto Chart of Standardized Effects" in generate_ascii_pareto(audit)

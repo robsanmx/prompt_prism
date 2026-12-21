@@ -166,9 +166,6 @@ class MockLLM(LLMClient):
     def __init__(
         self,
         default_response: str = "Mock response",
-        factor_effects: Optional[Dict[str, float]] = None,
-        base_quality: float = 0.5,
-        noise_std: float = 0.05,
         latency_ms: float = 10.0,
         response_generator: Optional[
             Callable[
@@ -179,9 +176,6 @@ class MockLLM(LLMClient):
         model_id: Optional[str] = None,
     ):
         self.default_response = default_response
-        self.factor_effects = factor_effects or {}
-        self.base_quality = base_quality
-        self.noise_std = noise_std
         self.latency_ms = latency_ms
         self.response_generator = response_generator
         self.model_id = model_id

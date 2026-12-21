@@ -52,10 +52,10 @@ jobs:
 
       - name: Run core unit tests without optional extras
         run: |
-          pytest --ignore=tests/research -m "not legacy and not viz and not deepeval and not live_provider" -v --no-cov --strict-markers
+          pytest --ignore=tests/research -m "not viz and not deepeval and not live_provider" -v --no-cov --strict-markers
 
   core-tests:
-    name: Core + Viz/Legacy Tests (Python ${{ matrix.python-version }})
+    name: Core + Viz Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -72,10 +72,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
 
-      - name: Install dependencies (dev, viz, legacy)
+      - name: Install dependencies (dev, viz)
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          pip install -e ".[dev,viz,legacy]"
+          pip install -e ".[dev,viz]"
 
       - name: Check code formatting (Black & isort)
         run: |
@@ -295,7 +295,7 @@ jobs:
         run: python research/analysis/regenerate_paper2_tables.py --check
 
   extras:
-    name: Optional Extras (deepeval, cloud, viz, legacy - Python 3.12)
+    name: Optional Extras (deepeval, cloud, viz - Python 3.12)
     runs-on: ubuntu-latest
 
     steps:
@@ -311,7 +311,7 @@ jobs:
       - name: Install all library extras
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          pip install -e ".[dev,viz,deepeval,cloud,legacy]"
+          pip install -e ".[dev,viz,deepeval,cloud]"
 
       - name: Run DeepEval, TestGen CLI, and Example tests (0 skipped)
         run: |
@@ -348,10 +348,10 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Install dependencies (dev, viz, legacy, research)
+      - name: Install dependencies (dev, viz, research)
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          pip install -e ".[dev,viz,legacy,research]"
+          pip install -e ".[dev,viz,research]"
 
       - name: Run Research Test Suite
         run: |

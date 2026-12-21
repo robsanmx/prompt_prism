@@ -930,11 +930,16 @@ def test_v3_source_integrity_covers_every_analysis_template_catalog():
     }
     assert set(manifest["analysis_definition_sha256"]) == expected_analysis_files
     frozen_research_scripts = {
-        "research/hf_multi_prompt/run_experiments.py",
         "research/hf_multi_prompt/build_release_manifest.py",
     }
     evolving_project_files = {
         "tests/research/test_hf_multi_prompt.py",
+        # Updated in v3.0.0 to import archival ANOVAEngine/OptimalPromptFinder from research._legacy
+        "research/hf_multi_prompt/run_experiments.py",
+    }
+    archived_legacy_paths = {
+        "prompt_prism/analysis/anova.py": "research/_legacy/anova.py",
+        "prompt_prism/analysis/optimizer.py": "research/_legacy/optimizer.py",
     }
     project_root = RESULTS_DIR.parents[2]
     for relative_path, expected_sha in manifest["analysis_definition_sha256"].items():
@@ -942,7 +947,8 @@ def test_v3_source_integrity_covers_every_analysis_template_catalog():
         assert len(expected_sha) == 64 and all(
             c in "0123456789abcdef" for c in expected_sha
         ), f"Invalid SHA-256 digest for {relative_path}: {expected_sha!r}"
-        full_path = project_root / relative_path
+        resolved_rel = archived_legacy_paths.get(relative_path, relative_path)
+        full_path = project_root / resolved_rel
         if relative_path.startswith("paper_hf/"):
             if not full_path.exists():
                 continue
@@ -953,7 +959,7 @@ def test_v3_source_integrity_covers_every_analysis_template_catalog():
             relative_path.startswith("prompt_prism/")
             or relative_path in evolving_project_files
         ):
-            # Library source files and this test evolve across releases (e.g. v2.1.0),
+            # Library source files and this test evolve across releases (e.g. v2.1.0, v3.0.0),
             # while summary_manifest.json preserves their historical v3-run provenance digests.
             assert full_path.is_file()
         else:

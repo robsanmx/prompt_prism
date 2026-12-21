@@ -40,9 +40,6 @@ dependencies = [
 viz = [
     "matplotlib>=3.3.0,<4",
 ]
-legacy = [
-    "statsmodels>=0.14.0,<1",
-]
 dev = [
     "pytest>=6.0.0",
     "pytest-cov>=2.10.0",
@@ -62,6 +59,7 @@ research = [
     "requests>=2.25.0",
     "httpx>=0.27.0",
     "python-dotenv>=1.0.0",
+    "statsmodels>=0.14.0,<1",
 ]
 cloud = [
     "litellm>=1.0.0,<2",
@@ -114,7 +112,6 @@ markers = [
     "research: research benchmark and paper-reproducibility tests under tests/research/",
     "slow: long-running replay or Monte Carlo tests",
     "requires_local_data: tests requiring gitignored local datasets (e.g., Ys.pickle)",
-    "legacy: legacy v1 ANOVA/reporting tests requiring the optional [legacy] extra (statsmodels)",
     "viz: visualization tests requiring the optional [viz] extra (matplotlib)",
     "deepeval: DeepEval LLM-as-a-judge tests requiring the optional [deepeval] extra",
     "live_provider: live paid LLM provider smoke tests (excluded from offline CI)",

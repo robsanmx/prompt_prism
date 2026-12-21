@@ -10,7 +10,6 @@ from .models import (
     ExperimentResults,
     OperatingEnvelopeSpec,
     PromptEvidenceState,
-    PromptSelectionReport,
     PromptStabilityCertificate,
     RunConfig,
     Trial,
@@ -36,5 +35,4 @@ __all__ = [
     "OperatingEnvelopeSpec",
     "EnvelopeValidationResult",
     "PromptStabilityCertificate",
-    "PromptSelectionReport",
 ]

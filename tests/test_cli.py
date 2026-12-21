@@ -177,86 +177,11 @@ def _write_toxicity_csv(path):
     pd.DataFrame(rows).to_csv(path, index=False)
 
 
-def _effects_table_row(report_text, factor_id):
-    """The report's main-effects table row for a factor, as rendered markdown."""
-    prefix = f"| **{factor_id}**"
-    rows = [ln for ln in report_text.splitlines() if ln.startswith(prefix)]
-    assert len(rows) == 1, f"expected one {prefix} row in the report, found {len(rows)}"
-    return rows[0]
-
-
-def _section(stdout, heading):
-    """The body of one `####` section of the recommendation markdown."""
-    assert heading in stdout, f"no {heading!r} section in:\n{stdout}"
-    return stdout.split(heading, 1)[1].split("####", 1)[0]
-
-
-@pytest.mark.legacy
-def test_cli_analyze_minimize_report_agrees_with_recommendation(tmp_path, capsys):
-    """`analyze --minimize` must apply the direction to the effects, not just the optimizer.
-
-    Regression: run_anova was called without `maximize`, so every FactorEffect kept the
-    maximize-direction action_recommendation that the report table and Pareto chart
-    render, while the optimizer flipped. The same report then called f1 harmful in its
-    recommendation and told the reader to ENABLE it one table down.
-    """
-    data_p = tmp_path / "tox.csv"
-    report_p = tmp_path / "report.md"
-    _write_toxicity_csv(data_p)
-
-    with pytest.warns(DeprecationWarning):
-        rc, stdout, stderr = _run_cli_inproc(
-            capsys,
-            [
-                "analyze",
-                "--data",
-                str(data_p),
-                "--target",
-                "toxicity",
-                "--minimize",
-                "--output-report",
-                str(report_p),
-            ],
-        )
-    assert rc == 0, stderr
-
-    # The recommendation calls the toxicity-raising factor harmful ...
-    assert "**f1**" in _section(stdout, "Harmful Factors")
-
-    # ... and the report's main-effects table must not contradict it.
-    f1_row = _effects_table_row(report_p.read_text(), "f1")
-    assert (
-        "DISABLE" in f1_row
-    ), f"report table contradicts the recommendation: {f1_row!r}"
-    assert "ENABLE" not in f1_row
-
-
-@pytest.mark.legacy
-def test_cli_analyze_maximize_is_unaffected(tmp_path, capsys):
-    """The default (maximize) direction keeps calling a score-raising factor a booster."""
-    data_p = tmp_path / "score.csv"
-    report_p = tmp_path / "report.md"
-    _write_toxicity_csv(data_p)
-
-    with pytest.warns(DeprecationWarning):
-        rc, stdout, stderr = _run_cli_inproc(
-            capsys,
-            [
-                "analyze",
-                "--data",
-                str(data_p),
-                "--target",
-                "toxicity",
-                "--output-report",
-                str(report_p),
-            ],
-        )
-    assert rc == 0, stderr
-
-    assert "**f1**" in _section(stdout, "Significant Boosters")
-
-    f1_row = _effects_table_row(report_p.read_text(), "f1")
-    assert "ENABLE" in f1_row
+def test_cli_analyze_subcommand_removed(capsys):
+    """Verify the retired legacy `analyze` subcommand is no longer registered."""
+    rc, _, err = _run_cli_inproc(capsys, ["analyze", "--help"])
+    assert rc == 2
+    assert "invalid choice: 'analyze'" in err
 
 
 def test_cli_version_matches_package_version():
@@ -584,52 +509,6 @@ def test_cli_design_plan_optional_factors_consistency_and_nested_outputs(
     assert rc_none == 1
     assert out_none == ""
     assert "Specify --factors" in err_none
-
-
-@pytest.mark.legacy
-def test_cli_analyze_error_streams_and_case_insensitive_html(tmp_path, capsys):
-    """`analyze` writes errors to stderr, creates parent dirs, and detects .HTML case-insensitively."""
-    import pandas as pd
-
-    data_p = tmp_path / "tox.csv"
-    _write_toxicity_csv(data_p)
-
-    # analyze missing target -> stderr only
-    rc_missing, out_missing, err_missing = _run_cli_inproc(
-        capsys, ["analyze", "--data", str(data_p), "--target", "does_not_exist"]
-    )
-    assert rc_missing == 1
-    assert out_missing == ""
-    assert "not found in dataset" in err_missing
-
-    # analyze dataset with no binary factors -> stderr only
-    no_fac_p = tmp_path / "no_factors.csv"
-    pd.DataFrame([{"sample_id": 0, "toxicity": 0.5}]).to_csv(no_fac_p, index=False)
-    rc_nf, out_nf, err_nf = _run_cli_inproc(
-        capsys, ["analyze", "--data", str(no_fac_p), "--target", "toxicity"]
-    )
-    assert rc_nf == 1
-    assert out_nf == ""
-    assert "no binary factor columns detected" in err_nf
-
-    # analyze uppercase .HTML in nested directory
-    html_out = tmp_path / "reports" / "nested" / "SUMMARY.HTML"
-    with pytest.warns(DeprecationWarning):
-        rc_html, _, err_html = _run_cli_inproc(
-            capsys,
-            [
-                "analyze",
-                "--data",
-                str(data_p),
-                "--target",
-                "toxicity",
-                "--output-report",
-                str(html_out),
-            ],
-        )
-    assert rc_html == 0, err_html
-    assert html_out.exists()
-    assert "<!DOCTYPE html>" in html_out.read_text(encoding="utf-8")
 
 
 def test_cli_error_streams_malformed_inputs(tmp_path, capsys):

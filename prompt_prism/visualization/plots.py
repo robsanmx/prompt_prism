@@ -1,5 +1,5 @@
 """
-Diagnostic and Effect Visualizations (Main Effects, Pareto Chart, 2-Factor Interactions, ASCII Pareto).
+Diagnostic and Effect Visualizations (Main Effects, Pareto Chart, ASCII Pareto).
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 import numpy as np
 
 if TYPE_CHECKING:
-    from ..analysis.anova import ANOVAResult
     from ..analysis.diagnostics import CalibratedAttributionAudit
 
 HAS_MATPLOTLIB: bool = importlib.util.find_spec("matplotlib") is not None
@@ -43,18 +42,6 @@ def _is_calibrated_audit(result: Any) -> bool:
     return hasattr(result, "factors") and hasattr(result, "noise_floor")
 
 
-def _action_color(action: str, neutral: str) -> str:
-    """Map a legacy FactorEffect.action_recommendation onto its plot color.
-
-    Both main-effects and Pareto plots share this mapping so they agree on direction.
-    """
-    if action == "ENABLE":
-        return ENABLE_COLOR
-    if action == "DISABLE":
-        return DISABLE_COLOR
-    return neutral
-
-
 def _verdict_color(verdict: str, neutral: str) -> str:
     """Map a CalibratedFactorDiagnostic.pruning_verdict onto its plot color."""
     if verdict in ("KEEP", "KEEP_TARGETED"):
@@ -78,86 +65,49 @@ def _finite_float(val: Any) -> Optional[float]:
 
 
 def _extract_effect_rows(
-    result: Union[CalibratedAttributionAudit, ANOVAResult],
+    result: CalibratedAttributionAudit,
     *,
     neutral_color: str,
-) -> Tuple[str, float, float, bool, Optional[float], List[dict[str, Any]]]:
-    """Normalize either a CalibratedAttributionAudit or legacy ANOVAResult for plotting."""
-    if _is_calibrated_audit(result):
-        rows: List[dict[str, Any]] = []
-        for f in result.factors:  # type: ignore[union-attr]
-            label = (
-                f"{f.factor_name} ({f.factor_id})"
-                if f.factor_name and f.factor_name != f.factor_id
-                else f.factor_id
-            )
-            display_name = f.factor_name if f.factor_name else f.factor_id
-            rows.append(
-                {
-                    "factor_id": f.factor_id,
-                    "factor_name": display_name,
-                    "label": label,
-                    "mean_0": f.mean_level_0,
-                    "mean_1": f.mean_level_1,
-                    "delta": f.effect_delta,
-                    "t_stat": f.t_statistic,
-                    "color": _verdict_color(f.pruning_verdict, neutral=neutral_color),
-                    "subtitle": (
-                        f"{label}\nΔ={f.effect_delta:+.3f} "
-                        f"(q={f.q_value_bh:.3g}, {f.pruning_verdict})"
-                    ),
-                    "is_highlighted": f.pruning_verdict in _ACTIVE_VERDICTS,
-                    "badge": f" [{f.pruning_verdict}]",
-                }
-            )
-        df_res = float(max(1, int(result.n_items) - 1))  # type: ignore[union-attr]
-        eq_margin = float(result.equivalence_margin)  # type: ignore[union-attr]
-        return (
-            str(result.target_metric),
-            float(result.alpha),
-            df_res,
-            True,
-            eq_margin,
-            rows,
+) -> Tuple[str, float, float, float, List[dict[str, Any]]]:
+    """Normalize a CalibratedAttributionAudit into plot rows."""
+    if not _is_calibrated_audit(result):
+        raise TypeError(
+            "Expected a CalibratedAttributionAudit, " f"got {type(result).__name__}."
         )
-
-    if hasattr(result, "main_effects"):
-        rows = []
-        for e in result.main_effects:
-            label = f"{e.factor_name} ({e.factor_id})"
-            rows.append(
-                {
-                    "factor_id": e.factor_id,
-                    "factor_name": e.factor_name,
-                    "label": label,
-                    "mean_0": e.mean_level_0,
-                    "mean_1": e.mean_level_1,
-                    "delta": e.effect_delta,
-                    "t_stat": e.t_statistic,
-                    "color": _action_color(
-                        e.action_recommendation, neutral=neutral_color
-                    ),
-                    "subtitle": (
-                        f"{label}\nΔ={e.effect_delta:+.3f} (p={e.p_value:.3g})"
-                    ),
-                    "is_highlighted": bool(e.is_significant),
-                    "badge": " [*** SIG ***]" if e.is_significant else "",
-                }
-            )
-        raw_df = float(getattr(result, "residual_df", 0.0))
-        df_res = raw_df if raw_df > 0 else 30.0
-        return (
-            str(result.target_metric),
-            float(result.alpha),
-            df_res,
-            False,
-            None,
-            rows,
+    rows: List[dict[str, Any]] = []
+    for f in result.factors:
+        label = (
+            f"{f.factor_name} ({f.factor_id})"
+            if f.factor_name and f.factor_name != f.factor_id
+            else f.factor_id
         )
-
-    raise TypeError(
-        "Expected a CalibratedAttributionAudit or ANOVAResult, "
-        f"got {type(result).__name__}."
+        display_name = f.factor_name if f.factor_name else f.factor_id
+        rows.append(
+            {
+                "factor_id": f.factor_id,
+                "factor_name": display_name,
+                "label": label,
+                "mean_0": f.mean_level_0,
+                "mean_1": f.mean_level_1,
+                "delta": f.effect_delta,
+                "t_stat": f.t_statistic,
+                "color": _verdict_color(f.pruning_verdict, neutral=neutral_color),
+                "subtitle": (
+                    f"{label}\nΔ={f.effect_delta:+.3f} "
+                    f"(q={f.q_value_bh:.3g}, {f.pruning_verdict})"
+                ),
+                "is_highlighted": f.pruning_verdict in _ACTIVE_VERDICTS,
+                "badge": f" [{f.pruning_verdict}]",
+            }
+        )
+    df_res = float(max(1, int(result.n_items) - 1))
+    eq_margin = float(result.equivalence_margin)
+    return (
+        str(result.target_metric),
+        float(result.alpha),
+        df_res,
+        eq_margin,
+        rows,
     )
 
 
@@ -168,27 +118,26 @@ def _save_figure(fig: Any, save_path: Union[str, Path]) -> None:
 
 
 def plot_main_effects(
-    result: Union[CalibratedAttributionAudit, ANOVAResult],
+    result: CalibratedAttributionAudit,
     title: Optional[str] = None,
     save_path: Optional[Union[str, Path]] = None,
     figsize: Optional[Tuple[float, float]] = None,
 ) -> Optional[Any]:
     """Generate a Main Effects Plot showing response changes from Level 0 to Level 1 per factor.
 
-    Accepts either a ``CalibratedAttributionAudit`` (recommended) or a legacy ``ANOVAResult``.
     Uses matplotlib's object-oriented ``Figure`` / ``FigureCanvasAgg`` API without touching
     global ``pyplot`` backend state.
 
     Returns:
         A ``matplotlib.figure.Figure`` instance, or ``None`` if matplotlib is unavailable
-        or ``result`` contains no factors/effects.
+        or ``result`` contains no factors.
     """
     mpl = _load_matplotlib_oo()
     if mpl is None:
         return None
     Figure, FigureCanvasAgg = mpl
 
-    target_metric, _, _, _, _, rows_data = _extract_effect_rows(
+    target_metric, _, _, _, rows_data = _extract_effect_rows(
         result, neutral_color="#495057"
     )
     if not rows_data:
@@ -254,28 +203,27 @@ def plot_main_effects(
 
 
 def plot_pareto_effects(
-    result: Union[CalibratedAttributionAudit, ANOVAResult],
+    result: CalibratedAttributionAudit,
     title: Optional[str] = None,
     save_path: Optional[Union[str, Path]] = None,
     figsize: Optional[Tuple[float, float]] = None,
 ) -> Optional[Any]:
     """Generate a Pareto Chart of factor effects with a significance or equivalence threshold line.
 
-    Accepts either a ``CalibratedAttributionAudit`` (recommended) or a legacy ``ANOVAResult``.
     Plots ``|t-statistic|`` when all factors have finite t-statistics, and falls back to
     ``|effect_delta|`` when any factor has a ``None`` or non-finite (``NaN``/``inf``)
     t-statistic (for example, unanimous zero-variance contrasts).
 
     Returns:
         A ``matplotlib.figure.Figure`` instance, or ``None`` if matplotlib is unavailable
-        or ``result`` contains no factors/effects.
+        or ``result`` contains no factors.
     """
     mpl = _load_matplotlib_oo()
     if mpl is None:
         return None
     Figure, FigureCanvasAgg = mpl
 
-    target_metric, alpha, df_res, is_audit, eq_margin, rows_data = _extract_effect_rows(
+    target_metric, alpha, df_res, eq_margin, rows_data = _extract_effect_rows(
         result, neutral_color="#868e96"
     )
     if not rows_data:
@@ -337,7 +285,7 @@ def plot_pareto_effects(
             label=f"Significance (α={alpha}, t={t_crit:.2f})",
         )
         ax.legend(loc="lower right")
-    elif is_audit and eq_margin is not None and math.isfinite(eq_margin):
+    elif math.isfinite(eq_margin):
         ax.axvline(
             eq_margin,
             color="#d9480f",
@@ -346,101 +294,6 @@ def plot_pareto_effects(
             label=f"Equivalence margin (|Δ|={eq_margin:.4g})",
         )
         ax.legend(loc="lower right")
-
-    fig.tight_layout()
-    if save_path is not None:
-        _save_figure(fig, save_path)
-    return fig
-
-
-def plot_interaction_effects(
-    anova_result: ANOVAResult,
-    title: Optional[str] = None,
-    save_path: Optional[Union[str, Path]] = None,
-    figsize: Optional[Tuple[float, float]] = None,
-) -> Optional[Any]:
-    """Generate a 2-Factor Interaction Plot grid from a legacy ``ANOVAResult``.
-
-    Non-finite (``NaN``/``inf``) interactions (e.g. from missing factorial cells) are
-    filtered out before plotting.
-
-    Returns:
-        A ``matplotlib.figure.Figure`` instance, or ``None`` if matplotlib is unavailable
-        or no finite 2-factor interactions are present.
-    """
-    mpl = _load_matplotlib_oo()
-    if mpl is None:
-        return None
-    Figure, FigureCanvasAgg = mpl
-
-    valid_interactions = [
-        inter
-        for inter in anova_result.interactions
-        if all(
-            _finite_float(v) is not None
-            for v in (
-                inter.effect_delta,
-                inter.mean_00,
-                inter.mean_01,
-                inter.mean_10,
-                inter.mean_11,
-            )
-        )
-    ]
-    if not valid_interactions:
-        return None
-
-    top_int = valid_interactions[:6]
-    n_int = len(top_int)
-    cols = min(3, n_int)
-    rows = int(np.ceil(n_int / cols))
-    fig_size = figsize if figsize is not None else (cols * 4.0, rows * 3.2)
-
-    fig = Figure(figsize=fig_size)
-    FigureCanvasAgg(fig)
-    axes = fig.subplots(rows, cols, sharey=True, squeeze=False)
-    fig.suptitle(
-        title or f"2-Factor Interaction Plots ({anova_result.target_metric})",
-        fontsize=14,
-        fontweight="bold",
-        y=1.02,
-    )
-
-    for idx, inter in enumerate(top_int):
-        r = idx // cols
-        c = idx % cols
-        ax = axes[r][c]
-
-        f1, f2 = inter.factor_1, inter.factor_2
-        y_f2_0 = [inter.mean_00, inter.mean_10]
-        y_f2_1 = [inter.mean_01, inter.mean_11]
-
-        ax.plot(
-            [0, 1], y_f2_0, marker="o", linewidth=2, label=f"{f2}=0", color="#1c7ed6"
-        )
-        ax.plot(
-            [0, 1],
-            y_f2_1,
-            marker="s",
-            linewidth=2,
-            linestyle="--",
-            label=f"{f2}=1",
-            color="#f76707",
-        )
-
-        ax.set_xticks([0, 1])
-        ax.set_xticklabels([f"{f1}=0", f"{f1}=1"], fontsize=9)
-        ax.set_title(f"{f1} × {f2}\n(Δ={inter.effect_delta:+.3f})", fontsize=10)
-        ax.grid(True, linestyle="--", alpha=0.5)
-        ax.legend(fontsize=8, loc="best")
-
-        if c == 0:
-            ax.set_ylabel(anova_result.target_metric, fontsize=10)
-
-    for idx in range(n_int, rows * cols):
-        r = idx // cols
-        c = idx % cols
-        fig.delaxes(axes[r][c])
 
     fig.tight_layout()
     if save_path is not None:
@@ -464,16 +317,15 @@ def _format_t_cell(t_val: Any) -> str:
 
 
 def generate_ascii_pareto(
-    result: Union[CalibratedAttributionAudit, ANOVAResult],
+    result: CalibratedAttributionAudit,
     max_width: int = 40,
 ) -> str:
     """Generate an ASCII Pareto chart for terminal or text summary display.
 
-    Accepts either a ``CalibratedAttributionAudit`` (recommended) or a legacy ``ANOVAResult``.
     Safely guards ``None``, ``NaN``, and ``inf`` t-statistics by scaling bars on
     ``|effect_delta|`` when any t-statistic is non-finite.
     """
-    target_metric, _, _, _, _, rows_data = _extract_effect_rows(
+    target_metric, _, _, _, rows_data = _extract_effect_rows(
         result, neutral_color="#868e96"
     )
     if not rows_data:

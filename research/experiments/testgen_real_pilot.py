@@ -47,7 +47,7 @@ from prompt_prism.analysis.diagnostics import (
     run_calibrated_attribution_audit,
 )
 from prompt_prism.runner.client import LLMClient, LLMResponse
-from prompt_prism.testgen.loaders import resolve_cli_client
+from prompt_prism.runner.loader import resolve_cli_client
 
 ROOT = Path(__file__).resolve().parents[2]
 REAL_V4_SPLITS_DIR = ROOT / "research" / "data" / "real_v4" / "splits"

@@ -74,7 +74,6 @@ def test_core_subpackage_exports():
         LLMResponse,
         OperatingEnvelopeSpec,
         PromptEvidenceState,
-        PromptSelectionReport,
         PromptStabilityCertificate,
         canonical_json_sha256,
         validate_schema_version,
@@ -85,7 +84,6 @@ def test_core_subpackage_exports():
         "OperatingEnvelopeSpec",
         "EnvelopeValidationResult",
         "PromptStabilityCertificate",
-        "PromptSelectionReport",
         "CoverageSpec",
         "canonical_json_sha256",
         "validate_schema_version",
@@ -98,7 +96,6 @@ def test_core_subpackage_exports():
     assert OperatingEnvelopeSpec is not None
     assert EnvelopeValidationResult is not None
     assert PromptStabilityCertificate is not None
-    assert PromptSelectionReport is not None
     assert CoverageSpec is not None
     assert callable(canonical_json_sha256)
     assert callable(validate_schema_version)

@@ -42,13 +42,12 @@ def test_replay_prompt_prism_budget_and_recovery(synthetic_additive_cube):
     factor_ids = cube.config.factor_ids
     df = cube.dataframe
 
-    with pytest.warns(DeprecationWarning, match=r"ANOVAEngine\.run_anova"):
-        result = MethodReplay.replay_prompt_prism(
-            discovery_df=df,
-            factor_ids=factor_ids,
-            plan_id="2(6-2)IV",
-            alpha=0.05,
-        )
+    result = MethodReplay.replay_prompt_prism(
+        discovery_df=df,
+        factor_ids=factor_ids,
+        plan_id="2(6-2)IV",
+        alpha=0.05,
+    )
 
     # Budget assertion: 16 configs
     assert result.budget_configs == 16

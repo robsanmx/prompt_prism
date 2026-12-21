@@ -1,22 +1,19 @@
-"""
-Legacy Optimal Prompt Configuration Finder based on Factorial Effects and ANOVA.
+"""Archival Paper-1 Optimal Prompt Configuration Finder.
 
-Deprecated in v2.1.0 and scheduled for removal in v3.0.0. Prefer
-`Experiment.diagnose()` and `Experiment.build_prompt_template(audit)`.
+Retired from the public ``prompt_prism`` package in v3.0.0 and archived here solely
+for Paper-1 research reproducibility under ``research/`` and ``tests/research/``.
 """
 
 from __future__ import annotations
 
 import itertools
-import warnings
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
 
-from .anova import ANOVAResult
-from .effects import EffectAnalyzer, FactorEffect
+from .anova import ANOVAResult, EffectAnalyzer, FactorEffect
 
 
 class OptimalPromptRecommendation(BaseModel):
@@ -44,21 +41,9 @@ class OptimalPromptRecommendation(BaseModel):
 
 
 class OptimalPromptFinder:
-    """Legacy candidate prompt configuration finder from exploratory ANOVA and effects.
-
-    Deprecated in v2.1.0 and scheduled for removal in v3.0.0; prefer
-    `Experiment.diagnose()` and `Experiment.build_prompt_template(audit)`.
-    """
+    """Archival Paper-1 candidate prompt configuration finder from ANOVA results."""
 
     VALID_STRATEGIES = ("additive", "screen_best", "interaction_2fi", "auto")
-
-    def __init__(self) -> None:
-        warnings.warn(
-            "OptimalPromptFinder is deprecated and scheduled for removal in v3.0.0; "
-            "use Experiment.diagnose() and Experiment.build_prompt_template(audit) instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
 
     @classmethod
     def _compute_screen_best(
@@ -98,11 +83,7 @@ class OptimalPromptFinder:
         bound_high: float,
         maximize: bool = True,
     ) -> Tuple[Dict[str, int], Optional[float]]:
-        """
-        Evaluate the 2-factor interaction response surface over {0, 1}^k:
-            y_hat(z) = grand_mean + sum_j (tau_j / 2) z_j + sum_{i<j} (tau_{ij} / 2) z_i z_j
-        where z_j = 2*x_j - 1 in {-1, +1}.
-        """
+        """Evaluate the 2-factor interaction response surface over {0, 1}^k."""
         if not factor_ids:
             return dict(default_levels), None
 
@@ -142,11 +123,8 @@ class OptimalPromptFinder:
                 beta_inter[i, j] = 0.5 * float(inter.effect_delta)
 
         if k <= 12:
-            grid = np.array(
-                list(itertools.product([0, 1], repeat=k)), dtype=int
-            )  # (2^k, k)
+            grid = np.array(list(itertools.product([0, 1], repeat=k)), dtype=int)
         else:
-            # For very high k, evaluate screen candidates + additive candidate + single-bit neighbors
             candidates = [tuple(default_levels.get(f, 0) for f in factor_ids)]
             base = list(candidates[0])
             for idx in range(k):
@@ -155,7 +133,7 @@ class OptimalPromptFinder:
                 candidates.append(tuple(flipped))
             grid = np.array(list(set(candidates)), dtype=int)
 
-        Z = 2.0 * grid - 1.0  # (N, k) in {-1, +1}
+        Z = 2.0 * grid - 1.0
         lin_part = Z @ beta_main
         quad_part = np.sum((Z @ beta_inter) * Z, axis=1)
         preds = np.clip(float(grand_mean) + lin_part + quad_part, bound_low, bound_high)
@@ -174,37 +152,11 @@ class OptimalPromptFinder:
         maximize: bool = True,
         strategy: str = "additive",
     ) -> OptimalPromptRecommendation:
-        """
-        Synthesize ANOVA and factor effect estimates into the optimal prompt configuration.
-
-        Args:
-            anova_result: Completed ANOVAResult from ANOVAEngine.run_anova.
-            default_neutral_level: Level assigned to non-significant factors in 'additive' mode (0 or 1).
-            factor_names_map: Optional display names for factors.
-            maximize: True if higher metric values are better, False if minimizing.
-            strategy: Selection rule for optimal_factor_levels:
-                - 'additive' (default): Enables significant positive factors, disables negative factors,
-                  and sets neutral factors to default_neutral_level.
-                - 'screen_best': Selects the highest-scoring (or lowest-scoring if minimizing)
-                  factor combination directly observed in the orthogonal experimental screen.
-                  Avoids additive sign-composition extrapolation error when factors interact.
-                - 'interaction_2fi': Optimizes the full main-effect + pairwise 2-factor interaction
-                  (2FI) response surface over {0, 1}^k (recommended for Resolution V / full factorial).
-                - 'auto': Automatically selects 'interaction_2fi' (for Res >= V with epistatic interactions),
-                  'screen_best' (when strong interactions exist in Res III/IV), or 'additive'.
-        """
+        """Synthesize archival ANOVA and factor effect estimates into a prompt config."""
         if strategy not in cls.VALID_STRATEGIES:
             raise ValueError(
                 f"Unknown strategy '{strategy}'. Must be one of {cls.VALID_STRATEGIES}."
             )
-
-        warnings.warn(
-            "OptimalPromptFinder.find_optimal_prompt() is deprecated and scheduled for "
-            "removal in v3.0.0; use Experiment.diagnose() and "
-            "Experiment.build_prompt_template(audit) instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
 
         factor_names_map = factor_names_map or {}
         pos_drivers: List[FactorEffect] = []
@@ -222,10 +174,6 @@ class OptimalPromptFinder:
             fname = factor_names_map.get(fid, effect.factor_name or fid)
             effect.factor_name = fname
 
-            # EffectAnalyzer is the single producer of this field. Read it; only re-derive
-            # (via that same rule, into a local) when the caller asks for a direction the
-            # effects were not computed under. Never write it back - these FactorEffect
-            # objects belong to the ANOVAResult and other consumers read them too.
             if maximize == effects_maximize:
                 action = effect.action_recommendation
             else:
@@ -235,15 +183,14 @@ class OptimalPromptFinder:
 
             if action == "ENABLE":
                 pos_drivers.append(effect)
-                additive_levels[fid] = 1  # Enable booster
+                additive_levels[fid] = 1
             elif action == "DISABLE":
                 neg_factors.append(effect)
-                additive_levels[fid] = 0  # Disable harmful
+                additive_levels[fid] = 0
             else:
                 neutral_factors.append(effect)
                 additive_levels[fid] = default_neutral_level
 
-        # Determine prediction bounds from observed target range
         target_min = anova_result.metadata.get("target_min")
         target_max = anova_result.metadata.get("target_max")
         if target_min is None or target_max is None:
@@ -257,7 +204,6 @@ class OptimalPromptFinder:
         bound_low = 0.0 if is_unit_interval else float(target_min)
         bound_high = 1.0 if is_unit_interval else float(target_max)
 
-        # Compute predicted optimal and baseline scores using fitted OLS model coefficients
         ols_model = anova_result.metadata.get("ols_model")
         res_resolution = (
             anova_result.alias_structure.resolution
@@ -311,15 +257,12 @@ class OptimalPromptFinder:
                 "factor_param_names", {}
             )
 
-            # Sum positive drivers for optimal prediction
             opt_delta_sum = 0.0
             for effect in pos_drivers:
                 param_name = factor_param_names.get(effect.factor_id)
                 if param_name in params:
                     opt_delta_sum += float(params[param_name])
                 else:
-                    # Compatibility fallback for externally constructed ANOVAResult
-                    # instances that predate exact coefficient-name metadata.
                     opt_delta_sum += float(effect.effect_delta)
 
             baseline_score = (
@@ -338,15 +281,12 @@ class OptimalPromptFinder:
             pred_additive = float(
                 np.clip(intercept + opt_delta_sum, bound_low, bound_high)
             )
-
-            # Approximate 95% CI for predicted gain
-            se_gain = (
+            se_gain: Optional[float] = (
                 float(np.sqrt(sum(e.std_error**2 for e in pos_drivers)))
                 if pos_drivers
                 else 0.0
             )
         else:
-            # Descriptive fallback
             m0_list = [e.mean_level_0 for e in anova_result.main_effects]
             baseline_score = (
                 float(np.mean(m0_list))
@@ -359,7 +299,6 @@ class OptimalPromptFinder:
             )
             se_gain = None
 
-        # Compute Screen-Best and Interaction-2FI alternatives
         valid_factor_order = anova_result.metadata.get(
             "valid_factors", ordered_factor_ids
         )
@@ -378,7 +317,6 @@ class OptimalPromptFinder:
             maximize=maximize,
         )
 
-        # Resolve 'auto' strategy if requested
         resolved_strategy = strategy
         if strategy == "auto":
             max_main = max(
@@ -428,7 +366,6 @@ class OptimalPromptFinder:
             expected_gain / (baseline_score if abs(baseline_score) > 1e-9 else 1.0)
         ) * 100
 
-        # Generate summary markdown
         summary_md = cls.generate_summary_markdown(
             target_metric=anova_result.target_metric,
             pos_drivers=pos_drivers,
@@ -496,10 +433,10 @@ class OptimalPromptFinder:
         inter_2fi_levels: Optional[Dict[str, int]] = None,
         inter_2fi_score: Optional[float] = None,
     ) -> str:
-        """Format an executive prompt optimization recipe with resolution qualifications."""
+        """Format an archival optimization summary with resolution qualifications."""
         direction_label = " (maximize)" if maximize else " (minimize)"
         lines = [
-            f"### 🎯 Optimal Prompt Configuration for `{target_metric}`{direction_label}",
+            f"### Optimal Prompt Configuration for `{target_metric}`{direction_label}",
             "",
             f"- **Selection Strategy:** `{strategy}`",
             f"- **Selected Factor Levels:** `{optimal_levels}`",
@@ -523,80 +460,23 @@ class OptimalPromptFinder:
             )
 
         lines.append("")
-
-        # Add resolution caution if screening design
-        if resolution == 3:
-            lines.extend(
-                [
-                    "> ⚠️ **Methodological Notice (Resolution III Screening):**",
-                    "> This experiment uses a Resolution III screening design. Main effects are mathematically",
-                    "> confounded with 2-factor interactions. Significant factors listed below are **candidates**",
-                    "> that require a confirmation run or fold-over design before production deployment.",
-                    "",
-                ]
-            )
-
-        # Positive Drivers (exploratory wording; avoid imperative directives)
-        if resolution >= 5:
-            header_pos = "#### Exploratory Significant Boosters (Candidate Enable — confirm on held-out split):"
-        elif resolution == 4:
-            header_pos = "#### Exploratory Significant Boosters (Candidate Enable — Res IV screening, confirm on held-out split):"
-        else:
-            header_pos = "#### Candidate Positive Drivers (Confirmation Required — Res III confounded):"
-
-        lines.append(header_pos)
         if pos_drivers:
+            lines.append("#### Exploratory Significant Boosters:")
             for d in pos_drivers:
-                alias_str = (
-                    f" [Aliased with: {', '.join(d.aliased_with)}]"
-                    if d.aliased_with
-                    else ""
-                )
                 lines.append(
-                    f"  - **{d.factor_name}** (`{d.factor_id}`): effect = {d.effect_delta:+.4f} ({d.relative_change_pct:+.1f}%), "
-                    f"p = {d.p_value:.4g}, Cohen's d = {d.cohens_d:.2f}{alias_str}"
+                    f"  - **{d.factor_name}** (`{d.factor_id}`): effect = {d.effect_delta:+.4f}, p = {d.p_value:.4g}"
                 )
-        else:
-            lines.append(f"  - None detected at alpha = {alpha}.")
-
-        lines.append("")
-
-        # Negative Factors (exploratory wording; avoid imperative directives)
-        if resolution >= 5:
-            header_neg = "#### Exploratory Harmful Factors (Candidate Disable — confirm on held-out split):"
-        else:
-            header_neg = "#### Candidate Harmful Factors (Consider Disabling — confirmation recommended):"
-
-        lines.append(header_neg)
         if neg_factors:
+            lines.append("#### Exploratory Harmful Factors:")
             for d in neg_factors:
-                alias_str = (
-                    f" [Aliased with: {', '.join(d.aliased_with)}]"
-                    if d.aliased_with
-                    else ""
-                )
                 lines.append(
-                    f"  - **{d.factor_name}** (`{d.factor_id}`): effect = {d.effect_delta:+.4f} ({d.relative_change_pct:+.1f}%), "
-                    f"p = {d.p_value:.4g}{alias_str}"
+                    f"  - **{d.factor_name}** (`{d.factor_id}`): effect = {d.effect_delta:+.4f}, p = {d.p_value:.4g}"
                 )
-        else:
-            lines.append("  - None detected.")
-
-        lines.append("")
-
-        # Neutral Factors (non-significance is NOT equivalence; do not recommend omission)
-        lines.append(
-            "#### Exploratory Non-Significant Factors (Inconclusive under ANOVA — run exp.diagnose() TOST before pruning):"
-        )
         if neutral_factors:
+            lines.append("#### Exploratory Non-Significant Factors:")
             for d in neutral_factors:
                 lines.append(
-                    f"  - **{d.factor_name}** (`{d.factor_id}`): effect = {d.effect_delta:+.4f} "
-                    f"(p = {d.p_value:.4g}, not significant)"
+                    f"  - **{d.factor_name}** (`{d.factor_id}`): effect = {d.effect_delta:+.4f} (p = {d.p_value:.4g})"
                 )
-        else:
-            lines.append(
-                "  - None (all tested factors had statistically significant effects)."
-            )
 
         return "\n".join(lines)

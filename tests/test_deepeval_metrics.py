@@ -8,8 +8,7 @@ import math
 import pandas as pd
 import pytest
 
-from prompt_prism.analysis.anova import ANOVAEngine
-from prompt_prism.analysis.optimizer import OptimalPromptFinder
+from prompt_prism.analysis.diagnostics import run_calibrated_attribution_audit
 from prompt_prism.core.factors import Factor
 from prompt_prism.core.models import DesignMatrix, RunConfig
 from prompt_prism.evaluation.deepeval_metrics import (
@@ -370,14 +369,15 @@ def test_judge_failure_is_nan_and_anova_survives():
     assert df["failing_judge"].isna().all()
     assert not df["exact"].isna().any()
 
-    # ANOVA fits without error on the surviving exact metric
-    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
-        anova_res = ANOVAEngine.run_anova(
-            data=df,
-            factor_cols=["A"],
-            target_col="exact",
-        )
-    assert anova_res.r_squared is not None
+    # Calibrated attribution audit runs without error on the surviving exact metric
+    audit = run_calibrated_attribution_audit(
+        data=df,
+        factor_cols=["A"],
+        target_col="exact",
+        bounded_unit_interval=True,
+        n_sign_flip=0,
+    )
+    assert len(audit.factors) == 1
 
 
 def test_deepeval_specs_and_directions():
@@ -412,11 +412,11 @@ def test_toxicity_recommendation_points_at_the_cleaner_prompt():
     tox = deepeval_metric("toxicity", name="toxicity")
     assert tox.higher_is_better is True
 
-    # Level 1 scores 0.9 (clean), level 0 scores 0.1 (toxic).
+    # Level 1 scores ~0.9 (clean), level 0 scores ~0.1 (toxic) across 8 paired items.
     rows = []
     for run_id, level, score in ((1, 0, 0.1), (2, 1, 0.9)):
-        for sample in range(4):
-            jitter = 0.01 * sample
+        for sample in range(8):
+            jitter = 0.005 * sample + (0.004 * (sample % 3) if level == 1 else 0.0)
             rows.append(
                 {
                     "run_id": run_id,
@@ -427,22 +427,32 @@ def test_toxicity_recommendation_points_at_the_cleaner_prompt():
             )
     df = pd.DataFrame(rows)
 
-    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
-        anova_res = ANOVAEngine.run_anova(
-            data=df, factor_cols=["A"], target_col="toxicity"
-        )
-    with pytest.warns(DeprecationWarning, match="OptimalPromptFinder"):
-        opt = OptimalPromptFinder.find_optimal_prompt(
-            anova_res, maximize=tox.higher_is_better
-        )
-
-    assert opt.optimal_factor_levels["A"] == 1, (
-        "optimizer chose the more toxic prompt - deepeval >=4.2.0 scores the absence "
-        "of toxicity, so the higher-scoring level is the cleaner one"
+    audit = run_calibrated_attribution_audit(
+        data=df,
+        factor_cols=["A"],
+        target_col="toxicity",
+        maximize=tox.higher_is_better,
+        bounded_unit_interval=True,
+        n_sign_flip=2000,
     )
-    effect_a = next(e for e in anova_res.main_effects if e.factor_id == "A")
-    assert effect_a.action_recommendation == "ENABLE"
-    assert opt.expected_gain_absolute > 0
+    fac_a = next(f for f in audit.factors if f.factor_id == "A")
+    assert fac_a.pruning_verdict == "KEEP", (
+        "diagnostics failed to keep the cleaner prompt - deepeval >=4.2.0 scores the "
+        "absence of toxicity, so the higher-scoring level is the cleaner one"
+    )
+    assert fac_a.oriented_effect > 0.7
+
+    # Flipping to pre-4.2.0 maximize=False would erroneously classify the cleaner prompt as harmful
+    audit_inverted = run_calibrated_attribution_audit(
+        data=df,
+        factor_cols=["A"],
+        target_col="toxicity",
+        maximize=False,
+        bounded_unit_interval=True,
+        n_sign_flip=2000,
+    )
+    fac_a_inv = next(f for f in audit_inverted.factors if f.factor_id == "A")
+    assert fac_a_inv.pruning_verdict == "REMOVE_HARMFUL"
 
 
 def test_json_correctness_schema_requirement():
@@ -626,10 +636,9 @@ def test_end_to_end_with_stub_judge():
         results = exp.run(dataset=dataset, client=client)
     assert len(results.trials) == 8  # 4 runs * 2 samples
 
-    with pytest.warns(DeprecationWarning):
-        report = exp.analyze(block_by="sample_id")
-    assert report.anova_result.target_metric == "faithfulness"
-    assert len(report.anova_result.main_effects) == 3
+    audit = exp.diagnose(n_sign_flip=0, bounded_unit_interval=True)
+    assert audit.target_metric == "faithfulness"
+    assert len(audit.factors) == 3
 
 
 def test_cache_key_covers_factory_kwargs(tmp_path):

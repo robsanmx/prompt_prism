@@ -1,9 +1,8 @@
-"""
-Legacy ANOVA (Analysis of Variance) and OLS Regression Engine for Prompt Optimization.
+"""Archival Paper-1 RCBD ANOVA, OLS Regression, and Factor Effect Engine.
 
-Deprecated in v2.1.0 and scheduled for removal in v3.0.0. Prefer
-`Experiment.diagnose()` / `run_calibrated_attribution_audit()`, which uses
-contrast-specific item-clustered inference + TOST pruning without requiring `statsmodels`.
+Retired from the public ``prompt_prism`` package in v3.0.0 and archived here solely
+for Paper-1 research reproducibility under ``research/`` and ``tests/research/``.
+Requires ``statsmodels`` (installed via ``pip install 'prompt-prism[research]'``).
 """
 
 from __future__ import annotations
@@ -15,22 +14,21 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
+from scipy import stats
 
-from ..design.aliasing import AliasStructure
-from .effects import EffectAnalyzer, FactorEffect, InteractionEffect
+from prompt_prism.design.aliasing import AliasStructure
 
 
 def _import_statsmodels() -> Tuple[Any, Any, Any]:
-    """Lazily import optional legacy `statsmodels` dependencies."""
+    """Lazily import optional research dependency ``statsmodels``."""
     try:
         import statsmodels.api as sm
         import statsmodels.formula.api as smf
         from statsmodels.stats.multitest import multipletests
     except ImportError as exc:
         raise ImportError(
-            "ANOVAEngine requires the optional legacy dependency 'statsmodels'. "
-            "Install 'prompt-prism[legacy]' (pip install 'prompt-prism[legacy]') "
-            "or use exp.diagnose() / run_calibrated_attribution_audit() instead."
+            "Archival research._legacy.ANOVAEngine requires 'statsmodels'. "
+            "Install it with: pip install 'prompt-prism[research]'."
         ) from exc
     return sm, smf, multipletests
 
@@ -38,11 +36,301 @@ def _import_statsmodels() -> Tuple[Any, Any, Any]:
 class ConfoundedModelError(ValueError):
     """Raised when interaction terms are perfectly collinear or aliased with main effects."""
 
-    pass
+
+class FactorEffect(BaseModel):
+    """Estimated main effect for a single prompt factor."""
+
+    factor_id: str
+    factor_name: str
+    mean_level_0: float
+    mean_level_1: float
+    effect_delta: float  # Level 1 Mean - Level 0 Mean
+    relative_change_pct: float  # (effect_delta / baseline) * 100
+    std_error: float = 0.0
+    t_statistic: float = 0.0
+    p_value: float = 1.0
+    cohens_d: float = 0.0
+    is_significant: bool = False
+    aliased_with: List[str] = Field(default_factory=list)
+    confounding_warning: str = ""
+    action_recommendation: str = "KEEP_DEFAULT"  # 'ENABLE', 'DISABLE', 'OMIT_NEUTRAL'
+
+
+class InteractionEffect(BaseModel):
+    """Estimated 2-way interaction between two factors."""
+
+    factor_1: str
+    factor_2: str
+    factor_1_name: str = ""
+    factor_2_name: str = ""
+    effect_delta: float
+    is_synergistic: bool
+    is_antagonistic: bool
+    mean_00: float = 0.0
+    mean_01: float = 0.0
+    mean_10: float = 0.0
+    mean_11: float = 0.0
+    p_value: Optional[float] = None
+    is_significant: bool = False
+    aliased_with: List[str] = Field(default_factory=list)
+
+
+class EffectAnalyzer:
+    """Computes main effects, interaction effects, and effect sizes for archival DoE runs."""
+
+    @staticmethod
+    def resolve_action(delta: float, is_significant: bool, maximize: bool) -> str:
+        """Map an effect delta onto ENABLE / DISABLE / OMIT_NEUTRAL."""
+        if not is_significant:
+            return "OMIT_NEUTRAL"
+        is_booster = (delta > 0) if maximize else (delta < 0)
+        return "ENABLE" if is_booster else "DISABLE"
+
+    @classmethod
+    def compute_main_effects(
+        cls,
+        df: pd.DataFrame,
+        factor_cols: Sequence[str],
+        target_col: str,
+        factor_name_map: Optional[Dict[str, str]] = None,
+        ols_model: Optional[Any] = None,
+        col_to_safe: Optional[Dict[str, str]] = None,
+        alias_structure: Optional[AliasStructure] = None,
+        alpha: float = 0.05,
+        maximize: bool = True,
+    ) -> List[FactorEffect]:
+        """Compute main effect estimates for all factors on the target metric."""
+        factor_name_map = factor_name_map or {}
+        col_to_safe = col_to_safe or {}
+        effects: List[FactorEffect] = []
+
+        overall_std = df[target_col].std()
+        if np.isnan(overall_std) or overall_std == 0:
+            overall_std = 1e-9
+
+        ols_params = getattr(ols_model, "params", {}) if ols_model else {}
+        ols_bse = getattr(ols_model, "bse", {}) if ols_model else {}
+        ols_tvalues = getattr(ols_model, "tvalues", {}) if ols_model else {}
+        ols_pvalues = getattr(ols_model, "pvalues", {}) if ols_model else {}
+        has_ols_interactions = any(":" in str(k) for k in ols_params.keys())
+
+        for fid in factor_cols:
+            if fid not in df.columns:
+                continue
+
+            vals_0 = df[df[fid] == 0][target_col].dropna()
+            vals_1 = df[df[fid] == 1][target_col].dropna()
+
+            m0 = float(vals_0.mean()) if len(vals_0) > 0 else 0.0
+            m1 = float(vals_1.mean()) if len(vals_1) > 0 else 0.0
+
+            safe_name = col_to_safe.get(fid, fid)
+            ols_term_key = None
+            for key in ols_params.keys():
+                if safe_name in key and ":" not in str(key):
+                    ols_term_key = key
+                    break
+
+            if ols_model and ols_term_key and not has_ols_interactions:
+                delta = float(ols_params[ols_term_key])
+                se = float(ols_bse.get(ols_term_key, 0.0))
+                t_stat = float(ols_tvalues.get(ols_term_key, 0.0))
+                pval = float(ols_pvalues.get(ols_term_key, 1.0))
+            elif (
+                ols_model
+                and has_ols_interactions
+                and hasattr(ols_model, "mse_resid")
+                and len(vals_0) > 0
+                and len(vals_1) > 0
+            ):
+                delta = m1 - m0
+                mse_res = float(getattr(ols_model, "mse_resid", 0.0))
+                df_res = float(getattr(ols_model, "df_resid", 0.0))
+                se = (
+                    float(
+                        np.sqrt(
+                            max(0.0, mse_res) * (1.0 / len(vals_1) + 1.0 / len(vals_0))
+                        )
+                    )
+                    if mse_res > 0
+                    else 0.0
+                )
+                t_stat = float(delta / se) if se > 1e-12 else 0.0
+                pval = (
+                    float(2.0 * stats.t.sf(abs(t_stat), df=df_res))
+                    if (se > 1e-12 and df_res > 0)
+                    else 1.0
+                )
+            else:
+                delta = m1 - m0
+                if len(vals_0) > 1 and len(vals_1) > 1:
+                    t_stat, pval = stats.ttest_ind(vals_1, vals_0, equal_var=True)
+                    t_stat = float(t_stat) if not np.isnan(t_stat) else 0.0
+                    pval = float(pval) if not np.isnan(pval) else 1.0
+                    sp = np.sqrt(
+                        (
+                            (len(vals_1) - 1) * vals_1.var()
+                            + (len(vals_0) - 1) * vals_0.var()
+                        )
+                        / (len(vals_1) + len(vals_0) - 2)
+                    )
+                    se = (
+                        float(sp * np.sqrt(1 / len(vals_1) + 1 / len(vals_0)))
+                        if sp > 0
+                        else 0.0
+                    )
+                else:
+                    se = 0.0
+                    t_stat = 0.0
+                    pval = 1.0
+
+            rel_change = (delta / (m0 if abs(m0) > 1e-9 else 1.0)) * 100
+            cohen_d = float(delta / overall_std) if overall_std > 0 else 0.0
+            is_sig = bool(pval < alpha)
+
+            aliases = (
+                alias_structure.get_aliases_for_term(fid, max_order=3)
+                if alias_structure
+                else []
+            )
+            conf_warning = ""
+            if alias_structure and alias_structure.resolution == 3 and aliases:
+                conf_warning = (
+                    f"Confounded with 2-factor interactions: {', '.join(aliases)}"
+                )
+            elif alias_structure and alias_structure.resolution == 4 and aliases:
+                conf_warning = (
+                    f"Confounded with 3-factor interactions: {', '.join(aliases)}"
+                )
+
+            action = cls.resolve_action(delta, is_sig, maximize)
+
+            fname = factor_name_map.get(fid, fid)
+            effects.append(
+                FactorEffect(
+                    factor_id=fid,
+                    factor_name=fname,
+                    mean_level_0=m0,
+                    mean_level_1=m1,
+                    effect_delta=delta,
+                    relative_change_pct=rel_change,
+                    std_error=se,
+                    t_statistic=t_stat,
+                    p_value=pval,
+                    cohens_d=cohen_d,
+                    is_significant=is_sig,
+                    aliased_with=aliases,
+                    confounding_warning=conf_warning,
+                    action_recommendation=action,
+                )
+            )
+
+        effects.sort(key=lambda e: abs(e.effect_delta), reverse=True)
+        return effects
+
+    @classmethod
+    def compute_interaction_effects(
+        cls,
+        df: pd.DataFrame,
+        factor_cols: Sequence[str],
+        target_col: str,
+        factor_name_map: Optional[Dict[str, str]] = None,
+        ols_model: Optional[Any] = None,
+        col_to_safe: Optional[Dict[str, str]] = None,
+        alias_structure: Optional[AliasStructure] = None,
+        alpha: float = 0.05,
+    ) -> List[InteractionEffect]:
+        """Compute 2-factor interaction effects."""
+        factor_name_map = factor_name_map or {}
+        col_to_safe = col_to_safe or {}
+        interactions: List[InteractionEffect] = []
+
+        ols_pvalues = getattr(ols_model, "pvalues", {}) if ols_model else {}
+
+        for f1, f2 in itertools.combinations(factor_cols, 2):
+            if f1 not in df.columns or f2 not in df.columns:
+                continue
+
+            grouped = df.groupby([f1, f2])[target_col].mean().to_dict()
+
+            if (
+                (0, 0) not in grouped
+                or (0, 1) not in grouped
+                or (1, 0) not in grouped
+                or (1, 1) not in grouped
+            ):
+                interactions.append(
+                    InteractionEffect(
+                        factor_1=f1,
+                        factor_2=f2,
+                        factor_1_name=factor_name_map.get(f1, f1),
+                        factor_2_name=factor_name_map.get(f2, f2),
+                        effect_delta=float(np.nan),
+                        is_synergistic=False,
+                        is_antagonistic=False,
+                        mean_00=float(grouped.get((0, 0), np.nan)),
+                        mean_01=float(grouped.get((0, 1), np.nan)),
+                        mean_10=float(grouped.get((1, 0), np.nan)),
+                        mean_11=float(grouped.get((1, 1), np.nan)),
+                        p_value=None,
+                        is_significant=False,
+                    )
+                )
+                continue
+
+            m00 = float(grouped[(0, 0)])
+            m01 = float(grouped[(0, 1)])
+            m10 = float(grouped[(1, 0)])
+            m11 = float(grouped[(1, 1)])
+
+            interaction_delta = 0.5 * (m11 - m10 - m01 + m00)
+
+            safe_1 = col_to_safe.get(f1, f1)
+            safe_2 = col_to_safe.get(f2, f2)
+            pval = None
+            for key, p in ols_pvalues.items():
+                if safe_1 in key and safe_2 in key:
+                    pval = float(p)
+                    break
+
+            is_sig = bool(pval is not None and pval < alpha)
+            aliases = (
+                alias_structure.get_aliases_for_term(f1 + f2, max_order=2)
+                if alias_structure
+                else []
+            )
+
+            interactions.append(
+                InteractionEffect(
+                    factor_1=f1,
+                    factor_2=f2,
+                    factor_1_name=factor_name_map.get(f1, f1),
+                    factor_2_name=factor_name_map.get(f2, f2),
+                    effect_delta=interaction_delta,
+                    is_synergistic=bool(interaction_delta > 0.01),
+                    is_antagonistic=bool(interaction_delta < -0.01),
+                    mean_00=m00,
+                    mean_01=m01,
+                    mean_10=m10,
+                    mean_11=m11,
+                    p_value=pval,
+                    is_significant=is_sig,
+                    aliased_with=aliases,
+                )
+            )
+
+        interactions.sort(
+            key=lambda e: (
+                not np.isnan(e.effect_delta),
+                abs(e.effect_delta) if not np.isnan(e.effect_delta) else -1,
+            ),
+            reverse=True,
+        )
+        return interactions
 
 
 class ANOVARow(BaseModel):
-    """Single row in the ANOVA table."""
+    """Single row in the archival ANOVA table."""
 
     source: str
     factor_name: str = ""
@@ -59,9 +347,7 @@ class ANOVARow(BaseModel):
 
 
 class ANOVAResult(BaseModel):
-    """
-    Complete ANOVA output containing the ANOVA table, effect sizes, model diagnostics, and factor rankings.
-    """
+    """Complete archival ANOVA output containing the ANOVA table and factor rankings."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -109,27 +395,13 @@ class ANOVAResult(BaseModel):
 
 
 class ANOVAEngine:
-    """
-    Legacy exploratory ANOVA engine for prompt factorial experiments.
-
-    Deprecated in v2.1.0 (scheduled for removal in v3.0.0); requires the optional
-    `'prompt-prism[legacy]'` extra (`statsmodels`). Use `Experiment.diagnose()` or
-    `run_calibrated_attribution_audit()` for calibrated item-clustered attribution.
-    """
-
-    def __init__(self) -> None:
-        warnings.warn(
-            "ANOVAEngine is deprecated and scheduled for removal in v3.0.0; "
-            "use Experiment.diagnose() or run_calibrated_attribution_audit() instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
+    """Archival Paper-1 RCBD/Factorial OLS ANOVA engine for research replay."""
 
     @classmethod
     def _adjust_p_values(
         cls, p_values: Sequence[float], method: str = "fdr_bh"
     ) -> List[float]:
-        """Adjust p-values using statsmodels multipletests (e.g. Benjamini-Hochberg FDR)."""
+        """Adjust p-values using statsmodels multipletests."""
         if not p_values:
             return []
         _, _, multipletests = _import_statsmodels()
@@ -151,31 +423,7 @@ class ANOVAEngine:
         alpha: float = 0.05,
         maximize: bool = True,
     ) -> ANOVAResult:
-        """
-        Run legacy exploratory ANOVA using Randomized Complete Block Design (RCBD) or Factorial OLS.
-
-        Deprecated in v2.1.0; scheduled for removal in v3.0.0. Prefer
-        `Experiment.diagnose()` or `run_calibrated_attribution_audit()`.
-
-        Args:
-            data: DataFrame containing factor columns (0/1), target metric, and optional block column.
-            factor_cols: Names/IDs of the factor columns.
-            target_col: Column name of the metric to analyze.
-            block_col: Optional column name to model as a nuisance block (e.g. 'sample_id' / item difficulty).
-            factor_name_map: Mapping of factor ID to descriptive name.
-            alias_structure: Optional AliasStructure for resolution and confounding annotation.
-            include_interactions: If True, fits 2-way interaction terms.
-            max_interaction_order: 2 for pairwise interactions.
-            ss_type: ANOVA Sum of Squares type (1, 2, or 3).
-            alpha: Significance threshold (default 0.05).
-            maximize: Whether higher score is better for the target metric (default True).
-        """
-        warnings.warn(
-            "ANOVAEngine.run_anova() is deprecated and scheduled for removal in v3.0.0; "
-            "use Experiment.diagnose() or run_calibrated_attribution_audit() instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
+        """Run archival Paper-1 RCBD or Factorial OLS ANOVA."""
         sm, smf, _ = _import_statsmodels()
         factor_name_map = factor_name_map or {}
         included_cols = [c for c in factor_cols if c in data.columns] + [target_col]
@@ -197,7 +445,6 @@ class ANOVAEngine:
                 f"No factors with multiple levels found in dataset columns: {factor_cols}"
             )
 
-        # Map column names to safe identifiers to avoid Patsy keyword collisions (such as column 'C')
         col_to_safe = {f: f"__f_{i}_{f}__" for i, f in enumerate(valid_factors)}
         safe_to_col = {v: k for k, v in col_to_safe.items()}
 
@@ -209,19 +456,16 @@ class ANOVAEngine:
         terms: List[str] = []
         human_terms: List[str] = []
 
-        # If blocking on sample_id, prepend block term
         if has_blocking and block_col:
             safe_block = "__block_var__"
             ols_df.rename(columns={block_col: safe_block}, inplace=True)
             terms.append(f"C({safe_block})")
             human_terms.append(f"C({block_col})")
 
-        # Main effect terms
         for f in valid_factors:
             terms.append(f"C({col_to_safe[f]})")
             human_terms.append(f"C({f})")
 
-        # 2-way interaction terms if requested
         if include_interactions and len(valid_factors) >= 2:
             for f1, f2 in itertools.combinations(valid_factors, 2):
                 terms.append(f"C({col_to_safe[f1]}):C({col_to_safe[f2]})")
@@ -230,14 +474,12 @@ class ANOVAEngine:
         formula = f"{safe_target} ~ " + " + ".join(terms)
         human_formula = f"{target_col} ~ " + " + ".join(human_terms)
 
-        # Fit OLS Model with statsmodels
         try:
             ols_model = smf.ols(formula, data=ols_df).fit()
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 anova_df = sm.stats.anova_lm(ols_model, typ=ss_type)
         except Exception as e:
-            # If rank deficiency occurred due to interactions in Res III/IV, fallback to main effects
             if include_interactions:
                 fallback_terms = [f"C({col_to_safe[f]})" for f in valid_factors]
                 fallback_human = [f"C({f})" for f in valid_factors]
@@ -275,9 +517,6 @@ class ANOVAEngine:
                 if hasattr(ols_model, "mse_resid")
                 else float("nan")
             )
-            # Warm cached OLS inference attributes inside the warning guard so
-            # downstream EffectAnalyzer reads do not trigger divide-by-zero warnings
-            # on degenerate constant-response datasets.
             for _attr in ("params", "bse", "tvalues", "pvalues"):
                 getattr(ols_model, _attr, None)
 
@@ -291,7 +530,6 @@ class ANOVAEngine:
             else 0.0
         )
 
-        # Compute unified main effects and interactions using fitted model coefficients
         main_effects = EffectAnalyzer.compute_main_effects(
             df=clean_df,
             factor_cols=factor_cols,
@@ -321,7 +559,6 @@ class ANOVAEngine:
             if np.isnan(e.effect_delta)
         ]
 
-        # Process ANOVA Table
         res_ss = (
             anova_df.loc["Residual", "sum_sq"] if "Residual" in anova_df.index else 1e-9
         )
@@ -333,7 +570,6 @@ class ANOVAEngine:
 
         for idx, row in anova_df.iterrows():
             source_raw = str(idx)
-            # Revert safe names back to original factor IDs
             for safe_name, orig_name in safe_to_col.items():
                 source_raw = source_raw.replace(safe_name, orig_name)
 
@@ -350,7 +586,6 @@ class ANOVAEngine:
             raw_row_p = float(row["PR(>F)"]) if "PR(>F)" in row else float("nan")
             p_val = raw_row_p if np.isfinite(raw_row_p) else None
 
-            # Effect sizes
             partial_eta = (
                 (ss / (ss + res_ss))
                 if (ss + res_ss) > 0 and source_clean != "Residual"
@@ -364,7 +599,6 @@ class ANOVAEngine:
             if omega_sq is not None and omega_sq < 0:
                 omega_sq = 0.0
 
-            # Exclude nuisance block and residual from multiple comparisons adjustment
             if (
                 p_val is not None
                 and source_clean != "Residual"
@@ -388,7 +622,6 @@ class ANOVAEngine:
                 )
             )
 
-        # Multiple comparisons p-value corrections (Bonferroni & Benjamini-Hochberg FDR)
         if p_vals_list:
             raw_p_values = [p for _, p in p_vals_list]
             fdr_p_values = cls._adjust_p_values(raw_p_values, method="fdr_bh")
@@ -399,7 +632,6 @@ class ANOVAEngine:
                 row_objects[r_idx].p_value_fdr = fdr_p_values[i]
                 row_objects[r_idx].is_significant = bool(fdr_p_values[i] < alpha)
 
-        # Factor classification strictly aligned with unified main effects and action recommendations
         sig_pos = [
             e.factor_id
             for e in main_effects
@@ -412,7 +644,6 @@ class ANOVAEngine:
         ]
         neutral = [e.factor_id for e in main_effects if not e.is_significant]
 
-        # Compute observed cell means across valid factors for screen-best selection
         grouped_cells = clean_df.groupby(valid_factors, dropna=True)[target_col].mean()
         cell_means: Dict[Tuple[int, ...], float] = {}
         for k_cell, val in grouped_cells.items():
@@ -462,11 +693,7 @@ class ANOVAEngine:
                 "valid_factors": list(valid_factors),
                 "cell_means": cell_means,
                 "grand_mean": float(clean_df[target_col].mean()),
-                # Exact statsmodels coefficient names prevent consumers from
-                # substring-matching a factor such as ``C`` to ``C(block)``.
                 "factor_param_names": factor_param_names,
-                # The direction main_effects[*].action_recommendation was computed under,
-                # so a consumer given a different one knows to re-derive.
                 "maximize": maximize,
             },
         )

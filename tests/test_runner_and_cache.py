@@ -254,10 +254,9 @@ def test_runner_retry_limit_behavior():
     assert perm_calls == 1
 
 
-@pytest.mark.legacy
 def test_to_dataframe_surfaces_metadata():
-    # R20: Trial.metadata is flattened into DataFrame columns without breaking ANOVA
-    from prompt_prism.analysis.anova import ANOVAEngine
+    # R20: Trial.metadata is flattened into DataFrame columns without breaking diagnostics
+    from prompt_prism.analysis.diagnostics import run_calibrated_attribution_audit
     from prompt_prism.core.models import ExperimentResults, Trial
 
     design = FractionalFactorialGenerator.from_plan_id("2(3-1)III")
@@ -292,14 +291,16 @@ def test_to_dataframe_surfaces_metadata():
     assert "judge_reasons.exact_match" in df.columns
     assert df["combination"].iloc[0] == "comb_1"
 
-    # ANOVA should still fit cleanly on the resulting frame even with string metadata columns present
-    with pytest.warns(DeprecationWarning, match="ANOVAEngine.run_anova"):
-        anova_res = ANOVAEngine.run_anova(
-            data=df,
-            factor_cols=design.factor_ids,
-            target_col="exact_match",
-        )
-    assert anova_res.r_squared > 0.9
+    # Calibrated attribution audit runs cleanly on the resulting frame with string metadata columns
+    audit = run_calibrated_attribution_audit(
+        data=df,
+        factor_cols=design.factor_ids,
+        target_col="exact_match",
+        bounded_unit_interval=True,
+        n_sign_flip=0,
+    )
+    fac_a = next(f for f in audit.factors if f.factor_id == "A")
+    assert fac_a.effect_delta == pytest.approx(1.0)
 
 
 def test_callable_llm_single_invoke_on_internal_typeerror_and_none_return():
@@ -1153,16 +1154,15 @@ def test_cli_client_loader_layering_and_runner_loader_contract(monkeypatch):
     import ast
     import sys
     import types
-    import warnings
     from pathlib import Path
 
+    import prompt_prism.testgen as testgen_pkg
+    import prompt_prism.testgen.loaders as testgen_loaders
     from prompt_prism.cli.client_loader import load_client_from_spec as cli_load
     from prompt_prism.cli.client_loader import resolve_cli_client as cli_resolve
     from prompt_prism.runner.client import LiteLLMClient
     from prompt_prism.runner.loader import load_client_from_spec as runner_load
     from prompt_prism.runner.loader import resolve_cli_client as runner_resolve
-    from prompt_prism.testgen.loaders import load_client_from_spec as deprecated_load
-    from prompt_prism.testgen.loaders import resolve_cli_client as deprecated_resolve
 
     # 1. AST check: cli/client_loader.py must NOT import testgen anywhere
     repo_root = Path(__file__).resolve().parent.parent
@@ -1198,18 +1198,11 @@ def test_cli_client_loader_layering_and_runner_loader_contract(monkeypatch):
         with pytest.raises(ValueError, match="temperature"):
             runner_resolve(model="gpt-4o-mini", temperature=bad_temp)  # type: ignore[arg-type]
 
-    # 3. testgen.loaders shims emit DeprecationWarning and delegate cleanly
-    with warnings.catch_warnings(record=True) as w_resolve:
-        warnings.simplefilter("always")
-        c_dep = deprecated_resolve(model="gpt-4o-mini", temperature=0.3)
-    assert isinstance(c_dep, LiteLLMClient) and c_dep.temperature == pytest.approx(0.3)
-    assert any(issubclass(w.category, DeprecationWarning) for w in w_resolve)
-
-    with warnings.catch_warnings(record=True) as w_load:
-        warnings.simplefilter("always")
-        with pytest.raises(ValueError, match="module.path:callable"):
-            deprecated_load("missing_colon")
-    assert any(issubclass(w.category, DeprecationWarning) for w in w_load)
+    # 3. Deprecated testgen.loaders client shims have been retired
+    assert not hasattr(testgen_loaders, "load_client_from_spec")
+    assert not hasattr(testgen_loaders, "resolve_cli_client")
+    assert not hasattr(testgen_pkg, "load_client_from_spec")
+    assert not hasattr(testgen_pkg, "resolve_cli_client")
     with pytest.raises(ValueError, match="module.path:callable"):
         runner_load("missing_colon")
     with pytest.raises(ValueError, match="module.path:callable"):

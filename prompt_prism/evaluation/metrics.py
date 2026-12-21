@@ -49,7 +49,7 @@ class Metric:
     Abstract Base Metric.
 
     Attributes:
-        name: Unique metric identifier used as column name in ANOVA tables.
+        name: Unique metric identifier used as column name in diagnostic result tables.
         higher_is_better: Whether higher score represents better performance.
         is_llm_judge: Whether this metric is network-bound/LLM-based (default False).
     """

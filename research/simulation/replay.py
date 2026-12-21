@@ -14,7 +14,7 @@ import pandas as pd
 import statsmodels.api as sm
 from statsmodels.formula.api import ols
 
-from prompt_prism.analysis.anova import ANOVAEngine
+from research._legacy.anova import ANOVAEngine
 from prompt_prism.design.generators import FractionalFactorialGenerator, PlackettBurmanGenerator
 from research.analysis.estimands import MethodResult
 

@@ -134,7 +134,6 @@ uvx --from "prompt-prism[cloud]" prompt-prism agent screen --help
 # Optional extras
 pip install "prompt-prism[viz]"       # Matplotlib charts (lazy OO backend)
 pip install "prompt-prism[deepeval]"  # DeepEval >= 4.2.0,<5 LLM-as-a-Judge metrics
-pip install "prompt-prism[legacy]"    # statsmodels>=0.14.0 for deprecated `exp.analyze()` / `prism analyze`
 ```
 
 For local development (from source):
@@ -332,7 +331,8 @@ pruned = exp.build_prompt_template(audit)  # retains KEEP/UNTESTED/INCONCLUSIVE;
 - **[Python `AgentAudit` API Guide (`docs/agent_api.md`)](docs/agent_api.md)** — 12-line offline quickstart, `AgentAudit` orchestration lifecycle, and typed result models (`AgentPlanResult`, `AgentScreenResult`, `AgentVerifyResult`).
 - **[Ecosystem Integrations Guide (`docs/integrations.md`)](docs/integrations.md)** — deterministic `--rules eval_rules.yaml` enrichment (`Bash`/`Edit` JSON-Schema arg grading), OpenTelemetry GenAI (`--from-otel`) ingestion, Promptfoo (`export --format promptfoo`) 2-arm evaluation, and `agent schema` Draft 2020-12 JSON Schemas.
 - **[Classic Benchmarks & DSPy `MIPROv2` Audit (`docs/banking77_benchmark.md`)](docs/banking77_benchmark.md)** — live `banking77` audit output (`gemini-2.5-flash`), 1,033-cube / 501,300-call black-box search comparison, perturbation-resilient `PromptTemplate.structured_chat`, live `N = 240` Banking77 / SQuAD 2.0 / GSM8K DSPy benchmark table (`-39.2%` to `-57.0%` token cuts at matched accuracy), and the `17/20` vs. `0/20` out-of-scope guardrail result.
-- **[Statistical Methodology, Schemas, Classic CLI & DeepEval (`docs/methodology.md`)](docs/methodology.md)** — full Python quickstart, `exp.run()` & YAML/CSV schemas, `TestSetGenerator` (`prism tests`), classic CLI (`prism diagnose`, `prism certify`, `prism verify-cert`), 7-verdict coverage & stability truth table, item-clustered `t`-tests, noise-floor decomposition, Clopper-Pearson finite-sample bounds, simultaneous perturbation certificates, security/scalability boundaries, DeepEval `>= 4.2.0` integration, and deprecated `[legacy]` v1.x notes.
+- **[Statistical Methodology, Schemas, Classic CLI & DeepEval (`docs/methodology.md`)](docs/methodology.md)** — full Python quickstart, `exp.run()` & YAML/CSV schemas, `TestSetGenerator` (`prism tests`), classic CLI (`prism diagnose`, `prism certify`, `prism verify-cert`), 7-verdict coverage & stability truth table, item-clustered `t`-tests, noise-floor decomposition, exact Gaffke finite-sample bounds, simultaneous perturbation certificates, security/scalability boundaries, and DeepEval `>= 4.2.0` integration.
+- **[v2 to v3 Migration Guide (`docs/migration_v2_to_v3.md`)](docs/migration_v2_to_v3.md)** — complete mapping for retired Gen-1 `[legacy]` ANOVA/reporting APIs and upcoming v3.0.0 fail-closed contract changes.
 - **[Runnable Examples (`examples/`)](examples/)** — offline walkthroughs including [`examples/agent_skill_audit/`](examples/agent_skill_audit/) and [`examples/v2_1_clause_attribution_and_pruning.py`](examples/v2_1_clause_attribution_and_pruning.py).
 
 ---
@@ -352,9 +352,8 @@ prompt_prism/
 ├── runner/                # Parallel ExperimentRunner (env/metadata passthrough), tool-keyed ResponseCache, MockLLM, LiteLLMClient (OpenAI/Anthropic/Gemini tools & cache tokens)
 ├── evaluation/            # Deterministic text & 4 agent tool/skill scorers, CheckSpec & CheckSuiteMetric, DeepEval (>=4.2.0) adapter, JudgeCache, structured Evaluator
 ├── testgen/               # Frozen scored TestSet/TestCase/TestSetManifest, filters, TestSetGenerator, Pydantic YAML loaders, formula-safe CSV review & stats
-├── analysis/              # Calibrated 7-verdict diagnostics & coverage/stability gates (diagnostics.py), fail-closed certification (selection.py), deprecated [legacy] ANOVA/effects/optimizer
-├── visualization/         # Lazy OO Matplotlib Main Effects, Pareto, Interaction plots (CalibratedAttributionAudit & legacy ANOVAResult) & ASCII Pareto
-├── reporting/             # Deprecated [legacy] Markdown & HTML AnalysisReport
+├── analysis/              # Calibrated 7-verdict diagnostics & coverage/stability gates (diagnostics.py), exact Gaffke bounded-mean inference (_bounded_bounds.py), fail-closed certification (selection.py)
+├── visualization/         # Lazy OO Matplotlib Main Effects & Pareto plots (CalibratedAttributionAudit) & ASCII Pareto
 └── cli/                   # Modular lazy CLI: main, common, client_loader, cmd_agent, cmd_design, cmd_diagnose, cmd_certify, cmd_tests, cmd_metrics
 ```
 

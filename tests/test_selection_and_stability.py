@@ -6,24 +6,18 @@ from __future__ import annotations
 
 import json
 import math
-import warnings
 
 import numpy as np
 import pytest
 
 from prompt_prism.analysis.selection import (
     CERTIFICATION_ALGORITHM_VERSION,
-    PROMOTED_TO_DEFAULT_PUBLIC_API,
-    REAL_V4_REGISTERED_VERDICT,
-    ExperimentalTwoStageSelector,
-    build_selection_report_from_recommendation,
     evaluate_simultaneous_perturbation_certificate,
 )
 from prompt_prism.core.factors import Factor, Level
 from prompt_prism.core.models import (
     OperatingEnvelopeSpec,
     PromptEvidenceState,
-    PromptSelectionReport,
     PromptStabilityCertificate,
 )
 from prompt_prism.evaluation.metrics import ExactMatch
@@ -77,78 +71,8 @@ def _build_small_experiment() -> Experiment:
     )
 
 
-def test_promotion_gate_status_is_experimental_opt_in_only():
-    assert PROMOTED_TO_DEFAULT_PUBLIC_API is False
-    assert REAL_V4_REGISTERED_VERDICT == "FAIL_BOTH"
-    with pytest.warns(DeprecationWarning, match="ExperimentalTwoStageSelector"):
-        with pytest.raises(ValueError, match="experimental_opt_in=True"):
-            ExperimentalTwoStageSelector(experimental_opt_in=False)
-
-
-@pytest.mark.legacy
-def test_existing_strategies_remain_backward_compatible_and_default_to_predicted():
-    exp = _build_small_experiment()
-    dataset = [
-        {"id": f"s{i}", "question": f"What is {i}+{i}?", "target": "42"}
-        for i in range(12)
-    ]
-
-    def mock_llm(prompt: str) -> str:
-        return "42" if "Return exact answer:" in prompt else "wrong"
-
-    exp.run(dataset=dataset, client=mock_llm, max_workers=1)
-
-    for strategy in ("additive", "screen_best", "interaction_2fi"):
-        with pytest.warns(DeprecationWarning):
-            rep = exp.analyze(
-                strategy=strategy,
-                include_interactions=(strategy == "interaction_2fi"),
-            )
-        assert rep.optimal_recommendation is not None
-        assert rep.optimal_recommendation.strategy == strategy
-
-        with pytest.warns(DeprecationWarning):
-            sel_rep = exp.selection_report(report=rep, strategy=strategy)
-        assert sel_rep.evidence_state == PromptEvidenceState.PREDICTED
-        assert sel_rep.experimental is False
-        assert sel_rep.can_display_passing_stability_badge is False
-        assert "STABILITY-CERTIFIED" not in sel_rep.to_markdown()
-        assert "`predicted`" in sel_rep.to_markdown()
-
-
-@pytest.mark.legacy
-def test_evidence_states_distinguish_predicted_confirmation_validated_and_stability_certified():
-    exp = _build_small_experiment()
-    dataset = [{"id": f"s{i}", "question": "Q", "target": "42"} for i in range(10)]
-    exp.run(
-        dataset=dataset,
-        client=lambda p: "42" if "Return exact answer:" in p else "0",
-        max_workers=1,
-    )
-    with pytest.warns(DeprecationWarning):
-        rep = exp.analyze(strategy="screen_best")
-    assert rep.optimal_recommendation is not None
-
+def test_stability_certificate_passes_within_matching_envelope_and_round_trips():
     env = _sample_envelope()
-
-    # 1. Predicted only (no confirmation split)
-    with pytest.warns(DeprecationWarning):
-        r_pred = build_selection_report_from_recommendation(rep.optimal_recommendation)
-    assert r_pred.evidence_state == "predicted"
-    assert r_pred.can_display_passing_stability_badge is False
-
-    # 2. Confirmation-validated (disjoint confirmation scores + envelope, no stability certificate)
-    with pytest.warns(DeprecationWarning):
-        r_conf = build_selection_report_from_recommendation(
-            rep.optimal_recommendation,
-            confirmation_scores=[1.0, 1.0, 0.9, 1.0],
-            confirmation_envelope=env,
-        )
-    assert r_conf.evidence_state == "confirmation-validated"
-    assert r_conf.confirmation_score == pytest.approx(0.975)
-    assert r_conf.can_display_passing_stability_badge is False
-
-    # 3. Stability-certified within matching operating envelope (feasible N=300 for Bonferroni-Gaffke at eps=0.02, E=2)
     jitter = [0.0005 * ((i % 4) - 1.5) for i in range(300)]
     cert_pass = evaluate_simultaneous_perturbation_certificate(
         envelope=env,
@@ -169,25 +93,18 @@ def test_evidence_states_distinguish_predicted_confirmation_validated_and_stabil
     assert "Certified PASS" in cert_pass.diagnostic_note
     assert cert_pass.is_passing_within_envelope is True
 
-    with pytest.warns(DeprecationWarning):
-        r_cert = build_selection_report_from_recommendation(
-            rep.optimal_recommendation,
-            confirmation_scores=[0.90] * 40,
-            confirmation_envelope=env,
-            stability_certificate=cert_pass,
-            request_envelope=env,
-        )
-    assert r_cert.evidence_state == "stability-certified"
-    assert r_cert.can_display_passing_stability_badge is True
-    assert "STABILITY-CERTIFIED WITHIN ENVELOPE" in r_cert.to_markdown()
-
-    # JSON round-trip serialization check
-    restored = PromptSelectionReport.model_validate(
-        json.loads(r_cert.model_dump_json())
+    val = cert_pass.validate_request(
+        env, has_confirmation_validation=True, strict=False
     )
-    assert restored.evidence_state == "stability-certified"
-    assert restored.certificate is not None
-    assert restored.certificate.certificate_sha256() == cert_pass.certificate_sha256()
+    assert val.valid is True
+    assert val.evidence_state == PromptEvidenceState.STABILITY_CERTIFIED
+    assert val.can_display_passing_stability_badge is True
+    assert "STABILITY-CERTIFIED WITHIN ENVELOPE" in val.badge_label
+
+    restored = PromptStabilityCertificate.model_validate(
+        json.loads(cert_pass.model_dump_json())
+    )
+    assert restored.certificate_sha256() == cert_pass.certificate_sha256()
 
 
 @pytest.mark.parametrize(
@@ -228,51 +145,8 @@ def test_out_of_envelope_requests_refuse_validation_and_cannot_display_passing_b
         cert.validate_request(bad_req, strict=True)
 
 
-def test_experimental_two_stage_end_to_end_and_missing_env_fail_closed():
-    exp = _build_small_experiment()
-    dataset = [{"id": f"s{i}", "question": "Q", "target": "42"} for i in range(8)]
-    exp.run(
-        dataset=dataset,
-        client=lambda p: "42" if "Return exact answer:" in p else "0",
-        max_workers=1,
-    )
-
-    with (
-        pytest.warns(DeprecationWarning),
-        pytest.raises(ValueError, match="experimental_opt_in=True"),
-    ):
-        exp.experimental_select_two_stage(
-            validation_scores_by_env={}, experimental_opt_in=False
-        )
-
-    # Populate validation scores for all possible candidate run_ids (screen runs + synthetic >=1000)
-    with pytest.warns(DeprecationWarning, match="ExperimentalTwoStageSelector"):
-        selector = ExperimentalTwoStageSelector(
-            experimental_opt_in=True, max_candidates=4, n_bootstrap=80
-        )
-    df = exp.last_results.to_dataframe()
-    run_levels = {
-        int(r.run_id): dict(r.factor_levels) for r in exp.last_results.design.runs
-    }
-    scr_scores = {
-        int(rid): grp["exact_match"].tolist() for rid, grp in df.groupby("run_id")
-    }
-    cands = selector.generate_candidates_from_screen(
-        factor_ids=exp.factors.ids,
-        run_factor_levels=run_levels,
-        screen_scores_by_run=scr_scores,
-    )
-
-    val_scores = {
-        env_id: {
-            rid: ([0.95] * 10 if lvls["B"] == 1 else [0.20] * 10)
-            for rid, lvls, _, _ in cands
-        }
-        for env_id in ("ref", "fmt_whitespace", "word_paraphrase_1")
-    }
+def test_missing_perturbation_env_fails_closed():
     env = _sample_envelope()
-
-    # Missing perturbation environment in certificate evaluation fails closed
     bad_cert = evaluate_simultaneous_perturbation_certificate(
         envelope=env,
         reference_scores=[0.95] * 20,
@@ -280,23 +154,13 @@ def test_experimental_two_stage_end_to_end_and_missing_env_fail_closed():
             "fmt_whitespace": [0.95] * 20
         },  # missing word_paraphrase_1
         n_bootstrap=100,
+        bounded_unit_interval=True,
     )
     assert bad_cert.status == "INVALID/OUT_OF_ENVELOPE"
     assert bad_cert.is_passing_within_envelope is False
-
-    with pytest.warns(DeprecationWarning):
-        rep = exp.experimental_select_two_stage(
-            validation_scores_by_env=val_scores,
-            experimental_opt_in=True,
-            confirmation_scores=[0.94] * 20,
-            confirmation_envelope=env,
-            stability_certificate=bad_cert,
-            request_envelope=env,
-        )
-    assert rep.experimental is True
-    assert rep.selected_factor_levels["B"] == 1
-    assert rep.can_display_passing_stability_badge is False
-    assert "STABILITY-CERTIFIED WITHIN ENVELOPE" not in rep.to_markdown()
+    val = bad_cert.validate_request(env, has_confirmation_validation=True, strict=False)
+    assert val.valid is False
+    assert val.can_display_passing_stability_badge is False
 
 
 def test_experiment_diagnose_auto_estimates_tokens_and_reports_noise_floor():
@@ -805,108 +669,6 @@ def test_studentized_bootstrap_pivot_right_skewed_conservatism():
     assert cert.d_stability_upper_95_sim > 0.008 + 1.645 * se_analytical
 
 
-@pytest.mark.legacy
-def test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix():
-    """ExperimentalTwoStageSelector & build_selection_report emit DeprecationWarning, drop internal jargon, and reject NaN winners."""
-    with pytest.warns(DeprecationWarning, match="ExperimentalTwoStageSelector"):
-        selector = ExperimentalTwoStageSelector(
-            experimental_opt_in=True, max_candidates=2, n_bootstrap=60
-        )
-
-    cands = [
-        (1, {"A": 0}, "nan_cand", 0.99),
-        (2, {"A": 1}, "good_cand", 0.85),
-    ]
-    val_scores = {
-        "ref": {
-            1: [float("nan")] + [0.99] * 9,
-            2: [0.85 + 0.01 * (i % 3) for i in range(10)],
-        },
-        "fmt_whitespace": {
-            1: [0.99] * 10,
-            2: [0.84 + 0.01 * (i % 3) for i in range(10)],
-        },
-    }
-    env = _sample_envelope(perturbation_env_ids=["fmt_whitespace"])
-    jitter = [0.0005 * ((i % 4) - 1.5) for i in range(40)]
-    cert = evaluate_simultaneous_perturbation_certificate(
-        envelope=env,
-        reference_scores=[0.90] * 40,
-        perturbation_scores_by_env={"fmt_whitespace": [0.898 + j for j in jitter]},
-        n_bootstrap=200,
-        bounded_unit_interval=True,
-    )
-    assert cert.experimental is False
-
-    rep = selector.select_on_validation(
-        candidates=cands,
-        validation_scores_by_env=val_scores,
-        confirmation_scores=[0.86] * 10,
-        confirmation_envelope=env,
-        stability_certificate=cert,
-        request_envelope=env,
-    )
-    # Candidate 2 MUST beat NaN candidate 1
-    assert rep.selected_run_id == 2
-    assert rep.selected_factor_levels == {"A": 1}
-    assert rep.experimental is True
-    assert rep.certificate is not None
-    assert rep.certificate.experimental is True
-    # Original certificate was not mutated in place
-    assert cert.experimental is False
-    joined_notes = " ".join(rep.notes)
-    assert (
-        "Experimental opt-in selector; validate on untouched confirmation items before deployment."
-        in joined_notes
-    )
-    assert "Real-v4" not in joined_notes
-    assert "FAIL_BOTH" not in joined_notes
-    assert "PASS_BOTH" not in joined_notes
-    assert "no universal assurance is claimed" not in joined_notes
-
-    # All-NaN candidates raise ValueError
-    with pytest.raises(ValueError, match="non-finite"):
-        selector.select_on_validation(
-            candidates=[(1, {"A": 0}, "nan_only", 0.99)],
-            validation_scores_by_env={"ref": {1: [float("nan")] * 5}},
-        )
-
-    # Validation input checks: unequal lengths, group_ids mismatch, invalid confirmation_scores
-    with pytest.raises(ValueError, match="length mismatch"):
-        selector.select_on_validation(
-            candidates=cands,
-            validation_scores_by_env={"ref": {1: [0.9] * 5, 2: [0.9] * 4}},
-        )
-    with pytest.raises(ValueError, match="group_ids length"):
-        selector.select_on_validation(
-            candidates=[(2, {"A": 1}, "good", 0.85)],
-            validation_scores_by_env={"ref": {2: [0.9] * 5}},
-            group_ids=["g1", "g2"],
-        )
-    with pytest.raises(ValueError, match="confirmation_scores"):
-        selector.select_on_validation(
-            candidates=[(2, {"A": 1}, "good", 0.85)],
-            validation_scores_by_env={"ref": {2: [0.9] * 5}},
-            confirmation_scores=[0.9, float("nan")],
-        )
-
-    # build_selection_report_from_recommendation emits DeprecationWarning
-    exp = _build_small_experiment()
-    exp.run(
-        dataset=[{"id": f"s{i}", "question": "Q", "target": "42"} for i in range(6)],
-        client=lambda p: "42" if "Return exact answer:" in p else "0",
-        max_workers=1,
-    )
-    with pytest.warns(DeprecationWarning):
-        rec = exp.analyze(strategy="screen_best").optimal_recommendation
-    assert rec is not None
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", DeprecationWarning)
-        build_selection_report_from_recommendation(rec)
-    assert any(issubclass(w.category, DeprecationWarning) for w in caught)
-
-
-@pytest.mark.legacy
 def test_validate_request_blocks_genuine_drop_downgrade_and_preserves_valid_fallbacks():
     """Genuine perturbation drops (d_est >= epsilon) never downgrade to CONFIRMATION_VALIDATED,
     while precision-limited (d_est < epsilon) and absent perturbation data preserve v2.1.0 behavior.
@@ -967,27 +729,6 @@ def test_validate_request_blocks_genuine_drop_downgrade_and_preserves_valid_fall
         cert_genuine.validate_request(
             env, has_confirmation_validation=True, strict=True
         )
-
-    # build_selection_report_from_recommendation also refuses CONFIRMATION_VALIDATED on genuine drop
-    exp = _build_small_experiment()
-    exp.run(
-        dataset=[{"id": f"s{i}", "question": "Q", "target": "42"} for i in range(6)],
-        client=lambda p: "42" if "Return exact answer:" in p else "0",
-        max_workers=1,
-    )
-    with pytest.warns(DeprecationWarning):
-        rec = exp.analyze(strategy="screen_best").optimal_recommendation
-    assert rec is not None
-    with pytest.warns(DeprecationWarning):
-        rep_genuine = build_selection_report_from_recommendation(
-            rec,
-            confirmation_scores=[1.0] * 40,
-            confirmation_envelope=env,
-            stability_certificate=cert_genuine,
-            request_envelope=env,
-        )
-    assert rep_genuine.evidence_state == PromptEvidenceState.PREDICTED
-    assert rep_genuine.can_display_passing_stability_badge is False
 
     # 3. Forged PASS with d_est >= epsilon (even with low U95) and partial bounds (u95=None)
     forged_pass = PromptStabilityCertificate(

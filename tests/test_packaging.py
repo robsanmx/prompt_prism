@@ -152,9 +152,8 @@ def test_core_dependencies_and_optional_extras():
         extra_map = _parse_req_map(extra_specs)
         assert "tabulate" not in extra_map, f"tabulate found in extra [{extra_name}]"
 
-    # [legacy] holds statsmodels>=0.14.0,<1
-    legacy = _parse_req_map(extras["legacy"])
-    assert legacy == {"statsmodels": "statsmodels>=0.14.0,<1"}
+    # [legacy] extra has been retired; statsmodels lives solely under [research]
+    assert "legacy" not in extras
 
     # [cloud] trimmed to litellm only with major cap
     cloud = _parse_req_map(extras["cloud"])
@@ -164,9 +163,10 @@ def test_core_dependencies_and_optional_extras():
             r"<\s*\d+", dep_spec
         ), f"[cloud] dependency {dep_name!r} lacks upper cap: {dep_spec!r}"
 
-    # [research] holds HTTP/env deps; [dev] holds testing, linting, typing, and security tools
+    # [research] holds HTTP/env + archival Paper-1 statsmodels deps; [dev] holds testing/lint/typing/security tools
     research = _parse_req_map(extras["research"])
-    assert set(research.keys()) == {"requests", "httpx", "python-dotenv"}
+    assert set(research.keys()) == {"requests", "httpx", "python-dotenv", "statsmodels"}
+    assert research["statsmodels"] == "statsmodels>=0.14.0,<1"
     dev = _parse_req_map(extras["dev"])
     for research_only in ("requests", "httpx", "python-dotenv"):
         assert research_only not in dev
@@ -219,11 +219,11 @@ def test_pytest_config_preserved_without_pytest_ini():
         "research",
         "slow",
         "requires_local_data",
-        "legacy",
         "viz",
         "deepeval",
         "live_provider",
     }.issubset(marker_names)
+    assert "legacy" not in marker_names
 
 
 def test_ci_and_publish_workflows_valid_and_classifiers_match():
@@ -280,15 +280,15 @@ def test_ci_and_publish_workflows_valid_and_classifiers_match():
     assert 'pip install -e ".[dev]"' in minimal_runs
     assert "matplotlib" in minimal_runs and "statsmodels" in minimal_runs
     assert "benchmarks scripts" in minimal_runs
-    assert (
-        "not legacy and not viz and not deepeval and not live_provider" in minimal_runs
-    )
+    assert "not viz and not deepeval and not live_provider" in minimal_runs
+    assert "not legacy" not in minimal_runs
     assert "--strict-markers" in minimal_runs
 
     # core-tests enforces >= 90% coverage floor, writes step summary, and uploads coverage.xml
     core_tests_runs = "\n".join(
         step.get("run", "") for step in ci_jobs["core-tests"]["steps"]
     )
+    assert ",legacy" not in core_tests_runs
     assert "--cov-fail-under=90" in core_tests_runs
     assert "GITHUB_STEP_SUMMARY" in core_tests_runs
     assert "benchmarks scripts" in core_tests_runs
@@ -365,10 +365,8 @@ def test_ci_and_publish_workflows_valid_and_classifiers_match():
     assert "prism --version" in all_build_runs
     assert "python -m prompt_prism --version" in all_build_runs
     assert '-o pythonpath=""' in all_build_runs
-    assert (
-        "not legacy and not viz and not deepeval and not live_provider"
-        in all_build_runs
-    )
+    assert "not viz and not deepeval and not live_provider" in all_build_runs
+    assert "not legacy" not in all_build_runs
     assert 'prism design --factors 5 --plan "2(5-1)V"' in all_build_runs
     assert "exp.diagnose" in all_build_runs
     assert "prompt_prism.agent" in all_build_runs

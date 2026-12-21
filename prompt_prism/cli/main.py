@@ -2,7 +2,7 @@
 
 All subcommand modules use lazy imports inside handlers so ``prompt-prism --version``
 and ``prompt-prism verify-cert`` never load ``pandas``, ``numpy``, ``scipy``,
-``statsmodels``, or ``matplotlib``.
+or ``matplotlib``.
 """
 
 from __future__ import annotations

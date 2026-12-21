@@ -14,11 +14,9 @@ from .filters import (
 from .generator import GENERATOR_PROMPT_HASH, TestSetGenerator
 from .loaders import (
     LiteLLMClient,
-    load_client_from_spec,
     load_factors_file,
     load_seed_examples_file,
     load_template_file,
-    resolve_cli_client,
 )
 from .models import (
     RESERVED_TEST_CASE_KEYS,
@@ -69,13 +67,11 @@ __all__ = [
     "format_testset_stats",
     "import_review",
     "is_safe_regex",
-    "load_client_from_spec",
     "load_factors_file",
     "load_seed_examples_file",
     "load_template_file",
     "normalize_input_text",
     "parse_review_decision",
-    "resolve_cli_client",
     "sort_cases_for_review",
     "token_jaccard",
     "tokenize_for_jaccard",

@@ -32,9 +32,6 @@ from .core.llm import LLMClient
 from .core.models import (
     DesignMatrix,
     ExperimentResults,
-    OperatingEnvelopeSpec,
-    PromptSelectionReport,
-    PromptStabilityCertificate,
 )
 from .core.schema import CoverageSpec
 from .design.generators import (
@@ -57,7 +54,6 @@ from .testgen.models import SplitSelector, TestSet
 
 if TYPE_CHECKING:
     from .analysis.diagnostics import CalibratedAttributionAudit
-    from .reporting.reporter import AnalysisReport
 
 
 def _content_char_length(content: Any) -> int:
@@ -226,7 +222,6 @@ class Experiment:
 
         self.last_results: Optional[ExperimentResults] = None
         self.last_audit: Optional[CalibratedAttributionAudit] = None
-        self.last_report: Optional[AnalysisReport] = None
         self._last_test_set: Optional[TestSet] = None
         self._last_split: Optional[SplitSelector] = None
 
@@ -426,47 +421,6 @@ class Experiment:
             self._last_split = None
 
         return self.last_results
-
-    def analyze(
-        self,
-        results: Optional[ExperimentResults] = None,
-        target_metric: Optional[str] = None,
-        block_by: Optional[str] = "sample_id",
-        include_interactions: bool = False,
-        alpha: float = 0.05,
-        maximize: Optional[bool] = None,
-        strategy: str = "additive",
-    ) -> AnalysisReport:
-        """
-        Perform legacy exploratory ANOVA and Main Effects analysis using RCBD blocking.
-
-        Deprecated in v2.1.0 (requires optional `'prompt-prism[legacy]'` extra);
-        prefer ``Experiment.diagnose()`` for calibrated item-clustered attribution and TOST pruning.
-        """
-        from .reporting.reporter import AnalysisReport
-
-        exp_res = results or self.last_results
-        if exp_res is None:
-            raise ValueError(
-                "No experiment results provided or available. Run the experiment first."
-            )
-
-        metric_name = target_metric or self.target_metric
-        name_map = dict(zip(self.factors.ids, self.factors.names))
-        eff_maximize = self._resolve_maximize(metric_name, maximize)
-
-        self.last_report = AnalysisReport.generate(
-            experiment_results=exp_res,
-            target_metric=metric_name,
-            factor_name_map=name_map,
-            block_col=block_by,
-            include_interactions=include_interactions,
-            alpha=alpha,
-            title=f"{self.title} - ANOVA Analysis ({metric_name})",
-            maximize=eff_maximize,
-            strategy=strategy,
-        )
-        return self.last_report
 
     def diagnose(
         self,
@@ -984,243 +938,38 @@ class Experiment:
     def suggest_confirmation_design(
         self,
         audit: Optional[CalibratedAttributionAudit] = None,
-        report: Optional[AnalysisReport] = None,
         max_runs: Optional[int] = 16,
     ) -> DesignMatrix:
         """Suggest a Resolution >= V or Full Factorial confirmation design over surviving factors.
 
-        Accepts a ``CalibratedAttributionAudit`` directly (recommended) or a legacy
-        ``AnalysisReport`` for backward compatibility.
-
-        Selection and fallback behavior:
-          - **Audit mode (default):** Selects every factor in ``self.factors`` whose
-            ``pruning_verdict`` is not ``SAFE_TO_PRUNE`` or ``REMOVE_HARMFUL``, preserving
-            deterministic ``self.factors`` ordering. If every factor was pruned, falls back
-            to all factors in ``self.factors``.
-          - **Legacy report mode:** Selects significant positive and negative drivers from
-            ``report.optimal_recommendation`` (padding up to 3 factors with top neutral
-            main effects if fewer than 3 are significant, or falling back to all factors in
-            ``self.factors`` if none are selected), preserving ``self.factors`` order.
-          - Delegates to ``recommend_design(factors=surviving_factors, max_runs=max_runs,
-            min_resolution=5)``, which raises ``ValueError`` if ``max_runs`` cannot fit a
-            Resolution >= V or Full Factorial design for the surviving factor count.
+        Selects every factor in ``self.factors`` whose ``pruning_verdict`` is not
+        ``SAFE_TO_PRUNE`` or ``REMOVE_HARMFUL``, preserving deterministic ``self.factors``
+        ordering. If every factor was pruned, falls back to all factors in ``self.factors``.
+        Delegates to ``recommend_design(factors=surviving_factors, max_runs=max_runs,
+        min_resolution=5)``, which raises ``ValueError`` if ``max_runs`` cannot fit a
+        Resolution >= V or Full Factorial design for the surviving factor count.
         """
-        # Backward compatibility: accept legacy AnalysisReport passed positionally as first arg
-        if (
-            audit is not None
-            and report is None
-            and hasattr(audit, "anova_result")
-            and hasattr(audit, "optimal_recommendation")
-        ):
-            report = audit  # type: ignore[assignment]
-            audit = None
+        eff_audit = audit if audit is not None else self.last_audit
+        if eff_audit is None:
+            eff_audit = self.diagnose()
 
-        eff_audit = audit
-        eff_report = report
-        if eff_audit is None and eff_report is None:
-            if self.last_audit is not None:
-                eff_audit = self.last_audit
-            elif self.last_report is not None:
-                eff_report = self.last_report
-            else:
-                eff_audit = self.diagnose()
+        pruned_keys: Set[str] = set()
+        for diag in eff_audit.factors:
+            if diag.pruning_verdict in {"SAFE_TO_PRUNE", "REMOVE_HARMFUL"}:
+                pruned_keys.add(str(diag.factor_id))
+                if diag.factor_name:
+                    pruned_keys.add(str(diag.factor_name))
 
-        if eff_audit is not None:
-            pruned_keys: Set[str] = set()
-            for diag in eff_audit.factors:
-                if diag.pruning_verdict in {"SAFE_TO_PRUNE", "REMOVE_HARMFUL"}:
-                    pruned_keys.add(str(diag.factor_id))
-                    if diag.factor_name:
-                        pruned_keys.add(str(diag.factor_name))
-
-            surviving_factors = [
-                f
-                for f in self.factors
-                if f.id not in pruned_keys and f.name not in pruned_keys
-            ]
-            if not surviving_factors:
-                surviving_factors = list(self.factors)
-        else:
-            if eff_report is None:
-                raise ValueError("No analysis report available.")
-            opt = eff_report.optimal_recommendation
-            if not opt:
-                raise ValueError("No optimal recommendation available in report.")
-
-            candidate_fids: Set[str] = set()
-            for d in opt.significant_positive_drivers:
-                candidate_fids.add(d.factor_id)
-            for d in opt.harmful_negative_factors:
-                candidate_fids.add(d.factor_id)
-
-            # If too few, include top neutral factors
-            if len(candidate_fids) < 3 and eff_report.anova_result:
-                for eff in eff_report.anova_result.main_effects:
-                    candidate_fids.add(eff.factor_id)
-                    if len(candidate_fids) >= 3:
-                        break
-
-            # Preserve deterministic self.factors ordering (never set() hash order)
-            surviving_factors = [f for f in self.factors if f.id in candidate_fids]
-            if not surviving_factors:
-                surviving_factors = list(self.factors)
+        surviving_factors = [
+            f
+            for f in self.factors
+            if f.id not in pruned_keys and f.name not in pruned_keys
+        ]
+        if not surviving_factors:
+            surviving_factors = list(self.factors)
 
         return recommend_design(
             factors=surviving_factors,
             max_runs=max_runs,
             min_resolution=5,
-        )
-
-    def get_optimal_prompt_template(
-        self,
-        report: Optional[AnalysisReport] = None,
-        target_metric: Optional[str] = None,
-        maximize: Optional[bool] = None,
-    ) -> PromptTemplate:
-        """
-        Return a deep-copied static PromptTemplate configured from a legacy ANOVA AnalysisReport.
-
-        Deprecated in v2.1.0 and scheduled for removal in v3.0.0; use
-        ``Experiment.build_prompt_template(audit)`` instead.
-
-        Args:
-            report: An existing report to read. Defaults to the last one analyzed.
-            target_metric: Re-analyze for this metric. Ignored when ``report`` is passed
-                explicitly, since that report is the caller's chosen input.
-            maximize: Re-analyze in this direction. As above.
-        """
-        warnings.warn(
-            "Experiment.get_optimal_prompt_template() is deprecated and scheduled for "
-            "removal in v3.0.0; use Experiment.build_prompt_template(audit) instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        rep = report or self.last_report
-
-        # An explicit override must not be silently dropped just because a report is cached.
-        if (
-            report is None
-            and rep is not None
-            and rep.anova_result is not None
-            and (target_metric or maximize is not None)
-        ):
-            wanted_metric = target_metric or rep.anova_result.target_metric
-            wanted_maximize = (
-                maximize
-                if maximize is not None
-                else rep.anova_result.metadata.get("maximize", True)
-            )
-            if (
-                wanted_metric != rep.anova_result.target_metric
-                or wanted_maximize != rep.anova_result.metadata.get("maximize", True)
-            ):
-                rep = self.analyze(target_metric=target_metric, maximize=maximize)
-
-        if rep is None:
-            rep = self.analyze(target_metric=target_metric, maximize=maximize)
-
-        opt_rec = rep.optimal_recommendation
-        if not opt_rec:
-            raise ValueError("Could not find optimal recommendation in report.")
-
-        return self._materialize_static_template(opt_rec.optimal_factor_levels)
-
-    def selection_report(
-        self,
-        report: Optional[AnalysisReport] = None,
-        *,
-        strategy: str = "additive",
-        confirmation_scores: Optional[Sequence[float]] = None,
-        confirmation_envelope: Optional[OperatingEnvelopeSpec] = None,
-        stability_certificate: Optional[PromptStabilityCertificate] = None,
-        request_envelope: Optional[OperatingEnvelopeSpec] = None,
-    ) -> PromptSelectionReport:
-        """Return a legacy ``PromptSelectionReport`` distinguishing ``predicted``,
-        ``confirmation-validated``, and ``stability-certified`` evidence states.
-
-        Deprecated in v2.1.0 and scheduled for removal in v3.0.0; prefer
-        ``Experiment.diagnose()`` and ``evaluate_simultaneous_perturbation_certificate()``.
-        """
-        from .analysis.selection import build_selection_report_from_recommendation
-
-        rep = report
-        if rep is None:
-            if self.last_report is not None and (
-                self.last_report.optimal_recommendation is not None
-                and self.last_report.optimal_recommendation.strategy == strategy
-            ):
-                rep = self.last_report
-            else:
-                rep = self.analyze(
-                    strategy=strategy,
-                    include_interactions=(strategy == "interaction_2fi"),
-                )
-
-        if rep.optimal_recommendation is None:
-            raise ValueError(
-                "No optimal recommendation available to build selection report."
-            )
-
-        return build_selection_report_from_recommendation(
-            rep.optimal_recommendation,
-            confirmation_scores=confirmation_scores,
-            confirmation_envelope=confirmation_envelope,
-            stability_certificate=stability_certificate,
-            request_envelope=request_envelope,
-        )
-
-    def experimental_select_two_stage(
-        self,
-        *,
-        validation_scores_by_env: Dict[str, Dict[int, Sequence[float]]],
-        experimental_opt_in: bool = False,
-        screen_results: Optional[ExperimentResults] = None,
-        target_metric: Optional[str] = None,
-        group_ids: Optional[Sequence[str]] = None,
-        confirmation_scores: Optional[Sequence[float]] = None,
-        confirmation_envelope: Optional[OperatingEnvelopeSpec] = None,
-        stability_certificate: Optional[PromptStabilityCertificate] = None,
-        request_envelope: Optional[OperatingEnvelopeSpec] = None,
-        max_candidates: int = 4,
-    ) -> PromptSelectionReport:
-        """Deprecated experimental opt-in two-stage screen -> multi-environment validation selector.
-
-        Scheduled for removal in v3.0.0; requires ``experimental_opt_in=True``.
-        """
-        from .analysis.selection import ExperimentalTwoStageSelector
-
-        selector = ExperimentalTwoStageSelector(
-            experimental_opt_in=experimental_opt_in,
-            max_candidates=max_candidates,
-        )
-        exp_res = screen_results or self.last_results
-        if exp_res is None:
-            raise ValueError(
-                "No screening ExperimentResults available. Run `experiment.run(...)` first."
-            )
-
-        metric_name = target_metric or self.target_metric
-        eff_maximize = self._resolve_maximize(metric_name, None)
-
-        df = exp_res.to_dataframe()
-        run_levels = {int(r.run_id): dict(r.factor_levels) for r in exp_res.design.runs}
-        screen_scores = {
-            int(rid): grp.sort_values("sample_id")[metric_name].astype(float).tolist()
-            for rid, grp in df.groupby("run_id")
-        }
-        cands = selector.generate_candidates_from_screen(
-            factor_ids=self.factors.ids,
-            run_factor_levels=run_levels,
-            screen_scores_by_run=screen_scores,
-            maximize=eff_maximize,
-        )
-        return selector.select_on_validation(
-            candidates=cands,
-            validation_scores_by_env=validation_scores_by_env,
-            group_ids=group_ids,
-            maximize=eff_maximize,
-            confirmation_scores=confirmation_scores,
-            confirmation_envelope=confirmation_envelope,
-            stability_certificate=stability_certificate,
-            request_envelope=request_envelope,
         )

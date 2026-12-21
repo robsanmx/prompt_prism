@@ -26,9 +26,7 @@ from prompt_prism.runner.client import MockLLM
 from prompt_prism.template.composer import PromptComposer, PromptTemplate
 
 
-@pytest.mark.legacy
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")
-def test_full_experiment_e2e(tmp_path):
+def test_full_experiment_e2e_diagnose_and_build_template():
     # 1. Define Factors
     factors = [
         Factor.binary(
@@ -50,29 +48,18 @@ def test_full_experiment_e2e(tmp_path):
         ),
     ]
 
-    # 2. Test Dataset
+    # 2. Test Dataset (paired items for calibrated diagnosis)
     dataset = [
         {
-            "id": 1,
-            "title": "Nike Air Max 90 Red",
-            "description": "Men sneakers size 42",
+            "id": i,
+            "title": f"Item {i} Nike Air Max",
+            "description": f"Men sneakers size {38 + (i % 6)}",
             "target": "Brand: Nike, Color: Red",
-        },
-        {
-            "id": 2,
-            "title": "Adidas Ultraboost 21",
-            "description": "Running shoes black",
-            "target": "Brand: Adidas, Color: Black",
-        },
-        {
-            "id": 3,
-            "title": "Puma Suede Classic",
-            "description": "Retro sneakers blue",
-            "target": "Brand: Puma, Color: Blue",
-        },
+        }
+        for i in range(16)
     ]
 
-    # 3. Create simulated response generator that responds better when persona and few_shot are present
+    # 3. Simulated response generator boosted by persona and few_shot
     def mock_llm_fn(prompt: str, **kwargs):
         p_str = str(prompt)
         score = 0.3
@@ -84,9 +71,11 @@ def test_full_experiment_e2e(tmp_path):
             score += 0.10
         return "Brand: Nike, Color: Red" if score >= 0.80 else "Brand: Unknown"
 
-    client = MockLLM(response_generator=lambda prompt, kwargs: mock_llm_fn(prompt))
+    client = MockLLM(
+        response_generator=lambda prompt, kwargs: mock_llm_fn(prompt), latency_ms=0.0
+    )
 
-    # 4. Instantiate Experiment
+    # 4. Instantiate & Run Experiment
     exp = Experiment.from_factors(
         factors=factors,
         design="2(5-1)V",
@@ -96,60 +85,35 @@ def test_full_experiment_e2e(tmp_path):
         target_metric="exact_match",
         title="Sneakers Attribute Extraction PromptPrism",
     )
+    results = exp.run(dataset=dataset, client=client, max_workers=2)
+    assert len(results.trials) == 16 * 16
 
-    # 5. Run Experiment
-    results = exp.run(
-        dataset=dataset,
-        client=client,
-        max_workers=2,
+    # 5. Calibrated Diagnosis & Static Pruned Template
+    audit = exp.diagnose(equivalence_margin=0.20, n_sign_flip=200)
+    by_id = {f.factor_id: f for f in audit.factors}
+    assert by_id["A"].pruning_verdict == "KEEP"
+    assert by_id["B"].pruning_verdict == "KEEP"
+    assert by_id["C"].pruning_verdict == "SAFE_TO_PRUNE"
+
+    pruned_template = exp.build_prompt_template(audit)
+    assert all(sec.factor_id is None for sec in pruned_template.sections)
+    composed = PromptComposer(pruned_template).compose_messages(
+        RunConfig(run_id=0), data={"title": "Test Shoe", "description": "Test Desc"}
     )
-
-    assert len(results.trials) == 16 * 3  # 16 runs * 3 items = 48 trials
-
-    # 6. Analyze ANOVA
-    report = exp.analyze()
-    assert report.anova_result is not None
-    assert report.anova_result.target_metric == "exact_match"
-
-    # 7. Check Optimal Prompt Recommendation
-    opt = report.optimal_recommendation
-    assert opt is not None
-    assert opt.optimal_factor_levels["A"] == 1  # Persona
-    assert opt.optimal_factor_levels["B"] == 1  # Few shot
-
-    # 8. Export Reports
-    md_path = tmp_path / "report.md"
-    html_path = tmp_path / "report.html"
-    report.to_markdown(save_path=md_path)
-    report.to_html(save_path=html_path)
-
-    assert md_path.exists()
-    assert html_path.exists()
-    assert "# Sneakers Attribute Extraction PromptPrism" in md_path.read_text()
-
-    # 9. Get Configured Optimal Template
-    opt_template = exp.get_optimal_prompt_template()
-    assert opt_template is not None
-    composed = exp.composer.compose_text(
-        run_config=exp.design.runs[0].model_copy(
-            update={"factor_levels": opt.optimal_factor_levels}
-        ),
-        data={"title": "Test Shoe", "description": "Test Desc"},
-    )
-    assert "expert catalog specialist" in composed
-    assert "Example: Brand=Nike" in composed
+    rendered = "\n".join(str(m.get("content", "")) for m in composed)
+    assert "expert catalog specialist" in rendered
+    assert "Example: Brand=Nike" in rendered
+    assert "Think step by step." not in rendered
 
 
-def _minimizable_experiment():
-    """An experiment whose target metric improves when factor A is OFF."""
-    from prompt_prism.core.factors import Factor
+def test_diagnose_honors_metric_minimize_and_explicit_maximize_override():
+    """Experiment.diagnose() auto-detects higher_is_better=False and honors explicit maximize override."""
     from prompt_prism.evaluation.metrics import CustomMetric
     from prompt_prism.runner.client import CallableLLM
 
     factors = [Factor.binary("verbose", level_1_content="Be verbose.")]
 
     def client_fn(prompt, **kwargs):
-        # Level 1 produces a longer answer; "length" is the metric we minimize.
         return "word " * (5 if "verbose" in str(prompt).lower() else 1)
 
     def length_metric(prediction, target=None, input_data=None):
@@ -163,42 +127,16 @@ def _minimizable_experiment():
         metrics=[metric],
         target_metric="length",
     )
-    dataset = [{"id": i, "text": f"q{i}", "target": "x"} for i in range(4)]
-    exp.run(dataset=dataset, client=CallableLLM(client_fn))
-    return exp
+    dataset = [{"id": i, "text": f"q{i}", "target": "x"} for i in range(8)]
+    exp.run(dataset=dataset, client=CallableLLM(client_fn), max_workers=1)
 
+    audit_min = exp.diagnose(n_sign_flip=0)
+    assert audit_min.maximize is False
+    assert audit_min.factors[0].pruning_verdict == "REMOVE_HARMFUL"
 
-@pytest.mark.legacy
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")
-def test_get_optimal_prompt_template_honors_explicit_direction():
-    """R35: an explicit maximize must not be dropped because a report is cached."""
-    exp = _minimizable_experiment()
-
-    rep_min = exp.analyze()  # auto-detects minimize from higher_is_better=False
-    assert rep_min.anova_result.metadata["maximize"] is False
-    levels_min = dict(rep_min.optimal_recommendation.optimal_factor_levels)
-
-    # Asking for the opposite direction must re-analyze, not reuse the cached report.
-    exp.get_optimal_prompt_template(maximize=True)
-    assert exp.last_report.anova_result.metadata["maximize"] is True
-    levels_max = dict(exp.last_report.optimal_recommendation.optimal_factor_levels)
-
-    assert (
-        levels_min != levels_max
-    ), "explicit maximize=True was silently ignored in favour of the cached report"
-
-
-@pytest.mark.legacy
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")
-def test_get_optimal_prompt_template_reuses_matching_report():
-    """R35: no override, or an agreeing one, keeps today's caching behavior."""
-    exp = _minimizable_experiment()
-    rep = exp.analyze()
-    exp.get_optimal_prompt_template()
-    assert exp.last_report is rep
-
-    exp.get_optimal_prompt_template(maximize=False)
-    assert exp.last_report is rep
+    audit_max = exp.diagnose(maximize=True, n_sign_flip=0)
+    assert audit_max.maximize is True
+    assert audit_max.factors[0].pruning_verdict == "KEEP"
 
 
 class _CustomFactorSequence(collections.abc.Sequence):
@@ -394,52 +332,7 @@ def test_build_prompt_template_non_mutation_verdicts_and_multi_turn_demos():
     assert any(m["content"] == "Pruned output!" for m in all_msgs)
 
 
-@pytest.mark.legacy
-def test_legacy_get_optimal_prompt_template_warns_non_mutation_and_demo_expansion():
-    factors = [
-        Factor.binary("persona", level_1_content="You are an expert."),
-        Factor.demo(
-            "demo_1",
-            user_content="Example Q",
-            assistant_content="Example A",
-            multi_turn=True,
-        ),
-    ]
-    tmpl = PromptTemplate.structured_chat(
-        factors, system_prompt="Base.", input_fields=["q"]
-    )
-    orig_snapshot = [sec.model_dump() for sec in tmpl.sections]
-
-    def client(messages):
-        text = str(messages)
-        if "You are an expert." in text and "Example A" in text:
-            return "yes"
-        return "no"
-
-    exp = Experiment(
-        factors=factors,
-        template=tmpl,
-        evaluator=[ExactMatch()],
-        target_metric="exact_match",
-    )
-    dataset = [{"id": f"s{i}", "q": f"q{i}", "target": "yes"} for i in range(8)]
-    exp.run(dataset=dataset, client=client, max_workers=1)
-
-    with pytest.warns(DeprecationWarning) as caught:
-        opt_tmpl = exp.get_optimal_prompt_template()
-    assert any("get_optimal_prompt_template" in str(w.message) for w in caught)
-
-    # Original template untouched; static template has factor_id=None and expanded multi-turn demo
-    assert [sec.model_dump() for sec in exp.template.sections] == orig_snapshot
-    assert all(sec.factor_id is None for sec in opt_tmpl.sections)
-    msgs = PromptComposer(opt_tmpl).compose_messages(
-        RunConfig(run_id=0), data={"q": "Real Q"}
-    )
-    assert {"role": "user", "content": "Example Q"} in msgs
-    assert {"role": "assistant", "content": "Example A"} in msgs
-
-
-def test_suggest_confirmation_design_from_audit_and_legacy_report_deterministic():
+def test_suggest_confirmation_design_from_audit_deterministic():
     factors = [
         Factor.binary("alpha", id="F1", level_1_content="A"),
         Factor.binary("beta", id="F2", level_1_content="B"),
@@ -487,38 +380,6 @@ def test_suggest_confirmation_design_from_audit_and_legacy_report_deterministic(
     fallback_design = exp.suggest_confirmation_design(audit=all_pruned, max_runs=16)
     assert fallback_design.factor_ids == ["F1", "F2", "F3", "F4", "F5"]
     assert fallback_design.resolution >= 5
-
-
-@pytest.mark.legacy
-def test_suggest_confirmation_design_from_legacy_report_deterministic():
-    factors = [
-        Factor.binary("alpha", id="F1", level_1_content="A"),
-        Factor.binary("beta", id="F2", level_1_content="B"),
-        Factor.binary("gamma", id="F3", level_1_content="C"),
-        Factor.binary("delta", id="F4", level_1_content="D"),
-        Factor.binary("eps", id="F5", level_1_content="E"),
-    ]
-    tmpl = PromptTemplate.from_factors(factors, data_template="{{ q }}")
-    exp = Experiment(factors=factors, template=tmpl, design="PB-8")
-
-    # Backward compatibility with legacy AnalysisReport (positional & keyword)
-    def mock_llm(prompt: str) -> str:
-        return "ok" if "A" in prompt else "bad"
-
-    exp.run(
-        dataset=[{"id": i, "q": f"q{i}", "target": "ok"} for i in range(6)],
-        client=mock_llm,
-        max_workers=1,
-    )
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        rep = exp.analyze()
-        design_pos = exp.suggest_confirmation_design(rep, max_runs=16)
-        design_kw = exp.suggest_confirmation_design(report=rep, max_runs=16)
-    assert design_pos.factor_ids == design_kw.factor_ids
-    assert design_pos.factor_ids == [
-        f.id for f in exp.factors if f.id in set(design_pos.factor_ids)
-    ]
 
 
 def test_diagnose_factor_names_demo_tokens_latency_res3_and_coverage_spec():
@@ -577,31 +438,6 @@ def test_diagnose_factor_names_demo_tokens_latency_res3_and_coverage_spec():
     # 4. target_metric="latency_ms" defaults to maximize=False in diagnose()
     lat_audit = exp.diagnose(target_metric="latency_ms", n_sign_flip=0)
     assert lat_audit.maximize is False
-
-
-@pytest.mark.legacy
-def test_legacy_analyze_latency_defaults_to_minimize():
-    factors = [
-        Factor.binary("persona", level_1_content="You are an expert."),
-        Factor.binary("extra_rule", level_1_content="Be brief."),
-    ]
-    tmpl = PromptTemplate.from_factors(factors, data_template="{{ q }}")
-    exp = Experiment(
-        factors=factors,
-        template=tmpl,
-        evaluator=[ExactMatch()],
-        target_metric="exact_match",
-    )
-    dataset = [{"id": f"s{i}", "q": f"q{i}", "target": "ok"} for i in range(6)]
-    exp.run(
-        dataset=dataset,
-        client=lambda p: "ok" if "You are an expert." in str(p) else "no",
-        max_workers=1,
-    )
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        lat_rep = exp.analyze(target_metric="latency_ms")
-    assert lat_rep.anova_result.metadata["maximize"] is False
 
 
 def test_experiment_run_judge_warning_arithmetic_and_cache_suppression(tmp_path):
@@ -672,22 +508,21 @@ def test_experiment_run_judge_warning_arithmetic_and_cache_suppression(tmp_path)
 
 def test_root_package_lazy_import_purity_and_trimmed_all():
     script = (
-        "import sys, warnings, prompt_prism\n"
+        "import sys, prompt_prism\n"
         "forbidden = [\n"
         "    'statsmodels', 'matplotlib', 'pandas', 'numpy', 'scipy',\n"
-        "    'prompt_prism.visualization.plots', 'prompt_prism.reporting.reporter',\n"
-        "    'prompt_prism.analysis.anova', 'prompt_prism.evaluation.deepeval_metrics',\n"
+        "    'prompt_prism.visualization.plots',\n"
+        "    'prompt_prism.evaluation.deepeval_metrics',\n"
         "    'prompt_prism.evaluation.judge_cache',\n"
         "]\n"
         "loaded = [m for m in forbidden if m in sys.modules]\n"
         "assert not loaded, f'Eagerly loaded: {loaded}'\n"
-        "assert 'PROMOTED_TO_DEFAULT_PUBLIC_API' not in prompt_prism.__all__\n"
-        "assert 'REAL_V4_REGISTERED_VERDICT' not in prompt_prism.__all__\n"
-        "with warnings.catch_warnings(record=True) as w:\n"
-        "    warnings.simplefilter('always')\n"
-        "    assert prompt_prism.PROMOTED_TO_DEFAULT_PUBLIC_API is False\n"
-        "    assert prompt_prism.REAL_V4_REGISTERED_VERDICT == 'FAIL_BOTH'\n"
-        "    assert len([x for x in w if issubclass(x.category, DeprecationWarning)]) == 2\n"
+        "for retired in (\n"
+        "    'PROMOTED_TO_DEFAULT_PUBLIC_API', 'REAL_V4_REGISTERED_VERDICT',\n"
+        "    'ANOVAEngine', 'AnalysisReport', 'ExperimentalTwoStageSelector',\n"
+        "):\n"
+        "    assert retired not in prompt_prism.__all__\n"
+        "    assert not hasattr(prompt_prism, retired)\n"
         "assert 'statsmodels' not in sys.modules and 'matplotlib' not in sys.modules\n"
     )
     proc = subprocess.run(
@@ -783,7 +618,7 @@ def test_diagnose_return_annotation_require_tag_agreement_and_zero_legacy_import
         "audit = exp.diagnose(equivalence_margin=0.15, n_sign_flip=0)\n"
         "tmpl = exp.build_prompt_template(audit)\n"
         "assert all(s.factor_id is None for s in tmpl.sections)\n"
-        "for mod in ('statsmodels', 'matplotlib', 'prompt_prism.analysis.anova', 'prompt_prism.reporting.reporter', 'prompt_prism.visualization.plots'):\n"
+        "for mod in ('statsmodels', 'matplotlib', 'prompt_prism.visualization.plots'):\n"
         "    assert mod not in sys.modules, f'Unexpectedly loaded {mod}'\n"
     )
     proc = subprocess.run(

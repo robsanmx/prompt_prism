@@ -23,7 +23,6 @@ import importlib.util
 import os
 import re
 import tempfile
-import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -78,13 +77,6 @@ def _is_deepeval_available() -> bool:
     except (ImportError, ValueError):
         return False
     return True
-
-
-def _has_optional_module(module_name: str) -> bool:
-    try:
-        return importlib.util.find_spec(module_name) is not None
-    except (ImportError, ValueError):
-        return False
 
 
 def _tokenize_content(text: str) -> List[str]:
@@ -573,17 +565,6 @@ def main(output_dir: Optional[str] = None) -> Dict[str, Any]:
             print("\n" + audit.to_markdown())
             print("\n" + generate_ascii_pareto(audit))
 
-            # Optional secondary legacy ANOVA (only if [legacy] is installed)
-            legacy_report = None
-            if _has_optional_module("statsmodels"):
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", DeprecationWarning)
-                    legacy_report = exp.analyze(block_by="sample_id")
-                print(
-                    f"\n[Secondary Legacy Exploratory ANOVA] R^2="
-                    f"{legacy_report.anova_result.r_squared:.4f}"
-                )
-
             # -----------------------------------------------------------------------
             # Step 7: Compile Production-Ready Pruned Static Prompt Template
             # -----------------------------------------------------------------------
@@ -610,7 +591,6 @@ def main(output_dir: Optional[str] = None) -> Dict[str, Any]:
         "audit": audit,
         "pruned_template": pruned_template,
         "deepeval_installed": deepeval_installed,
-        "legacy_report": legacy_report,
     }
 
 

@@ -9,18 +9,15 @@ Demonstrates:
   static prompt compilation via ``exp.build_prompt_template(audit)``.
 - Saving diagnostic plots (``plot_main_effects``, ``plot_pareto_effects``) into a
   temporary directory (or an explicit ``--output-dir``) so CWD is never dirtied.
-- Optional secondary exploratory ANOVA when ``prompt-prism[legacy]`` is installed.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import re
 import tempfile
-import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -267,13 +264,6 @@ def _item_unit_hash(text: str) -> float:
     return int.from_bytes(digest[:4], "big") / float(2**32)
 
 
-def _has_optional_module(module_name: str) -> bool:
-    try:
-        return importlib.util.find_spec(module_name) is not None
-    except (ImportError, ValueError):
-        return False
-
-
 def main(output_dir: Optional[str] = None) -> Dict[str, Any]:
     print("=" * 74)
     print(
@@ -457,18 +447,7 @@ def main(output_dir: Optional[str] = None) -> Dict[str, Any]:
                 f"\nGenerated {len(saved_plots)} diagnostic plot(s) in {location_note}."
             )
 
-    # Step 8: Optional Secondary Exploratory Legacy ANOVA (only if [legacy] is installed)
-    legacy_report = None
-    if _has_optional_module("statsmodels"):
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            legacy_report = exp.analyze()
-        print(
-            f"\n[Secondary Legacy Exploratory ANOVA] R^2="
-            f"{legacy_report.anova_result.r_squared:.4f}"
-        )
-
-    # Step 9: Compile Production-Ready Pruned Static Prompt Template
+    # Step 8: Compile Production-Ready Pruned Static Prompt Template
     pruned_template = exp.build_prompt_template(audit)
     sample_composed = PromptComposer(template=pruned_template).compose(
         run_config=RunConfig(run_id=1),
@@ -485,7 +464,6 @@ def main(output_dir: Optional[str] = None) -> Dict[str, Any]:
         "results": results,
         "audit": audit,
         "pruned_template": pruned_template,
-        "legacy_report": legacy_report,
         "saved_plots": saved_plots,
     }
 
