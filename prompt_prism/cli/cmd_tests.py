@@ -8,12 +8,29 @@ import sys
 from pathlib import Path
 from typing import Any, NoReturn
 
-from .common import ensure_parent_dir, exit_error
+from ..core.exit_codes import ExitCode
+from .common import emit_json, ensure_parent_dir, exit_error
 
 
 def _missing_subcommand(parser: argparse.ArgumentParser) -> NoReturn:
     parser.print_help(sys.stderr)
-    sys.exit(2)
+    sys.exit(int(ExitCode.INVALID_SCHEMA))
+
+
+def _exit_testset_error(exc: Exception) -> NoReturn:
+    """Map TestSet CLI exceptions onto unified ``ExitCode`` semantics."""
+    if isinstance(exc, FileNotFoundError):
+        exit_error(str(exc), code=ExitCode.SPLIT_OR_DATA_ERROR)
+    if isinstance(exc, (ImportError, OSError)):
+        exit_error(str(exc), code=ExitCode.PROVIDER_OR_RUNTIME_ERROR)
+    msg_lower = str(exc).lower()
+    if (
+        "integrity" in msg_lower
+        or "already frozen" in msg_lower
+        or "sha256" in msg_lower
+    ):
+        exit_error(str(exc), code=ExitCode.INTEGRITY_OR_DRIFT)
+    exit_error(str(exc), code=ExitCode.INVALID_SCHEMA)
 
 
 def register_subcommands(subparsers: Any) -> None:
@@ -154,6 +171,12 @@ def register_subcommands(subparsers: Any) -> None:
         default=None,
         help="Output TestSet directory (defaults to --refresh-confirmation DIR when refreshing)",
     )
+    tgen_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit generation summary and TestSet stats as machine-readable JSON on stdout",
+    )
     tgen_parser.set_defaults(_handler=handle_tests_generate)
 
     # tests review {export, import}
@@ -199,6 +222,12 @@ def register_subcommands(subparsers: Any) -> None:
         action="store_true",
         help="Export only tagger-disagreed and untagged targeted items",
     )
+    rev_exp.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit review export summary as machine-readable JSON on stdout",
+    )
     rev_exp.set_defaults(_handler=handle_tests_review_export)
 
     rev_imp = review_sub.add_parser(
@@ -219,6 +248,12 @@ def register_subcommands(subparsers: Any) -> None:
         action="store_true",
         help="Save review decisions as draft without re-freezing",
     )
+    rev_imp.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit review import summary as machine-readable JSON on stdout",
+    )
     rev_imp.set_defaults(_handler=handle_tests_review_import)
 
     # tests freeze
@@ -231,6 +266,12 @@ def register_subcommands(subparsers: Any) -> None:
         "--force",
         action="store_true",
         help="Explicitly re-freeze an already-frozen TestSet",
+    )
+    freeze_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit freeze manifest hashes as machine-readable JSON on stdout",
     )
     freeze_parser.set_defaults(_handler=handle_tests_freeze)
 
@@ -259,7 +300,10 @@ def handle_tests_generate(args: argparse.Namespace) -> None:
     """Handle ``prompt-prism tests generate``."""
     out_dir_str = args.out or args.refresh_confirmation
     if not out_dir_str:
-        exit_error("--out is required unless --refresh-confirmation <dir> is provided.")
+        exit_error(
+            "--out is required unless --refresh-confirmation <dir> is provided.",
+            code=ExitCode.INVALID_SCHEMA,
+        )
 
     from pydantic import ValidationError
 
@@ -270,7 +314,7 @@ def handle_tests_generate(args: argparse.Namespace) -> None:
         load_template_file,
     )
     from ..testgen.models import TestSet
-    from ..testgen.review import format_testset_stats
+    from ..testgen.review import compute_testset_stats, format_testset_stats
     from .client_loader import resolve_cli_client
 
     try:
@@ -338,7 +382,19 @@ def handle_tests_generate(args: argparse.Namespace) -> None:
         ValidationError,
         OSError,
     ) as exc:
-        exit_error(str(exc))
+        _exit_testset_error(exc)
+
+    if getattr(args, "as_json", False):
+        emit_json(
+            {
+                "ok": True,
+                "command": "tests generate",
+                "out_dir": str(saved_dir),
+                "refreshed_confirmation": bool(args.refresh_confirmation),
+                "stats": compute_testset_stats(ts),
+            }
+        )
+        return
 
     action_label = (
         "Refreshed confirmation split in"
@@ -368,7 +424,11 @@ def handle_tests_review_export(args: argparse.Namespace) -> None:
             only_disagreed=args.only_disagreed,
         )
     except (FileNotFoundError, ValueError, ValidationError, OSError) as exc:
-        exit_error(str(exc))
+        _exit_testset_error(exc)
+
+    if getattr(args, "as_json", False):
+        emit_json({"ok": True, "command": "tests review export", **summary})
+        return
 
     disagreed = int(summary["disagreed"])
     disagreed_suffix = f" ({disagreed} tagger-disagreed first)" if disagreed > 0 else ""
@@ -395,7 +455,18 @@ def handle_tests_review_import(args: argparse.Namespace) -> None:
         )
         ts.save(Path(args.test_dir))
     except (FileNotFoundError, ValueError, ValidationError, OSError) as exc:
-        exit_error(str(exc))
+        _exit_testset_error(exc)
+
+    if getattr(args, "as_json", False):
+        emit_json(
+            {
+                "ok": True,
+                "command": "tests review import",
+                "test_dir": str(args.test_dir),
+                **summary,
+            }
+        )
+        return
 
     state = "re-frozen" if summary["frozen"] else "saved as draft"
     print(
@@ -419,7 +490,20 @@ def handle_tests_freeze(args: argparse.Namespace) -> None:
         ts.freeze(force=args.force)
         ts.save(Path(args.test_dir))
     except (FileNotFoundError, ValueError, ValidationError, OSError) as exc:
-        exit_error(str(exc))
+        _exit_testset_error(exc)
+
+    if getattr(args, "as_json", False):
+        emit_json(
+            {
+                "ok": True,
+                "command": "tests freeze",
+                "test_dir": str(args.test_dir),
+                "frozen_at": ts.manifest.frozen_at,
+                "cases_sha256": ts.manifest.cases_sha256,
+                "active_cases_sha256": ts.manifest.active_cases_sha256,
+            }
+        )
+        return
 
     print(f"Frozen TestSet at {args.test_dir}")
     print(f"frozen_at:           {ts.manifest.frozen_at}")
@@ -437,7 +521,7 @@ def handle_tests_stats(args: argparse.Namespace) -> None:
     try:
         ts = TestSet.load(Path(args.test_dir))
     except (FileNotFoundError, ValueError, ValidationError, OSError) as exc:
-        exit_error(str(exc))
+        _exit_testset_error(exc)
 
     if args.as_json:
         stats = compute_testset_stats(ts, min_targeted_items=args.min_targeted_items)

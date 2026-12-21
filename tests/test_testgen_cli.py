@@ -22,6 +22,7 @@ import pandas as pd
 import pytest
 
 from prompt_prism.cli.main import main as cli_main
+from prompt_prism.core.exit_codes import ExitCode
 from prompt_prism.core.factors import Factor, FactorSet, FactorType
 from prompt_prism.runner.client import CallableLLM, LLMClient
 from prompt_prism.runner.loader import (
@@ -557,7 +558,7 @@ def test_cli_tests_generate_review_freeze_stats_and_refresh_e2e(
     # 6. Freeze command refuses already-frozen without --force, succeeds with --force
     with pytest.raises(SystemExit) as exc_info:
         cli_main(["tests", "freeze", str(tests_dir)])
-    assert exc_info.value.code == 1
+    assert exc_info.value.code == int(ExitCode.INTEGRITY_OR_DRIFT)
     assert "already frozen" in capsys.readouterr().err
 
     cli_main(["tests", "freeze", str(tests_dir), "--force"])
@@ -812,7 +813,7 @@ def test_cli_diagnose_with_tests_coverage_gate_and_guards(
                 "0",
             ]
         )
-    assert exc_split.value.code == 1
+    assert exc_split.value.code == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "--split confirmation" in capsys.readouterr().err
 
     cli_main(
@@ -853,7 +854,7 @@ def test_cli_diagnose_with_tests_coverage_gate_and_guards(
                 "0",
             ]
         )
-    assert exc_draft.value.code == 1
+    assert exc_draft.value.code == int(ExitCode.INTEGRITY_OR_DRIFT)
     assert "not frozen" in capsys.readouterr().err
 
     cli_main(
@@ -892,7 +893,7 @@ def test_cli_diagnose_with_tests_coverage_gate_and_guards(
                 "0",
             ]
         )
-    assert exc_tamper.value.code == 1
+    assert exc_tamper.value.code == int(ExitCode.INTEGRITY_OR_DRIFT)
     assert "integrity check failed" in capsys.readouterr().err
 
 
@@ -1031,7 +1032,7 @@ factors:
                 str(tmp_path / "never"),
             ]
         )
-    assert exc_yaml.value.code == 1
+    assert exc_yaml.value.code == int(ExitCode.INVALID_SCHEMA)
     assert "Failed to parse" in capsys.readouterr().err
 
     # 3. Tagger role error names --tagger-client / --tagger-model; bool usage ignored
@@ -1144,7 +1145,7 @@ factors:
                 "0",
             ]
         )
-    assert exc_targ_split.value.code == 1
+    assert exc_targ_split.value.code == int(ExitCode.SPLIT_OR_DATA_ERROR)
     assert "--split confirmation" in capsys.readouterr().err
 
 

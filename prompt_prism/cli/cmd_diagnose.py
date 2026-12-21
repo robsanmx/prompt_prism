@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from ..core.exit_codes import ExitCode
 from .common import (
     auto_detect_binary_factors,
     exit_error,
@@ -163,6 +165,12 @@ def register_subcommands(subparsers: Any) -> None:
         type=str,
         help="Save machine-readable JSON audit to filepath (.json)",
     )
+    diag_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit calibrated audit as machine-readable JSON on stdout (routing status logs to stderr)",
+    )
     diag_parser.set_defaults(_handler=handle_diagnose)
 
 
@@ -184,13 +192,26 @@ def _prepare_diagnose_testset(
 
     try:
         ts = TestSet.load(tests_dir)
-    except (FileNotFoundError, ValueError, ValidationError, OSError) as exc:
-        exit_error(str(exc))
+    except FileNotFoundError as exc:
+        exit_error(str(exc), code=ExitCode.SPLIT_OR_DATA_ERROR)
+    except OSError as exc:
+        exit_error(str(exc), code=ExitCode.PROVIDER_OR_RUNTIME_ERROR)
+    except ValidationError as exc:
+        exit_error(str(exc), code=ExitCode.INVALID_SCHEMA)
+    except ValueError as exc:
+        msg_lower = str(exc).lower()
+        code = (
+            ExitCode.INTEGRITY_OR_DRIFT
+            if ("integrity" in msg_lower or "sha256" in msg_lower)
+            else ExitCode.INVALID_SCHEMA
+        )
+        exit_error(str(exc), code=code)
 
     if not ts.is_frozen and not allow_unfrozen:
         exit_error(
             f"TestSet at '{tests_dir}' is not frozen. "
-            f"Run 'prompt-prism tests freeze {tests_dir}' first or pass --allow-unfrozen."
+            f"Run 'prompt-prism tests freeze {tests_dir}' first or pass --allow-unfrozen.",
+            code=ExitCode.INTEGRITY_OR_DRIFT,
         )
 
     try:
@@ -203,7 +224,7 @@ def _prepare_diagnose_testset(
             for c in ts.cases_for_split(split=split, include_rejected=False)  # type: ignore[arg-type]
         }
     except ValueError as exc:
-        exit_error(str(exc))
+        exit_error(str(exc), code=ExitCode.INVALID_SCHEMA)
 
     # Helpful error if data only belongs to another split (e.g., confirmation data with default --split discovery)
     if sample_col in df.columns:
@@ -227,7 +248,8 @@ def _prepare_diagnose_testset(
             if splits_seen and split not in splits_seen:
                 exit_error(
                     f"No '{split}' items from '{tests_dir}' matched '{sample_col}' in data; "
-                    f"data matches split(s) {splits_seen}. Pass --split {splits_seen[0]}."
+                    f"data matches split(s) {splits_seen}. Pass --split {splits_seen[0]}.",
+                    code=ExitCode.SPLIT_OR_DATA_ERROR,
                 )
 
     resolved_tok_costs: Optional[Dict[str, int]] = None
@@ -251,7 +273,8 @@ def handle_diagnose(args: argparse.Namespace) -> None:
     df = load_tabular(Path(args.data))
     if args.target not in df.columns:
         exit_error(
-            f"target column '{args.target}' not found in dataset. Columns: {list(df.columns)}"
+            f"target column '{args.target}' not found in dataset. Columns: {list(df.columns)}",
+            code=ExitCode.INVALID_SCHEMA,
         )
 
     extra_excl = [args.sample_col]
@@ -261,7 +284,10 @@ def handle_diagnose(args: argparse.Namespace) -> None:
         df, args.target, extra_exclude=extra_excl
     )
     if not f_cols:
-        exit_error("no binary factor columns detected. Pass --factors explicitly.")
+        exit_error(
+            "no binary factor columns detected. Pass --factors explicitly.",
+            code=ExitCode.INVALID_SCHEMA,
+        )
 
     tok_costs = parse_token_costs(args.token_costs)
     loaded_ts: Optional[TestSet] = None
@@ -302,7 +328,7 @@ def handle_diagnose(args: argparse.Namespace) -> None:
             bounded_unit_interval=bool(getattr(args, "bounded_unit_interval", False)),
         )
     except (ValueError, TypeError) as exc:
-        exit_error(str(exc))
+        exit_error(str(exc), code=ExitCode.INVALID_SCHEMA)
 
     if (
         loaded_ts is not None
@@ -314,15 +340,33 @@ def handle_diagnose(args: argparse.Namespace) -> None:
             "'confirmation' items from the TestSet."
         )
 
-    md = audit.to_markdown()
-    print("\n" + md + "\n")
+    as_json = bool(getattr(args, "as_json", False))
+    md = audit.to_markdown() if (not as_json or args.output_report) else ""
+    audit_json = audit.model_dump_json(indent=2) if (as_json or args.json_out) else ""
+
+    if as_json:
+        print(audit_json)
+    else:
+        print("\n" + md + "\n")
 
     if args.output_report:
         write_text_utf8(args.output_report, md + "\n")
-        print(f"Saved calibrated audit report to {args.output_report}")
+        if as_json:
+            print(
+                f"Saved calibrated audit report to {args.output_report}",
+                file=sys.stderr,
+            )
+        else:
+            print(f"Saved calibrated audit report to {args.output_report}")
     if args.json_out:
-        write_text_utf8(args.json_out, audit.model_dump_json(indent=2) + "\n")
-        print(f"Saved calibrated audit JSON to {args.json_out}")
+        write_text_utf8(args.json_out, audit_json + "\n")
+        if as_json:
+            print(
+                f"Saved calibrated audit JSON to {args.json_out}",
+                file=sys.stderr,
+            )
+        else:
+            print(f"Saved calibrated audit JSON to {args.json_out}")
 
 
 __all__ = [

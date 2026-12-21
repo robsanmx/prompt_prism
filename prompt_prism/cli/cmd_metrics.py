@@ -9,6 +9,7 @@ import re
 from typing import Any, List, Optional, Tuple
 
 from .._version import __version__
+from .common import emit_json
 
 _MIN_DEEPEVAL_VERSION: Tuple[int, int, int] = (4, 2, 0)
 
@@ -18,6 +19,12 @@ def register_subcommands(subparsers: Any) -> None:
     metrics_parser = subparsers.add_parser(
         "list-metrics",
         help="List built-in deterministic metrics, composite/custom metrics, and DeepEval judge metrics",
+    )
+    metrics_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit introspected metrics catalog and DeepEval status as machine-readable JSON on stdout",
     )
     metrics_parser.set_defaults(_handler=handle_list_metrics)
 
@@ -125,10 +132,36 @@ def _introspect_builtin_metrics() -> (
 
 def handle_list_metrics(args: argparse.Namespace) -> None:
     """Handle ``prompt-prism list-metrics``."""
-    del args
     from ..evaluation.deepeval_metrics import DEEPEVAL_METRIC_SPECS
 
     deterministic, composite_or_custom = _introspect_builtin_metrics()
+    deepeval_status = _deepeval_status_line()
+
+    if getattr(args, "as_json", False):
+        emit_json(
+            {
+                "version": __version__,
+                "deterministic": [
+                    {"name": col_name, "class_name": cls_name, "summary": summary}
+                    for col_name, cls_name, summary in deterministic
+                ],
+                "composite_or_custom": [
+                    {"name": col_name, "class_name": cls_name, "summary": summary}
+                    for col_name, cls_name, summary in composite_or_custom
+                ],
+                "deepeval": [
+                    {
+                        "kind": kind,
+                        "default_name": str(spec["default_name"]),
+                        "class_name": str(spec["class_name"]),
+                        "higher_is_better": bool(spec["higher_is_better"]),
+                    }
+                    for kind, spec in DEEPEVAL_METRIC_SPECS.items()
+                ],
+                "deepeval_status": deepeval_status,
+            }
+        )
+        return
 
     print("\n" + "=" * 78)
     print(f" PROMPTPRISM v{__version__} EVALUATION METRICS")
@@ -158,7 +191,7 @@ def handle_list_metrics(args: argparse.Namespace) -> None:
         )
         print(f"   - {kind:<20}  {col_name:<30}  {cls_name} ({direction})")
 
-    print(f"\nDeepEval Status: {_deepeval_status_line()}")
+    print(f"\nDeepEval Status: {deepeval_status}")
     print(
         "Judge Cache:     Opt-in SQLite JudgeCache "
         "(pass cache=JudgeCache(...) to deepeval_metric() or CheckSuiteMetric)\n"
