@@ -87,6 +87,17 @@ GEMINI_API_KEY="" ANTHROPIC_API_KEY="" OPENAI_API_KEY="" python benchmarks/real_
 
 ---
 
+## 🏗️ Architecture & ADRs
+
+PromptPrism follows a **dual-facade architecture over a single shared, strictly acyclic core** — `Experiment` (`PromptTemplate` + `TestSet`) for single-turn structured prompts and `AgentAudit` (`prompt_prism.agent`) for verbatim repository agent surfaces (`SKILL.md`, `CLAUDE.md`/`AGENTS.md`, MCP `tools.json`), sharing one `core`/`design`/`runner`/`evaluation`/`analysis` foundation with zero duplicated infrastructure:
+
+- **Architecture Decision Record:** [docs/adr/0001-dual-facade-over-shared-core.md](docs/adr/0001-dual-facade-over-shared-core.md)
+- **Automated AST Layering & Acyclicity Gate:** [tests/test_architecture_invariants.py](tests/test_architecture_invariants.py) (runs automatically in `core-minimal` CI with stdlib `ast` only — verifies zero subpackage import cycles, strict layering boundaries, zero `statsmodels`/Gen-1 imports, and zero duplicate `_is_retryable*` helpers outside `prompt_prism/core/retry.py`).
+
+When making significant architectural or cross-layer changes, record the rationale in a new numbered ADR under `docs/adr/` and ensure `pytest tests/test_architecture_invariants.py --no-cov` passes cleanly.
+
+---
+
 ## 📐 Guidelines for Contributions
 
 - **Statistical Rigor**: Any new experimental design, bounded-mean inference, or effect estimation must include mathematical verification tests in `tests/test_calibration_adversarial.py` or `tests/test_design_properties.py`.
@@ -106,7 +117,7 @@ GEMINI_API_KEY="" ANTHROPIC_API_KEY="" OPENAI_API_KEY="" python benchmarks/real_
    ```
 2. Verify your PR checklist before opening a PR:
    - `black --check`, `isort --check`, `pyflakes`, and `flake8` pass cleanly.
-   - `pytest --ignore=tests/research` passes with zero regressions.
+   - `pytest --ignore=tests/research` passes with zero regressions (including `tests/test_architecture_invariants.py`).
    - `__all__` and `if TYPE_CHECKING:` stay in parity with `_LAZY_EXPORTS`.
    - `skills/prompt-prism/SKILL.md` and `.agents/skills/prompt-prism/SKILL.md` remain byte-identical (and `warehouse_query` fixtures stay synced with `examples/agent_skill_audit/`).
 3. Make your changes and commit with clear, descriptive commit messages (following Conventional Commits, e.g., `feat:`, `fix:`, `docs:`, `test:`).
