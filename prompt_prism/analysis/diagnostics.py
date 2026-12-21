@@ -41,7 +41,8 @@ from pydantic import BaseModel, Field
 from scipy import stats
 
 from ..core.schema import CoverageSpec, validate_schema_version
-from ._bounded_bounds import gaffke_p_upper, min_bounded_items_for_margin
+from ..design.aliasing import AliasStructure
+from ._bounded_bounds import gaffke_p_upper, gaffke_ucb, min_bounded_items_for_margin
 
 PRUNING_VERDICTS: Tuple[str, ...] = (
     "KEEP",
@@ -76,6 +77,7 @@ class CalibratedFactorDiagnostic(BaseModel):
     p_value_clustered: float
     q_value_bh: float
     p_value_sign_flip: Optional[float] = None
+    q_value_bh_sign_flip: Optional[float] = None
     ci95_low: float
     ci95_high: float
     tost_p_value: float
@@ -90,6 +92,7 @@ class CalibratedFactorDiagnostic(BaseModel):
     p_value_targeted: Optional[float] = None
     q_value_bh_targeted: Optional[float] = None
     p_value_sign_flip_targeted: Optional[float] = None
+    q_value_bh_sign_flip_targeted: Optional[float] = None
     p_noninferiority_targeted: Optional[float] = None
     coverage_source: str = "none"
     stability_drop_delta: Optional[float] = None
@@ -97,6 +100,7 @@ class CalibratedFactorDiagnostic(BaseModel):
     p_value_stability_drop: Optional[float] = None
     q_value_bh_stability_drop: Optional[float] = None
     stability_verdict: Optional[str] = None  # STABILIZING | FRAGILE | NEUTRAL | None
+    aliased_2fi: Optional[List[str]] = None
 
 
 class NoiseFloorSummary(BaseModel):
@@ -134,6 +138,14 @@ class CalibratedAttributionAudit(BaseModel):
     judge_scored_fraction: Optional[float] = None
     generator_model_id: Optional[str] = None
     model_id: Optional[str] = None
+    bounded_unit_interval_inferred: bool = False
+    f_t_overlap_count: int = 0
+    f_t_overlap_fraction: float = 0.0
+    design_orthogonality_max_corr: Optional[float] = None
+    design_condition_number: Optional[float] = None
+    design_resolution: Optional[int] = None
+    joint_pruning_upper_bound: Optional[float] = None
+    recommended_prune_factors: List[str] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
 
     def to_markdown(self) -> str:
@@ -620,6 +632,13 @@ def run_calibrated_attribution_audit(
     bounded_unit_interval: Optional[bool] = None,
     split: Optional[str] = None,
     tost_method: Literal["auto", "gaffke", "student_t"] = "auto",
+    overlap_policy: Literal["warn", "exclude_targeted", "error"] = "warn",
+    alias_structure: Optional[AliasStructure] = None,
+    design_resolution: Optional[int] = None,
+    strict_orthogonality: bool = False,
+    require_sign_flip_small_n: bool = True,
+    small_n_threshold: int = 100,
+    max_cumulative_pruning_loss: Optional[float] = None,
 ) -> CalibratedAttributionAudit:
     """Run PromptPrism calibrated item-clustered attribution, noise-floor, TOST pruning, and coverage-gate audit."""
     if not factor_cols:
@@ -639,6 +658,21 @@ def run_calibrated_attribution_audit(
     if tost_method not in ("auto", "gaffke", "student_t"):
         raise ValueError(
             f"tost_method must be one of ('auto', 'gaffke', 'student_t'), got {tost_method!r}"
+        )
+    if overlap_policy not in ("warn", "exclude_targeted", "error"):
+        raise ValueError(
+            f"overlap_policy must be one of ('warn', 'exclude_targeted', 'error'), got {overlap_policy!r}"
+        )
+    if small_n_threshold < 1:
+        raise ValueError(f"small_n_threshold must be >= 1, got {small_n_threshold}")
+    if design_resolution is not None and design_resolution < 1:
+        raise ValueError(f"design_resolution must be >= 1, got {design_resolution}")
+    if max_cumulative_pruning_loss is not None and (
+        not math.isfinite(max_cumulative_pruning_loss)
+        or max_cumulative_pruning_loss <= 0.0
+    ):
+        raise ValueError(
+            f"max_cumulative_pruning_loss must be a finite float > 0, got {max_cumulative_pruning_loss}"
         )
 
     factor_cols_str = [str(c) for c in factor_cols]
@@ -864,7 +898,8 @@ def run_calibrated_attribution_audit(
         )
 
     # Optional stability-aware perturbation decomposition when `env_col` is supplied
-    pert_drop_df: Optional[pd.DataFrame] = None
+    df_all_envs: Optional[pd.DataFrame] = None
+    has_pert_envs = False
     if env_col is not None:
         if env_col not in df.columns:
             raise ValueError(f"env_col {env_col!r} not found in dataframe")
@@ -896,44 +931,7 @@ def run_calibrated_attribution_audit(
                 "(no perturbation environments found); stability-drop attribution skipped."
             )
         else:
-            df_env_scope = (
-                df_all_envs[df_all_envs["_prism_item_id"].isin(baseline_id_set)]
-                if baseline_id_set is not None
-                else df_all_envs
-            )
-            scope_ref_mask = df_env_scope["_prism_env_id"] == str(ref_env)
-            scope_pert_mask = ~scope_ref_mask
-            if scope_ref_mask.any() and scope_pert_mask.any():
-                sign_s = 1.0 if maximize else -1.0
-                key_cols = (
-                    ["run_id", "_prism_item_id"] + factor_cols_str
-                    if "run_id" in df_env_scope.columns
-                    else ["_prism_item_id"] + factor_cols_str
-                )
-                ref_agg = (
-                    df_env_scope.loc[scope_ref_mask]
-                    .groupby(key_cols, as_index=False)[target_col]
-                    .mean()
-                    .rename(columns={target_col: "_ref_score"})
-                )
-                pert_agg = (
-                    df_env_scope.loc[scope_pert_mask]
-                    .groupby(key_cols + ["_prism_env_id"], as_index=False)[target_col]
-                    .mean()
-                    .rename(columns={target_col: "_pert_score"})
-                )
-                merged_env = pd.merge(ref_agg, pert_agg, on=key_cols, how="inner")
-                merged_env = merged_env.dropna(subset=["_ref_score", "_pert_score"])
-                if not merged_env.empty:
-                    merged_env["_stab_drop"] = sign_s * (
-                        merged_env["_ref_score"] - merged_env["_pert_score"]
-                    )
-                    pert_drop_df = merged_env
-            elif baseline_id_set is not None:
-                warnings_list.append(
-                    f"No paired perturbation rows found within baseline_sample_ids for env_col {env_col!r}; "
-                    "stability-drop attribution skipped."
-                )
+            has_pert_envs = True
 
     # Separate baseline-only primary estimand F when baseline_sample_ids is provided
     if baseline_id_set is not None:
@@ -945,17 +943,205 @@ def run_calibrated_attribution_audit(
         df_full = df
         baseline_only_full_set = False
 
+    # F/T overlap guard when coverage map is present
+    f_t_overlap_count = 0
+    f_t_overlap_fraction = 0.0
+    if has_coverage and coverage_map is not None:
+        all_targeted_ids: Set[str] = (
+            set().union(*coverage_map.values()) if coverage_map else set()
+        )
+        f_item_ids = set(df_full["_prism_item_id"].unique().tolist())
+        overlap_ids = f_item_ids & all_targeted_ids
+        if overlap_ids:
+            if overlap_policy == "error":
+                raise ValueError(
+                    f"F/T sample overlap detected ({len(overlap_ids)} of {len(f_item_ids)} "
+                    "primary F item(s) also appear in targeted coverage T). Pass disjoint "
+                    "baseline_sample_ids or overlap_policy='exclude_targeted' (or 'warn' to allow)."
+                )
+            if overlap_policy == "exclude_targeted":
+                df_full = df_full[~df_full["_prism_item_id"].isin(all_targeted_ids)]
+                if df_full.empty:
+                    raise ValueError(
+                        "overlap_policy='exclude_targeted' removed all primary F rows because "
+                        "every item appeared in targeted coverage T; supply disjoint baseline items."
+                    )
+                baseline_only_full_set = True
+                f_t_overlap_count = 0
+                f_t_overlap_fraction = 0.0
+            else:
+                f_t_overlap_count = len(overlap_ids)
+                f_t_overlap_fraction = (
+                    float(f_t_overlap_count) / float(len(f_item_ids))
+                    if f_item_ids
+                    else 0.0
+                )
+                warnings_list.append(
+                    f"F/T overlap detected: {f_t_overlap_count}/{len(f_item_ids)} "
+                    f"({f_t_overlap_fraction * 100.0:.1f}%) primary F item(s) also appear in "
+                    "targeted coverage T, which can distort baseline effect estimates and induce "
+                    "F/T test correlation. Pass baseline_sample_ids or overlap_policy='exclude_targeted'."
+                )
+
+    pert_drop_df: Optional[pd.DataFrame] = None
+    if df_all_envs is not None and has_pert_envs:
+        f_scope_ids = (
+            set(df_full["_prism_item_id"].unique().tolist())
+            if baseline_only_full_set
+            else None
+        )
+        df_env_scope = (
+            df_all_envs[df_all_envs["_prism_item_id"].isin(f_scope_ids)]
+            if f_scope_ids is not None
+            else df_all_envs
+        )
+        scope_ref_mask = df_env_scope["_prism_env_id"] == str(ref_env)
+        scope_pert_mask = ~scope_ref_mask
+        if scope_ref_mask.any() and scope_pert_mask.any():
+            sign_s = 1.0 if maximize else -1.0
+            key_cols = (
+                ["run_id", "_prism_item_id"] + factor_cols_str
+                if "run_id" in df_env_scope.columns
+                else ["_prism_item_id"] + factor_cols_str
+            )
+            ref_agg = (
+                df_env_scope.loc[scope_ref_mask]
+                .groupby(key_cols, as_index=False)[target_col]
+                .mean()
+                .rename(columns={target_col: "_ref_score"})
+            )
+            pert_agg = (
+                df_env_scope.loc[scope_pert_mask]
+                .groupby(key_cols + ["_prism_env_id"], as_index=False)[target_col]
+                .mean()
+                .rename(columns={target_col: "_pert_score"})
+            )
+            merged_env = pd.merge(ref_agg, pert_agg, on=key_cols, how="inner")
+            merged_env = merged_env.dropna(subset=["_ref_score", "_pert_score"])
+            if not merged_env.empty:
+                merged_env["_stab_drop"] = sign_s * (
+                    merged_env["_ref_score"] - merged_env["_pert_score"]
+                )
+                pert_drop_df = merged_env
+        elif baseline_id_set is not None:
+            warnings_list.append(
+                f"No paired perturbation rows found within baseline_sample_ids for env_col {env_col!r}; "
+                "stability-drop attribution skipped."
+            )
+
     ref_finite_targets = df[target_col].dropna().to_numpy(dtype=float)
     if ref_finite_targets.size == 0:
         raise ValueError(
             f"target_col {target_col!r} contains no finite numeric observations"
         )
+    bounded_unit_interval_inferred = False
     if bounded_unit_interval is not None:
         is_bounded_unit = bool(bounded_unit_interval)
     else:
         is_bounded_unit = bool(
             float(np.min(ref_finite_targets)) >= 0.0
             and float(np.max(ref_finite_targets)) <= 1.0
+        )
+        if is_bounded_unit:
+            bounded_unit_interval_inferred = True
+            warnings_list.append(
+                "Auto-inferred bounded_unit_interval=True from observed score range [0, 1]; "
+                "pass bounded_unit_interval=True/False explicitly (or set Metric.bounded_unit_interval) "
+                "to avoid misclassifying unbounded metrics whose sample happens to lie in [0, 1]."
+            )
+
+    # Design orthogonality, balance & aliasing verification
+    if "run_id" in df_full.columns:
+        design_rows = df_full[["run_id"] + factor_cols_str].drop_duplicates()[
+            factor_cols_str
+        ]
+    elif "arm_id" in df_full.columns:
+        design_rows = df_full[["arm_id"] + factor_cols_str].drop_duplicates()[
+            factor_cols_str
+        ]
+    else:
+        design_rows = df_full[factor_cols_str]
+    x_design = 2.0 * design_rows.to_numpy(dtype=float) - 1.0
+    n_design_rows = int(x_design.shape[0])
+    k_factors = len(factor_cols_str)
+    gram_mat = (x_design.T @ x_design) / float(max(1, n_design_rows))
+    if k_factors > 1:
+        off_diag = np.abs(gram_mat - np.diag(np.diag(gram_mat)))
+        design_orthogonality_max_corr = float(np.max(off_diag))
+    else:
+        design_orthogonality_max_corr = 0.0
+    cond_raw = float(np.linalg.cond(gram_mat))
+    design_condition_number = cond_raw if math.isfinite(cond_raw) else 1e16
+    col_means = np.mean(x_design, axis=0)
+    max_balance = float(np.max(np.abs(col_means)))
+
+    if design_orthogonality_max_corr > 1e-9 or max_balance > 1e-9:
+        confounded_pairs = [
+            f"({factor_cols_str[a]}, {factor_cols_str[b]}): r={gram_mat[a, b]:+.3f}"
+            for a in range(k_factors)
+            for b in range(a + 1, k_factors)
+            if abs(float(gram_mat[a, b])) > 1e-9
+        ]
+        imbalanced_cols = [
+            f"{factor_cols_str[j]} (mean={col_means[j]:+.3f})"
+            for j in range(k_factors)
+            if abs(float(col_means[j])) > 1e-9
+        ]
+        detail_parts: List[str] = []
+        if confounded_pairs:
+            detail_parts.append(
+                "confounded pairs=[" + ", ".join(confounded_pairs[:10]) + "]"
+            )
+        if imbalanced_cols:
+            detail_parts.append(
+                "imbalanced columns=[" + ", ".join(imbalanced_cols[:10]) + "]"
+            )
+        ortho_msg = (
+            f"Non-orthogonal or imbalanced design matrix detected "
+            f"(max_corr={design_orthogonality_max_corr:.4f}, "
+            f"cond(G)={design_condition_number:.2f}, max_balance={max_balance:.4f}; "
+            + "; ".join(detail_parts)
+            + "): marginal factor contrasts may leak effects across correlated factors."
+        )
+        if strict_orthogonality:
+            raise ValueError(ortho_msg)
+        warnings_list.append(ortho_msg)
+
+    eff_design_resolution: Optional[int] = (
+        int(design_resolution)
+        if design_resolution is not None
+        else (int(alias_structure.resolution) if alias_structure is not None else None)
+    )
+    aliased_2fi_map: Dict[str, Optional[List[str]]] = (
+        {
+            fid: alias_structure.get_aliases_for_term(fid, max_order=2)
+            for fid in factor_cols_str
+        }
+        if alias_structure is not None
+        else {fid: None for fid in factor_cols_str}
+    )
+    aliased_main_summary = [
+        f"{fid}={'+'.join(aliases)}"
+        for fid, aliases in aliased_2fi_map.items()
+        if aliases
+    ]
+    if (
+        eff_design_resolution is not None and eff_design_resolution <= 3
+    ) or aliased_main_summary:
+        res_label = (
+            f"Resolution {eff_design_resolution}"
+            if eff_design_resolution is not None
+            else "Aliased"
+        )
+        alias_detail = (
+            f" Aliased main effects: {', '.join(aliased_main_summary[:10])}."
+            if aliased_main_summary
+            else ""
+        )
+        warnings_list.append(
+            f"{res_label} screening design: main effects are confounded with 2-factor "
+            f"interactions.{alias_detail} Treat attribution verdicts as screening candidates "
+            "and confirm with a Resolution >= IV/V or fold-over design before deployment."
         )
 
     if tost_method == "gaffke" and not is_bounded_unit:
@@ -983,6 +1169,8 @@ def run_calibrated_attribution_audit(
 
     raw_stats: List[Dict[str, Any]] = []
     n_items_per_factor: List[int] = []
+    paired_contrasts_by_factor: Dict[str, Optional[pd.Series]] = {}
+    df_t_by_factor: Dict[str, float] = {}
     obs_sq_list: List[float] = []
     noise_var_list: List[float] = []
     imbalanced_factors: List[str] = []
@@ -1016,7 +1204,9 @@ def run_calibrated_attribution_audit(
                     total_imbalanced_pairs += n_unequal
                     total_partial_items += n_partial
 
-                c_vec = (paired[1] - paired[0]).to_numpy(dtype=float)
+                paired_series = paired[1] - paired[0]
+                paired_contrasts_by_factor[fid] = paired_series
+                c_vec = paired_series.to_numpy(dtype=float)
                 mean_0 = float(paired[0].mean())
                 mean_1 = float(paired[1].mean())
                 n_eff = int(len(c_vec))
@@ -1042,6 +1232,7 @@ def run_calibrated_attribution_audit(
                     raise ValueError(
                         f"Factor {fid!r} must contain finite observations for both level 0 and level 1"
                     )
+                paired_contrasts_by_factor[fid] = None
                 c_vec = None
                 mean_0 = float(np.mean(g0))
                 mean_1 = float(np.mean(g1))
@@ -1059,6 +1250,7 @@ def run_calibrated_attribution_audit(
             )
 
         n_items_per_factor.append(n_eff)
+        df_t_by_factor[fid] = df_t
         obs_sq_list.append(delta**2)
         noise_var_list.append(se**2)
 
@@ -1186,8 +1378,20 @@ def run_calibrated_attribution_audit(
 
     q_vals = _benjamini_hochberg([r["p_value_clustered"] for r in raw_stats])
 
+    q_vals_flip: List[Optional[float]] = [None for _ in raw_stats]
+    valid_flip_f_indices = [
+        idx for idx, r in enumerate(raw_stats) if r["p_value_sign_flip"] is not None
+    ]
+    if valid_flip_f_indices:
+        bh_flip_f = _benjamini_hochberg(
+            [float(raw_stats[idx]["p_value_sign_flip"]) for idx in valid_flip_f_indices]
+        )
+        for idx, q_f in zip(valid_flip_f_indices, bh_flip_f):
+            q_vals_flip[idx] = q_f
+
     # Separate BH family across only sufficiently covered factors (n_targeted >= min_targeted_items)
     q_vals_t: List[Optional[float]] = [None for _ in raw_stats]
+    q_vals_t_flip: List[Optional[float]] = [None for _ in raw_stats]
     valid_t_indices = [
         idx
         for idx, ts in enumerate(targeted_stats_list)
@@ -1202,19 +1406,48 @@ def run_calibrated_attribution_audit(
         for idx, q_t in zip(valid_t_indices, bh_t):
             q_vals_t[idx] = q_t
 
+        valid_flip_t_indices = [
+            idx
+            for idx in valid_t_indices
+            if targeted_stats_list[idx]["p_value_sign_flip_targeted"] is not None  # type: ignore[index]
+        ]
+        if valid_flip_t_indices:
+            bh_t_flip = _benjamini_hochberg(
+                [
+                    float(targeted_stats_list[idx]["p_value_sign_flip_targeted"])  # type: ignore[index]
+                    for idx in valid_flip_t_indices
+                ]
+            )
+            for idx, q_tf in zip(valid_flip_t_indices, bh_t_flip):
+                q_vals_t_flip[idx] = q_tf
+
     n_items_min = int(min(n_items_per_factor)) if n_items_per_factor else 0
-    small_n_warn = n_items_min < 100
+    small_n_warn = n_items_min < small_n_threshold
     if small_n_warn:
         if n_sign_flip > 0:
             warnings_list.append(
-                f"Small paired item count (N={n_items_min} < 100): asymptotic item-clustered t-tests can exhibit "
+                f"Small paired item count (N={n_items_min} < {small_n_threshold}): asymptotic item-clustered t-tests can exhibit "
                 "mild discrete-skewness inflation; verify p (Flip) randomization bounds or collect >=100 items."
             )
         else:
             warnings_list.append(
-                f"Small paired item count (N={n_items_min} < 100): asymptotic item-clustered t-tests can exhibit "
+                f"Small paired item count (N={n_items_min} < {small_n_threshold}): asymptotic item-clustered t-tests can exhibit "
                 "mild discrete-skewness inflation; re-run with n_sign_flip >= 1000 for randomization bounds or collect >=100 items."
             )
+
+    min_rec_flips = int(math.ceil(10.0 * len(factor_cols_str) / alpha))
+    has_small_n_targeted = any(
+        ts is not None
+        and ts["n_targeted"] >= min_targeted_items
+        and ts["n_targeted"] < small_n_threshold
+        for ts in targeted_stats_list
+    )
+    if 0 < n_sign_flip < min_rec_flips and (small_n_warn or has_small_n_targeted):
+        warnings_list.append(
+            f"Low sign-flip resolution for BH-adjusted small-N gating: n_sign_flip={n_sign_flip} < "
+            f"{min_rec_flips} (= ceil(10 * {len(factor_cols_str)} / {alpha:g})); "
+            f"increase n_sign_flip >= {min_rec_flips} for finer BH randomization p-values."
+        )
 
     if use_gaffke_paired:
         n_min_eq = min_bounded_items_for_margin(alpha, equivalence_margin)
@@ -1396,11 +1629,17 @@ def run_calibrated_attribution_audit(
                         )
 
     factor_diags: List[CalibratedFactorDiagnostic] = []
-    prunable_tokens = 0
     has_any_token_cost = token_costs is not None and len(token_costs) > 0
 
-    for row, q_bh, t_stats, q_bh_t, s_stats in zip(
-        raw_stats, q_vals, targeted_stats_list, q_vals_t, stab_stats_list
+    for row, n_eff_f, q_bh, q_bh_flip, t_stats, q_bh_t, q_bh_t_flip, s_stats in zip(
+        raw_stats,
+        n_items_per_factor,
+        q_vals,
+        q_vals_flip,
+        targeted_stats_list,
+        q_vals_t,
+        q_vals_t_flip,
+        stab_stats_list,
     ):
         fid = row["factor_id"]
         oriented = row["oriented_effect"]
@@ -1415,11 +1654,30 @@ def run_calibrated_attribution_audit(
         )
         stab_verdict = s_stats["stability_verdict"] if s_stats is not None else None
 
-        f_sig = q_bh < alpha
+        use_flip_f = (
+            require_sign_flip_small_n
+            and n_eff_f < small_n_threshold
+            and q_bh_flip is not None
+        )
+        f_sig = (
+            (max(q_bh, q_bh_flip) < alpha)
+            if (use_flip_f and q_bh_flip is not None)
+            else (q_bh < alpha)
+        )
         f_helps = f_sig and oriented > 0.0
         f_hurts = f_sig and oriented < 0.0
 
-        t_sig = q_bh_t is not None and q_bh_t < alpha
+        use_flip_t = (
+            require_sign_flip_small_n
+            and n_t is not None
+            and n_t < small_n_threshold
+            and q_bh_t_flip is not None
+        )
+        t_sig = q_bh_t is not None and (
+            (max(q_bh_t, q_bh_t_flip) < alpha)
+            if (use_flip_t and q_bh_t_flip is not None)
+            else (q_bh_t < alpha)
+        )
         t_helps = t_sig and oriented_t is not None and oriented_t > 0.0
         t_hurts = t_sig and oriented_t is not None and oriented_t < 0.0
 
@@ -1475,8 +1733,6 @@ def run_calibrated_attribution_audit(
             not has_coverage or (p_ni_t is not None and p_ni_t < alpha)
         ):
             verdict = "SAFE_TO_PRUNE"
-            if t_cost is not None:
-                prunable_tokens += t_cost
         else:
             verdict = "INCONCLUSIVE_NEED_MORE_ITEMS"
 
@@ -1493,10 +1749,13 @@ def run_calibrated_attribution_audit(
             CalibratedFactorDiagnostic(
                 **row,
                 q_value_bh=q_bh,
+                q_value_bh_sign_flip=q_bh_flip,
                 pruning_verdict=verdict,
                 token_cost=t_cost,
                 q_value_bh_targeted=q_bh_t,
+                q_value_bh_sign_flip_targeted=q_bh_t_flip,
                 coverage_source=eff_coverage_source,
+                aliased_2fi=aliased_2fi_map.get(fid),
                 **t_fields,
                 **s_fields,
             )
@@ -1510,6 +1769,172 @@ def run_calibrated_attribution_audit(
             -abs(d.effect_delta),
             d.factor_id,
         )
+    )
+
+    # Cumulative multi-clause pruning upper bound & optional greedy pruning budget
+    diag_by_fid = {d.factor_id: d for d in factor_diags}
+    safe_diags = [d for d in factor_diags if d.pruning_verdict == "SAFE_TO_PRUNE"]
+
+    def _individual_pruning_ucb(fid: str) -> float:
+        d_obj = diag_by_fid[fid]
+        series = paired_contrasts_by_factor.get(fid)
+        if use_gaffke_paired and series is not None:
+            vec = sign * series.to_numpy(dtype=float)
+            if bounded_unit_interval is None:
+                vec = np.clip(vec, -1.0, 1.0)
+            return float(gaffke_ucb(vec, alpha=alpha, upper=1.0, lower=-1.0, seed=seed))
+        if d_obj.se_item_clustered <= 1e-12:
+            return float(d_obj.oriented_effect)
+        t_crit_1s = float(stats.t.ppf(1.0 - alpha, df=df_t_by_factor[fid]))
+        return float(d_obj.oriented_effect + t_crit_1s * d_obj.se_item_clustered)
+
+    def _joint_pruning_ucb_and_p(
+        subset_fids: Sequence[str],
+        threshold: Optional[float] = None,
+    ) -> Tuple[float, Optional[float]]:
+        if not subset_fids:
+            return 0.0, (0.0 if threshold is not None else None)
+        series_map: Dict[str, pd.Series] = {}
+        all_paired = True
+        for fid in subset_fids:
+            s_obj = paired_contrasts_by_factor.get(fid)
+            if s_obj is None:
+                all_paired = False
+                break
+            series_map[fid] = sign * s_obj
+        if all_paired:
+            aligned_df = pd.DataFrame(series_map).dropna(axis=0, how="any")
+            if len(aligned_df) >= 2:
+                s_vec = aligned_df.sum(axis=1).to_numpy(dtype=float)
+                upper_b = float(len(subset_fids))
+                if use_gaffke_paired:
+                    if bounded_unit_interval is None:
+                        s_vec = np.clip(s_vec, -upper_b, upper_b)
+                    ucb_val = float(
+                        gaffke_ucb(
+                            s_vec,
+                            alpha=alpha,
+                            upper=upper_b,
+                            lower=-upper_b,
+                            seed=seed,
+                        )
+                    )
+                    p_val = (
+                        float(
+                            gaffke_p_upper(s_vec, threshold, upper=upper_b, seed=seed)
+                        )
+                        if threshold is not None
+                        else None
+                    )
+                    return ucb_val, p_val
+                mean_s = float(np.mean(s_vec))
+                se_s = float(np.std(s_vec, ddof=1) / np.sqrt(len(s_vec)))
+                df_s = float(len(s_vec) - 1)
+                if se_s <= 1e-12:
+                    return mean_s, (1.0 if threshold is not None else None)
+                t_crit_1s = float(stats.t.ppf(1.0 - alpha, df=df_s))
+                ucb_val = float(mean_s + t_crit_1s * se_s)
+                p_val = (
+                    float(stats.t.sf((threshold - mean_s) / se_s, df=df_s))
+                    if threshold is not None
+                    else None
+                )
+                return ucb_val, p_val
+
+        # Conservative fallback when paired item overlap is unavailable
+        sum_ucb = float(sum(_individual_pruning_ucb(fid) for fid in subset_fids))
+        p_fb = (0.0 if sum_ucb < threshold else 1.0) if threshold is not None else None
+        return sum_ucb, p_fb
+
+    recommended_prune_factors: List[str] = []
+    joint_pruning_upper_bound: Optional[float] = None
+    if safe_diags:
+        if max_cumulative_pruning_loss is None:
+            recommended_prune_factors = [d.factor_id for d in safe_diags]
+            joint_pruning_upper_bound, _ = _joint_pruning_ucb_and_p(
+                recommended_prune_factors
+            )
+        else:
+            ind_ucbs = {
+                d.factor_id: _individual_pruning_ucb(d.factor_id) for d in safe_diags
+            }
+            if has_any_token_cost:
+                ordered_safe_fids = sorted(
+                    [d.factor_id for d in safe_diags],
+                    key=lambda fid: (
+                        -(
+                            float(diag_by_fid[fid].token_cost or 0)
+                            / max(1e-4, ind_ucbs[fid])
+                        ),
+                        ind_ucbs[fid],
+                        fid,
+                    ),
+                )
+            else:
+                ordered_safe_fids = sorted(
+                    [d.factor_id for d in safe_diags],
+                    key=lambda fid: (ind_ucbs[fid], fid),
+                )
+
+            for fid in ordered_safe_fids:
+                trial_subset = recommended_prune_factors + [fid]
+                _trial_ucb, trial_p = _joint_pruning_ucb_and_p(
+                    trial_subset, threshold=max_cumulative_pruning_loss
+                )
+                if trial_p is not None and trial_p < alpha:
+                    recommended_prune_factors.append(fid)
+
+            if recommended_prune_factors:
+                joint_pruning_upper_bound, _ = _joint_pruning_ucb_and_p(
+                    recommended_prune_factors
+                )
+            else:
+                joint_pruning_upper_bound = 0.0
+
+            held_back = [
+                fid
+                for fid in ordered_safe_fids
+                if fid not in set(recommended_prune_factors)
+            ]
+            if held_back:
+                full_ucb, _ = _joint_pruning_ucb_and_p(ordered_safe_fids)
+                warnings_list.append(
+                    f"Cumulative pruning budget (max_cumulative_pruning_loss="
+                    f"{max_cumulative_pruning_loss:.4f}) held back {len(held_back)} "
+                    f"individually SAFE_TO_PRUNE factor(s): {held_back} "
+                    f"(unconstrained joint UCB={full_ucb:.4f}, selected="
+                    f"{recommended_prune_factors}, joint_pruning_upper_bound="
+                    f"{joint_pruning_upper_bound:.4f})."
+                )
+
+        if recommended_prune_factors:
+            prune_or_remove = set(recommended_prune_factors) | {
+                d.factor_id
+                for d in factor_diags
+                if d.pruning_verdict == "REMOVE_HARMFUL"
+            }
+            recommended_corner = tuple(
+                0 if fid in prune_or_remove else 1 for fid in factor_cols_str
+            )
+            observed_corners = {
+                tuple(int(v) for v in row_vals)
+                for row_vals in df_full[factor_cols_str]
+                .drop_duplicates()
+                .itertuples(index=False, name=None)
+            }
+            if recommended_corner not in observed_corners:
+                corner_map = dict(zip(factor_cols_str, recommended_corner))
+                warnings_list.append(
+                    f"Recommended pruned corner {corner_map} was unobserved in the "
+                    "screening design matrix X; confirm the composed pruned prompt on "
+                    "untouched items before deployment to guard against simultaneous "
+                    "multi-factor pruning collapse."
+                )
+
+    prunable_tokens = sum(
+        int(diag_by_fid[fid].token_cost)
+        for fid in recommended_prune_factors
+        if diag_by_fid[fid].token_cost is not None
     )
 
     eff_inference_method = (
@@ -1539,5 +1964,13 @@ def run_calibrated_attribution_audit(
         judge_scored_fraction=eff_judge_frac,
         generator_model_id=eff_gen_model,
         model_id=model_id,
+        bounded_unit_interval_inferred=bounded_unit_interval_inferred,
+        f_t_overlap_count=f_t_overlap_count,
+        f_t_overlap_fraction=f_t_overlap_fraction,
+        design_orthogonality_max_corr=design_orthogonality_max_corr,
+        design_condition_number=design_condition_number,
+        design_resolution=eff_design_resolution,
+        joint_pruning_upper_bound=joint_pruning_upper_bound,
+        recommended_prune_factors=recommended_prune_factors,
         warnings=warnings_list,
     )

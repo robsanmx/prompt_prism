@@ -33,8 +33,8 @@ def test_all_catalog_designs_orthogonal():
 
 
 def test_all_catalog_designs_positive_defining_relations_and_all_ones_corner():
-    """Verify positive defining relations under z=2x-1 and presence of all-1s corner on all 27 catalog plans."""
-    assert len(CATALOG_DESIGNS) == 27
+    """Verify positive defining relations under z=2x-1 and presence of all-1s corner on all 32 catalog plans."""
+    assert len(CATALOG_DESIGNS) == 32
 
     for plan_id, entry in CATALOG_DESIGNS.items():
         design = FractionalFactorialGenerator.from_plan_id(plan_id)
@@ -146,3 +146,74 @@ def test_pb_run_count_and_balance():
             counts = df[col].value_counts().to_dict()
             assert counts[0] == n // 2
             assert counts[1] == n // 2
+
+
+def _assert_resolution_iv_matrix(X: np.ndarray, label: str) -> None:
+    """Assert balance, orthogonality (X^T X = N I), and zero main-effect-to-2FI correlation."""
+    n_runs, k = X.shape
+    np.testing.assert_array_almost_equal(
+        np.sum(X, axis=0),
+        np.zeros(k),
+        err_msg=f"{label}: columns are not balanced",
+    )
+    np.testing.assert_array_almost_equal(
+        X.T @ X,
+        n_runs * np.eye(k),
+        err_msg=f"{label}: main effects are not orthogonal",
+    )
+    # Every main effect X[:, c] must be strictly orthogonal to every 2FI X[:, a] * X[:, b] (a < b)
+    for a in range(k):
+        for b in range(a + 1, k):
+            two_fi = X[:, a] * X[:, b]
+            dots = np.abs(X.T @ two_fi)
+            assert (
+                float(np.max(dots)) == 0.0
+            ), f"{label}: main effect confounded with 2FI ({a}, {b}), max|dot|={np.max(dots)}"
+
+
+def test_new_k12_to_k16_res4_catalog_plans_orthogonal_balanced_and_exact_res4():
+    """Verify the 5 new 32-run Resolution IV plans (k=12..16) satisfy exact Res IV."""
+    expected_plans = [
+        ("2(12-7)IV", 12),
+        ("2(13-8)IV", 13),
+        ("2(14-9)IV", 14),
+        ("2(15-10)IV", 15),
+        ("2(16-11)IV", 16),
+    ]
+    for plan_id, k in expected_plans:
+        design = FractionalFactorialGenerator.from_plan_id(plan_id)
+        assert design.num_factors == k
+        assert design.num_runs == 32
+        assert design.resolution == 4
+        df = design.to_dataframe()
+        X = np.where(df[design.factor_ids].values == 1, 1.0, -1.0)
+        _assert_resolution_iv_matrix(X, plan_id)
+
+
+def test_pb_foldover_designs_exact_orthogonality_balance_and_resolution_iv():
+    """Verify PlackettBurmanGenerator.create_foldover() across all sizes and k=17..23 (40/48 runs)."""
+    import pytest
+
+    for base_n in sorted(PB_GENERATING_VECTORS.keys()):
+        total_runs = 2 * base_n
+        fold = PlackettBurmanGenerator.create_foldover(runs=total_runs)
+        assert fold.num_runs == total_runs
+        assert fold.num_factors == base_n - 1
+        assert fold.resolution == 4
+        assert fold.plan_id == f"PB-{base_n}-Foldover"
+        df = fold.to_dataframe()
+        X = np.where(df[fold.factor_ids].values == 1, 1.0, -1.0)
+        _assert_resolution_iv_matrix(X, f"PB-{base_n}-Foldover")
+
+    for k in range(17, 24):
+        fold_k = PlackettBurmanGenerator.create_foldover(num_factors=k)
+        expected_runs = 40 if k <= 19 else 48
+        assert fold_k.num_factors == k
+        assert fold_k.num_runs == expected_runs
+        assert fold_k.resolution == 4
+        df_k = fold_k.to_dataframe()
+        X_k = np.where(df_k[fold_k.factor_ids].values == 1, 1.0, -1.0)
+        _assert_resolution_iv_matrix(X_k, f"PB-Foldover k={k}")
+
+    with pytest.raises(ValueError, match="Unsupported fold-over runs"):
+        PlackettBurmanGenerator.create_foldover(num_factors=18, runs=20)

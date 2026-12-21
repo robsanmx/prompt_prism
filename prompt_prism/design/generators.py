@@ -324,6 +324,83 @@ class PlackettBurmanGenerator:
             },
         )
 
+    @classmethod
+    def create_foldover(
+        cls,
+        num_factors: Optional[int] = None,
+        factor_ids: Optional[Sequence[str]] = None,
+        factor_names: Optional[Sequence[str]] = None,
+        runs: Optional[int] = None,
+    ) -> DesignMatrix:
+        """
+        Build a Resolution IV fold-over Plackett-Burman design stacking ``[PB(N); -PB(N)]``.
+
+        Doubling any orthogonal Resolution III Plackett-Burman design ``PB(N)`` with its
+        sign-reversed mirror ``-PB(N)`` produces a balanced ``2N``-run design whose main
+        effects are strictly orthogonal to every 2-factor interaction (exact Resolution IV),
+        supporting up to ``N - 1`` factors (e.g., ``k = 17..19`` in 40 runs and
+        ``k = 20..23`` in 48 runs).
+
+        Args:
+            num_factors: Number of factors (up to ``N - 1``).
+            factor_ids: Optional custom factor IDs.
+            factor_names: Optional human-readable names aligned to ``factor_ids``.
+            runs: Optional total fold-over run count ``2N`` in ``{16, 24, 32, 40, 48}``.
+                When ``None``, automatically chooses the smallest ``2N`` with
+                ``N - 1 >= num_factors``.
+        """
+        base_runs: Optional[int] = None
+        if runs is not None:
+            valid_total = [2 * n for n in sorted(PB_GENERATING_VECTORS.keys())]
+            if runs not in valid_total:
+                raise ValueError(
+                    f"Unsupported fold-over runs={runs} for Plackett-Burman fold-over. "
+                    f"Choose total runs from {valid_total} (2*N for base PB N in "
+                    f"{sorted(PB_GENERATING_VECTORS.keys())})."
+                )
+            base_runs = runs // 2
+
+        base_design = cls.create(
+            num_factors=num_factors,
+            factor_ids=factor_ids,
+            factor_names=factor_names,
+            runs=base_runs,
+        )
+        base_n = base_design.num_runs
+        total_runs = 2 * base_n
+        fids = list(base_design.factor_ids)
+        fnames = list(base_design.factor_names)
+
+        foldover_runs: List[RunConfig] = list(base_design.runs)
+        for offset, orig_run in enumerate(base_design.runs):
+            flipped_levels = {fid: 1 - int(orig_run.factor_levels[fid]) for fid in fids}
+            flipped_names = {
+                fnames[j]: flipped_levels[fids[j]] for j in range(len(fids))
+            }
+            combination_str = "".join(str(flipped_levels[fid]) for fid in fids)
+            foldover_runs.append(
+                RunConfig(
+                    run_id=base_n + offset + 1,
+                    factor_levels=flipped_levels,
+                    factor_names=flipped_names,
+                    combination_string=combination_str,
+                )
+            )
+
+        return DesignMatrix(
+            plan_id=f"PB-{base_n}-Foldover",
+            factor_ids=fids,
+            factor_names=fnames,
+            resolution=4,
+            runs=foldover_runs,
+            metadata={
+                "num_runs": total_runs,
+                "base_pb_runs": base_n,
+                "max_factors": base_n - 1,
+                "design_type": "Plackett-Burman-Foldover",
+            },
+        )
+
 
 class FullFactorialGenerator:
     """
