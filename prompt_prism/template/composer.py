@@ -576,12 +576,17 @@ class PromptTemplate:
     def required_data_variables(
         self,
         factors: Optional[Union[FactorSet, Sequence[Factor]]] = None,
+        *,
+        include_literal: bool = False,
     ) -> Set[str]:
         """Extract all dataset variable names required to render this template.
 
         Does not mutate caller ``Factor`` objects and scans multi-turn list contents.
         Handles both ``master_template`` (Jinja2, subtracting factor context keys) and
         section-based templates (Jinja2 and ``string.Template`` ``$var`` placeholders).
+        By default skips sections where ``interpolate=False`` so literal text such as
+        ``$100`` or ``{{ json }}`` does not produce false-positive variable requirements;
+        pass ``include_literal=True`` to scan literal sections as well.
         """
         if isinstance(factors, FactorSet):
             factor_set = factors
@@ -608,6 +613,8 @@ class PromptTemplate:
         required: Set[str] = set()
         for sec in self.sections:
             if not sec.is_active:
+                continue
+            if not sec.interpolate and not include_literal:
                 continue
             if sec.factor_id:
                 factor = factor_set.get(sec.factor_id)

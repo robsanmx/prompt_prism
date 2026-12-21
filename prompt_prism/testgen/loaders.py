@@ -10,8 +10,8 @@ Supports:
 
 from __future__ import annotations
 
-import importlib
 import json
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
 
@@ -20,8 +20,10 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..core.factors import Factor, FactorSet, FactorType
-from ..core.llm import CallableLLM, LLMClient
+from ..core.llm import LLMClient
 from ..runner.client import LiteLLMClient
+from ..runner.loader import load_client_from_spec as _runner_load_client_from_spec
+from ..runner.loader import resolve_cli_client as _runner_resolve_cli_client
 from ..template.composer import PromptSection, PromptTemplate, TemplateMode
 
 _VALID_CLAUSE_ROLES = frozenset({"conditional_rule", "global_scaffold"})
@@ -452,51 +454,17 @@ def load_seed_examples_file(path: Union[str, Path]) -> List[Dict[str, Any]]:
 
 
 def load_client_from_spec(spec: str) -> LLMClient:
-    """Resolve a `'module.path:callable_or_client'` reference into an `LLMClient`.
+    """Deprecated alias for :func:`prompt_prism.runner.loader.load_client_from_spec`.
 
-    Requires ``module.path`` to be importable from the normal Python module search
-    path (installed package or ``PYTHONPATH``); does not mutate ``sys.path``.
+    Scheduled for removal in v3.0.0.
     """
-    if not isinstance(spec, str) or ":" not in spec:
-        raise ValueError(
-            f"Invalid client spec {spec!r}; expected 'module.path:callable' "
-            "(e.g. 'mypkg.clients:generator')."
-        )
-    module_name, attr_path = spec.split(":", 1)
-    module_name = module_name.strip()
-    attr_path = attr_path.strip()
-    if not module_name or not attr_path:
-        raise ValueError(
-            f"Invalid client spec {spec!r}; expected non-empty 'module:callable'."
-        )
-
-    try:
-        mod = importlib.import_module(module_name)
-    except ModuleNotFoundError as exc:
-        raise ImportError(
-            f"Could not import client module '{module_name}' from spec {spec!r}: {exc}. "
-            "Install the package or add its directory to PYTHONPATH "
-            "(PromptPrism does not add the current working directory to sys.path)."
-        ) from exc
-
-    obj: Any = mod
-    for part in attr_path.split("."):
-        if not hasattr(obj, part):
-            raise AttributeError(
-                f"Attribute '{attr_path}' not found in module '{module_name}' (failed at '{part}')."
-            )
-        obj = getattr(obj, part)
-
-    if isinstance(obj, LLMClient):
-        return obj
-    if isinstance(obj, type) and issubclass(obj, LLMClient):
-        return obj()
-    if callable(obj):
-        return CallableLLM(obj)
-    raise TypeError(
-        f"Resolved client '{spec}' is neither an LLMClient instance nor a callable "
-        f"(got {type(obj).__name__})."
+    warnings.warn(
+        "prompt_prism.testgen.loaders.load_client_from_spec is deprecated and will be "
+        "removed in v3.0.0; import from prompt_prism.runner.loader instead.",
+        DeprecationWarning,
+        stacklevel=2,
     )
+    return _runner_load_client_from_spec(spec)
 
 
 def resolve_cli_client(
@@ -504,22 +472,24 @@ def resolve_cli_client(
     client_spec: Optional[str] = None,
     model: Optional[str] = None,
     role: str = "generator",
+    temperature: Optional[float] = None,
 ) -> LLMClient:
-    """Resolve either `--client module:callable` or `--model <name>` into an `LLMClient`."""
-    client_flag = "--tagger-client" if role == "tagger" else "--client"
-    model_flag = "--tagger-model" if role == "tagger" else "--model"
-    if client_spec and model:
-        raise ValueError(
-            f"Specify either {role} client ({client_flag}) or model ({model_flag}), not both."
-        )
-    if not client_spec and not model:
-        raise ValueError(
-            f"Must specify a {role} backend: pass {client_flag} module:callable "
-            f"or {model_flag} <name> (requires 'prompt-prism[cloud]')."
-        )
-    if client_spec:
-        return load_client_from_spec(client_spec)
-    return LiteLLMClient(model=str(model))
+    """Deprecated alias for :func:`prompt_prism.runner.loader.resolve_cli_client`.
+
+    Scheduled for removal in v3.0.0.
+    """
+    warnings.warn(
+        "prompt_prism.testgen.loaders.resolve_cli_client is deprecated and will be "
+        "removed in v3.0.0; import from prompt_prism.runner.loader instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return _runner_resolve_cli_client(
+        client_spec=client_spec,
+        model=model,
+        role=role,
+        temperature=temperature,
+    )
 
 
 __all__ = [

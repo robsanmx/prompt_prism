@@ -24,14 +24,16 @@ import pytest
 from prompt_prism.cli.main import main as cli_main
 from prompt_prism.core.factors import Factor, FactorSet, FactorType
 from prompt_prism.runner.client import CallableLLM, LLMClient
+from prompt_prism.runner.loader import (
+    load_client_from_spec,
+    resolve_cli_client,
+)
 from prompt_prism.template.composer import PromptTemplate
 from prompt_prism.testgen.loaders import (
     LiteLLMClient,
-    load_client_from_spec,
     load_factors_file,
     load_seed_examples_file,
     load_template_file,
-    resolve_cli_client,
 )
 from prompt_prism.testgen.models import CheckSpec, TestCase, TestSet
 from prompt_prism.testgen.review import (
@@ -253,9 +255,9 @@ def test_loaders_factors_template_and_seeds(tmp_path: Path):
     with pytest.raises(ValueError, match="(?i)duplicate factor id"):
         load_factors_file(bad_dup)
 
-    # Binary YAML does NOT fabricate position=idx; explicit position is preserved
-    assert fset["A"].position == 0
-    assert fset["B"].position == 0
+    # Binary YAML does NOT fabricate position=idx; unspecified position stays None while explicit position is preserved
+    assert fset["A"].position is None
+    assert fset["B"].position is None
     pos_yaml = tmp_path / "pos_factors.yaml"
     pos_yaml.write_text(
         """
@@ -271,7 +273,7 @@ factors:
         encoding="utf-8",
     )
     fset_pos = load_factors_file(pos_yaml)
-    assert fset_pos["A"].position == 0
+    assert fset_pos["A"].position is None
     assert fset_pos["B"].position == 5
 
     # Template formats: shorthand, canonical sections dict, master_template, null guards, dual rejection
@@ -985,7 +987,7 @@ factors:
     assert fset_null["A"].id == "A"
     assert fset_null["A"].get_level(0).content == ""
     assert fset_null["A"].get_level(0).name == "Off"
-    assert fset_null["A"].position == 0
+    assert fset_null["A"].position is None
 
     # Explicit vs auto-assigned ID collision raises ValueError
     collide_yaml = tmp_path / "collide_factors.yaml"

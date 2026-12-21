@@ -474,3 +474,133 @@ def test_evaluator_validation_duplicate_no_mutation_stale_errors_and_dataframe()
     assert not out_dup.columns.duplicated().any()
     assert list(out_dup["exact_match"]) == [1.0, 0.0]
     assert list(out_dup["f1_score"]) == [1.0, 0.0]
+
+
+def test_levenshtein_prefix_suffix_trim_and_max_chars_guard():
+    import time
+
+    import pytest
+
+    lev = LevenshteinSimilarity()
+    assert lev.max_chars == 10_000
+
+    # Prefix & suffix trimming preserves exact similarity while staying fast
+    prefix = "HEADER_" * 300
+    suffix = "_FOOTER" * 300
+    s1 = prefix + "kitten" + suffix
+    s2 = prefix + "sitting" + suffix
+    expected_sim = 1.0 - (3.0 / max(len(s1), len(s2)))
+    t0 = time.perf_counter()
+    assert lev.compute(s1, s2) == pytest.approx(expected_sim)
+    assert (time.perf_counter() - t0) < 0.2
+
+    # Custom max_chars guard bounds work on completely disjoint huge strings
+    lev_cap = LevenshteinSimilarity(max_chars=50)
+    assert lev_cap.compute("a" * 50 + "X" * 100, "a" * 50 + "Y" * 100) == 1.0
+    assert lev_cap.compute("a" * 50_000, "b" * 50_000) == 0.0
+
+    # Default max_chars=10_000 guards 20k-char strings differing only past cap
+    assert lev.compute("x" * 10_000 + "A" * 5_000, "x" * 10_000 + "B" * 5_000) == 1.0
+
+    for bad_cap in (0, -10, True, "100"):
+        with pytest.raises(ValueError, match="max_chars"):
+            LevenshteinSimilarity(max_chars=bad_cap)  # type: ignore[arg-type]
+
+
+def test_check_suite_bounded_lru_caches_evict_at_257_entries(monkeypatch):
+    import sys
+    import types
+
+    import prompt_prism.evaluation.check_suite as cs_mod
+    from prompt_prism.evaluation.check_suite import CheckSuiteMetric
+
+    suite = CheckSuiteMetric()
+    assert suite._MAX_CACHE_ENTRIES == 256
+
+    # 1. _schema_cache evicts LRU entry at 257 distinct schemas
+    schemas = [
+        {"type": "object", "properties": {f"f{i}": {"type": "string"}}}
+        for i in range(257)
+    ]
+    v0 = suite._get_schema_validator(schemas[0])
+    v1 = suite._get_schema_validator(schemas[1])
+    for sc in schemas[2:256]:
+        suite._get_schema_validator(sc)
+    assert len(suite._schema_cache) == 256
+
+    # Touch schemas[0] so schemas[1] becomes the least-recently-used entry
+    assert suite._get_schema_validator(schemas[0]) is v0
+    suite._get_schema_validator(schemas[256])
+    assert len(suite._schema_cache) == 256
+    assert suite._get_schema_validator(schemas[0]) is v0
+    # schemas[1] was evicted, so fetching it constructs a fresh validator
+    assert suite._get_schema_validator(schemas[1]) is not v1
+
+    # 2. _deepeval_cache evicts LRU entry at 257 distinct rubrics
+    fake_params = types.SimpleNamespace(
+        INPUT="input", ACTUAL_OUTPUT="actual_output", EXPECTED_OUTPUT="expected_output"
+    )
+    fake_tc_mod = types.ModuleType("deepeval.test_case")
+    fake_tc_mod.SingleTurnParams = fake_params  # type: ignore[attr-defined]
+    fake_de_pkg = types.ModuleType("deepeval")
+    fake_de_pkg.test_case = fake_tc_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "deepeval", fake_de_pkg)
+    monkeypatch.setitem(sys.modules, "deepeval.test_case", fake_tc_mod)
+    monkeypatch.setattr(
+        cs_mod, "deepeval_metric", lambda *_a, **kw: {"rubric": kw["criteria"]}
+    )
+
+    m0 = suite._get_deepeval_judge("rubric_0")
+    m1 = suite._get_deepeval_judge("rubric_1")
+    for i in range(2, 256):
+        suite._get_deepeval_judge(f"rubric_{i}")
+    assert len(suite._deepeval_cache) == 256
+
+    assert suite._get_deepeval_judge("rubric_0") is m0
+    suite._get_deepeval_judge("rubric_256")
+    assert len(suite._deepeval_cache) == 256
+    assert suite._get_deepeval_judge("rubric_0") is m0
+    assert suite._get_deepeval_judge("rubric_1") is not m1
+
+
+def test_metric_bounded_unit_interval_annotations():
+    from prompt_prism.evaluation.check_suite import CheckSuiteMetric
+    from prompt_prism.evaluation.deepeval_metrics import DeepEvalMetric
+    from prompt_prism.evaluation.metrics import (
+        ForbiddenToolGuard,
+        Metric,
+        SkillTriggered,
+        ToolArgsSchemaValid,
+        ToolSelectionMatch,
+    )
+
+    assert Metric.bounded_unit_interval is None
+    assert CustomMetric(lambda p, t: 1.0).bounded_unit_interval is None
+    assert (
+        CustomMetric(lambda p, t: 1.0, bounded_unit_interval=True).bounded_unit_interval
+        is True
+    )
+    assert (
+        CustomMetric(
+            lambda p, t: 42.0, bounded_unit_interval=False
+        ).bounded_unit_interval
+        is False
+    )
+
+    for metric_cls in (
+        ExactMatch,
+        F1Score,
+        JSONValidation,
+        KeyValuesExtractionOverlap,
+        LevenshteinSimilarity,
+        RegexMatch,
+        ToolSelectionMatch,
+        ToolArgsSchemaValid,
+        ForbiddenToolGuard,
+        SkillTriggered,
+        CheckSuiteMetric,
+        DeepEvalMetric,
+    ):
+        assert (
+            metric_cls.bounded_unit_interval is True
+        ), f"{metric_cls.__name__}.bounded_unit_interval should be True"

@@ -308,11 +308,6 @@ def _extract_tag_map(payload: Any) -> Dict[str, List[str]]:
     return out
 
 
-def _is_retryable_llm_response(resp: Any) -> bool:
-    """Return True when an LLMResponse indicates a retryable transient failure."""
-    return is_retryable_response(resp)
-
-
 def _is_permanent_error_response(resp: Any) -> bool:
     """Return True when an LLMResponse carries a non-retryable or permanent error."""
     return bool(getattr(resp, "error", None)) and not is_retryable_response(resp)
@@ -449,7 +444,7 @@ class TestSetGenerator:
             base_delay=self.retry_base_delay,
             max_delay=self.retry_max_delay,
             jitter=self.retry_jitter,
-            retry_if_result=_is_retryable_llm_response,
+            retry_if_result=is_retryable_response,
         )
         if not isinstance(resp, LLMResponse):
             return LLMResponse(content="" if resp is None else str(resp), raw=resp)

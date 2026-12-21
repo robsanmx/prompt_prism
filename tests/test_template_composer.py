@@ -344,6 +344,18 @@ def test_required_data_variables_non_mutating_and_multiturn_scan():
     assert raw_factors[1].id == ""
 
     tmpl = PromptTemplate.from_factors(raw_factors, data_template="Payload: {{ doc }}")
+    # By default, interpolate=False factor sections are skipped
+    vars_default = tmpl.required_data_variables(raw_factors)
+    assert raw_factors[0].id == ""
+    assert raw_factors[1].id == ""
+    assert vars_default == {"doc"}
+
+    # Opting into include_literal=True or interpolate=True scans multi-turn factor contents
+    vars_literal = tmpl.required_data_variables(raw_factors, include_literal=True)
+    assert vars_literal == {"doc", "user_q", "hint_a"}
+
+    multiturn_sec = next(s for s in tmpl.sections if s.id == "multiturn_factor")
+    multiturn_sec.interpolate = True
     vars_found = tmpl.required_data_variables(raw_factors)
 
     # Caller Factor objects must not be mutated

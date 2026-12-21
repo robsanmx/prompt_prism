@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import warnings
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Optional, Tuple, Union
+
+_READ_ONLY_SELECT_RE = re.compile(r"^\s*SELECT\b", re.IGNORECASE)
 
 
 class SQLiteKVCache:
@@ -18,7 +21,9 @@ class SQLiteKVCache:
     Uses a single lock-guarded SQLite connection with explicit lifecycle management
     (``close()`` / context manager) so file descriptors are never leaked under
     multi-threaded workloads. When ``db_path`` is provided, no duplicate unbounded
-    in-memory dict is maintained.
+    in-memory dict is maintained unless SQLite initialization fails under
+    ``raise_on_error=False``, in which case the cache degrades cleanly to a
+    bounded in-memory LRU with a ``UserWarning``.
     """
 
     def __init__(
@@ -30,7 +35,7 @@ class SQLiteKVCache:
         warning_prefix: str = "SQLiteKVCache",
         max_memory_entries: int = 10_000,
         raise_on_error: bool = False,
-    ):
+    ) -> None:
         if not isinstance(table, str) or not table.isidentifier():
             raise ValueError(
                 f"SQLiteKVCache table name must be a valid SQL identifier, got {table!r}."
@@ -44,12 +49,13 @@ class SQLiteKVCache:
 
         self.db_path: Optional[Path] = Path(db_path) if db_path is not None else None
         self.raise_on_error: bool = bool(raise_on_error)
-        self._table = table
-        self._timeout = float(timeout)
-        self._warning_prefix = warning_prefix
-        self._max_memory_entries = int(max_memory_entries)
+        self._table: str = table
+        self._timeout: float = float(timeout)
+        self._warning_prefix: str = warning_prefix
+        self._max_memory_entries: int = int(max_memory_entries)
         self._lock = threading.Lock()
-        self._warned_sqlite_error = False
+        self._warned_sqlite_error: bool = False
+        self._closed: bool = False
         self._conn: Optional[sqlite3.Connection] = None
         self._memory: Optional[OrderedDict[str, str]] = (
             OrderedDict() if self.db_path is None else None
@@ -108,7 +114,12 @@ class SQLiteKVCache:
                 raise sqlite3.OperationalError(
                     f"SQLite initialization failed: {exc}"
                 ) from exc
-            self._warn_once(f"SQLite initialization failed: {exc}")
+            with self._lock:
+                self._memory = OrderedDict()
+            self._warn_once(
+                f"SQLite initialization failed ({exc}); degraded to bounded in-memory LRU "
+                f"(max_memory_entries={self._max_memory_entries})."
+            )
 
     @staticmethod
     def hash_key(payload: Any) -> str:
@@ -127,7 +138,12 @@ class SQLiteKVCache:
         raw: Optional[str] = None
         sqlite_err: Optional[sqlite3.Error] = None
         with self._lock:
-            if self._memory is not None:
+            if self._closed:
+                if self.raise_on_error:
+                    sqlite_err = sqlite3.ProgrammingError(
+                        "Cannot read from a closed SQLiteKVCache."
+                    )
+            elif self._memory is not None:
                 raw = self._memory.get(key)
                 if raw is not None:
                     self._memory.move_to_end(key)
@@ -138,7 +154,7 @@ class SQLiteKVCache:
                         (key,),
                     ).fetchone()
                     if row is not None:
-                        raw = row[0]
+                        raw = str(row[0])
                 except sqlite3.Error as exc:
                     sqlite_err = exc
             elif self.raise_on_error:
@@ -167,7 +183,12 @@ class SQLiteKVCache:
         raw = json.dumps(value, ensure_ascii=True, allow_nan=False, default=str)
         sqlite_err: Optional[sqlite3.Error] = None
         with self._lock:
-            if self._memory is not None:
+            if self._closed:
+                if self.raise_on_error:
+                    sqlite_err = sqlite3.ProgrammingError(
+                        "Cannot write to a closed SQLiteKVCache."
+                    )
+            elif self._memory is not None:
                 self._memory[key] = raw
                 self._memory.move_to_end(key)
                 while len(self._memory) > self._max_memory_entries:
@@ -199,7 +220,12 @@ class SQLiteKVCache:
         sqlite_err: Optional[sqlite3.Error] = None
         found = False
         with self._lock:
-            if self._conn is not None:
+            if self._closed:
+                if self.raise_on_error:
+                    sqlite_err = sqlite3.ProgrammingError(
+                        "Cannot inspect tables on a closed SQLiteKVCache."
+                    )
+            elif self._conn is not None:
                 try:
                     row = self._conn.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
@@ -221,15 +247,44 @@ class SQLiteKVCache:
     def query_one(
         self, sql: str, params: Tuple[Any, ...] = ()
     ) -> Optional[Tuple[Any, ...]]:
-        """Execute a read-only single-row SQL query under the cache lock."""
+        """Execute a read-only single-row ``SELECT`` SQL query under the cache lock."""
+        if (
+            not isinstance(sql, str)
+            or ";" in sql
+            or not _READ_ONLY_SELECT_RE.match(sql)
+        ):
+            raise ValueError(
+                "SQLiteKVCache.query_one() only permits a single read-only SELECT statement "
+                "without semicolons."
+            )
+
         sqlite_err: Optional[sqlite3.Error] = None
         row: Optional[Tuple[Any, ...]] = None
         with self._lock:
-            if self._conn is not None:
+            if self._closed:
+                if self.raise_on_error:
+                    sqlite_err = sqlite3.ProgrammingError(
+                        "Cannot query a closed SQLiteKVCache."
+                    )
+            elif self._conn is not None:
+                prev_row: Any = None
                 try:
-                    row = self._conn.execute(sql, params).fetchone()
+                    prev_row = self._conn.execute("PRAGMA query_only;").fetchone()
+                except sqlite3.Error:
+                    prev_row = None
+                was_query_only = bool(prev_row and prev_row[0])
+                try:
+                    self._conn.execute("PRAGMA query_only = ON;")
+                    fetched = self._conn.execute(sql, params).fetchone()
+                    row = tuple(fetched) if fetched is not None else None
                 except sqlite3.Error as exc:
                     sqlite_err = exc
+                finally:
+                    if not was_query_only:
+                        try:
+                            self._conn.execute("PRAGMA query_only = OFF;")
+                        except sqlite3.Error:
+                            pass
             elif self.db_path is not None and self.raise_on_error:
                 sqlite_err = sqlite3.ProgrammingError(
                     "Cannot query a closed or uninitialized SQLiteKVCache."
@@ -245,6 +300,7 @@ class SQLiteKVCache:
         """Close the persistent SQLite connection cleanly."""
         sqlite_err: Optional[sqlite3.Error] = None
         with self._lock:
+            self._closed = True
             if self._conn is not None:
                 try:
                     self._conn.close()

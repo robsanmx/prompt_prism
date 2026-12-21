@@ -1154,3 +1154,267 @@ def test_json_schema_validator_cache_isolates_mutations_and_preserves_validation
     # Non-JSON tuple is not silently coerced to JSON array
     with pytest.raises(jsonschema.exceptions.SchemaError):
         _compile_json_schema_validator({"type": "object", "required": ("table",)})
+
+
+def test_tool_args_schema_valid_resolve_validators_branches():
+    valid_schema = {
+        "type": "object",
+        "properties": {"q": {"type": "string"}},
+        "required": ["q"],
+    }
+    bad_schema = {"type": "not_a_valid_json_schema_type"}
+    call_ok = _resp([{"id": "1", "name": "search", "arguments": {"q": "hello"}}])
+    call_bad = _resp([{"id": "1", "name": "search", "arguments": {"q": 123}}])
+
+    # Constructor validation for schemas mapping & blank keys
+    with pytest.raises(TypeError, match="schemas must be a mapping"):
+        ToolArgsSchemaValid(schemas=["not-a-mapping"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="non-empty string"):
+        ToolArgsSchemaValid(schemas={"   ": valid_schema})
+
+    m_ctor = ToolArgsSchemaValid(schemas={"search": valid_schema})
+    assert m_ctor.compute(call_ok) == 1.0
+    assert m_ctor.compute(call_bad) == 0.0
+
+    m = ToolArgsSchemaValid()
+
+    # input_data["tools"] invalid schema fails closed
+    assert (
+        m.compute(
+            call_ok,
+            input_data={
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {"name": "search", "parameters": bad_schema},
+                    }
+                ]
+            },
+        )
+        == 0.0
+    )
+
+    # input_data["tool_arg_schemas"] alias & blank key / invalid schema
+    assert (
+        m.compute(call_ok, input_data={"tool_arg_schemas": {"search": valid_schema}})
+        == 1.0
+    )
+    assert (
+        m.compute(call_ok, input_data={"tool_arg_schemas": {"": valid_schema}}) == 0.0
+    )
+
+    # input_data["schema"] valid & invalid
+    assert m.compute(call_ok, input_data={"schema": valid_schema}) == 1.0
+    assert m.compute(call_ok, input_data={"schema": bad_schema}) == 0.0
+
+    # target dict with expected_tool_arg_schemas (valid, blank key, invalid schema)
+    assert (
+        m.compute(
+            call_ok, target={"expected_tool_arg_schemas": {"search": valid_schema}}
+        )
+        == 1.0
+    )
+    assert (
+        m.compute(call_ok, target={"expected_tool_arg_schemas": {" ": valid_schema}})
+        == 0.0
+    )
+    assert (
+        m.compute(call_ok, target={"expected_tool_arg_schemas": {"search": bad_schema}})
+        == 0.0
+    )
+
+    # target dict as direct JSON Schema (invalid schema fails closed)
+    assert m.compute(call_ok, target=bad_schema) == 0.0
+
+    # target dict as {tool_name: schema_dict} mapping (valid & invalid)
+    assert m.compute(call_ok, target={"search": valid_schema}) == 1.0
+    assert m.compute(call_bad, target={"search": valid_schema}) == 0.0
+    assert m.compute(call_ok, target={"search": bad_schema}) == 0.0
+
+
+def test_skill_triggered_dict_path_resolution_and_tool_registry_parity():
+    from prompt_prism.core.tool_registry import (
+        DEFAULT_READ_TOOL_NAMES,
+        DEFAULT_SKILL_TOOL_NAMES,
+        READ_PATH_ARG_KEYS,
+        SKILL_NAME_ARG_KEYS,
+    )
+
+    # 1. Canonical tool registry superset includes read_skill and cat
+    assert "read_skill" in DEFAULT_SKILL_TOOL_NAMES
+    assert "invoke_skill" in DEFAULT_SKILL_TOOL_NAMES
+    assert "run_skill" in DEFAULT_SKILL_TOOL_NAMES
+    assert "cat" in DEFAULT_READ_TOOL_NAMES
+    assert "cat_file" in DEFAULT_READ_TOOL_NAMES
+    assert "fs_read" in DEFAULT_READ_TOOL_NAMES
+    assert {"skill", "skill_name", "name", "skillname"}.issubset(SKILL_NAME_ARG_KEYS)
+    assert {"path", "file_path", "filepath", "target_file", "filename"}.issubset(
+        READ_PATH_ARG_KEYS
+    )
+
+    m = SkillTriggered("warehouse_query")
+    assert (
+        m.compute(
+            _resp(
+                [
+                    {
+                        "id": "1",
+                        "name": "read_skill",
+                        "arguments": {"skill_name": "warehouse_query"},
+                    }
+                ]
+            )
+        )
+        == 1.0
+    )
+    assert (
+        m.compute(
+            _resp(
+                [
+                    {
+                        "id": "1",
+                        "name": "cat",
+                        "arguments": {"path": "skills/warehouse_query/SKILL.md"},
+                    }
+                ]
+            )
+        )
+        == 1.0
+    )
+
+    # 2. Target dict & path resolution branches in _resolve_target_skill
+    m_dyn = SkillTriggered()
+    assert (
+        m_dyn.compute(
+            _resp(
+                [
+                    {
+                        "id": "1",
+                        "name": "read_file",
+                        "arguments": {"path": "skills/billing_audit/SKILL.md"},
+                    }
+                ]
+            ),
+            target={"expected_skill_path": "skills/billing_audit/SKILL.md"},
+        )
+        == 1.0
+    )
+    assert (
+        m_dyn.compute(
+            _resp(
+                [
+                    {
+                        "id": "1",
+                        "name": "read_skill",
+                        "arguments": {"name": "billing_audit"},
+                    }
+                ]
+            ),
+            target={"skill_name": "billing_audit", "should_trigger": True},
+        )
+        == 1.0
+    )
+    assert (
+        m_dyn.compute(
+            _resp([]),
+            target={"skill_name": "billing_audit", "should_trigger_skill": False},
+        )
+        == 1.0
+    )
+    assert (
+        m_dyn.compute(
+            _resp(
+                [
+                    {
+                        "id": "1",
+                        "name": "cat",
+                        "arguments": {"file_path": "skills/billing_audit/SKILL.md"},
+                    }
+                ]
+            ),
+            target="skills/billing_audit/SKILL.md",
+        )
+        == 1.0
+    )
+    assert (
+        m_dyn.compute(
+            _resp(
+                [
+                    {
+                        "id": "1",
+                        "name": "read_skill",
+                        "arguments": {"skill": "billing_audit"},
+                    }
+                ]
+            ),
+            target="billing_audit",
+        )
+        == 1.0
+    )
+
+    # Bool target sets should_trigger when unconfigured
+    assert m.compute(_resp([]), target=False) == 1.0
+    assert (
+        m.compute(
+            _resp(
+                [
+                    {
+                        "id": "1",
+                        "name": "read_skill",
+                        "arguments": {"skill": "warehouse_query"},
+                    }
+                ]
+            ),
+            target=False,
+        )
+        == 0.0
+    )
+
+    # Constructor skill_name given as SKILL.md path derives both skill_name and skill_path
+    m_from_path = SkillTriggered("skills/warehouse_query/SKILL.md")
+    assert (
+        m_from_path.compute(
+            _resp(
+                [
+                    {
+                        "id": "1",
+                        "name": "read_skill",
+                        "arguments": {"name": "warehouse_query"},
+                    }
+                ]
+            )
+        )
+        == 1.0
+    )
+    # Non-SKILL.md path target matches exact path
+    m_custom_md = SkillTriggered("docs/custom_guide.md")
+    assert (
+        m_custom_md.compute(
+            _resp(
+                [
+                    {
+                        "id": "1",
+                        "name": "cat",
+                        "arguments": {"path": "/repo/docs/custom_guide.md"},
+                    }
+                ]
+            )
+        )
+        == 1.0
+    )
+    # input_data["expected_skill_path"] overrides constructor skill_name
+    assert (
+        m.compute(
+            _resp(
+                [
+                    {
+                        "id": "1",
+                        "name": "cat",
+                        "arguments": {"path": "skills/other_skill/SKILL.md"},
+                    }
+                ]
+            ),
+            input_data={"expected_skill_path": "skills/other_skill/SKILL.md"},
+        )
+        == 1.0
+    )

@@ -63,12 +63,23 @@ def test_prompt_template_to_dict_sha256_and_required_vars():
     rebuilt = PromptTemplate.from_dict(d)
     assert rebuilt.template_sha256() == tmpl.template_sha256()
 
-    # Extracts Jinja vars from active sections + factor level contents, skips inactive
+    # Extracts Jinja vars from active interpolated sections, skipping literal (interpolate=False) & inactive
+    assert tmpl.required_data_variables(factors) == {"query", "context"}
+    assert tmpl.required_data_variables(factors, include_literal=True) == {
+        "query",
+        "context",
+        "domain",
+    }
+    hint_sec = next(s for s in tmpl.sections if s.id == "hint")
+    hint_sec.interpolate = True
     assert tmpl.required_data_variables(factors) == {"query", "context", "domain"}
 
-    # string.Template ($var) extraction
+    # string.Template ($var) extraction when interpolate=True (skipped when interpolate=False)
     tmpl_dollar = PromptTemplate()
-    tmpl_dollar.add_section(id="s1", content="Ticket: $ticket_id — ${body}")
+    tmpl_dollar.add_section(
+        id="s1", content="Ticket: $ticket_id — ${body}", interpolate=True
+    )
+    tmpl_dollar.add_section(id="s_lit", content="Price: $100", interpolate=False)
     assert tmpl_dollar.required_data_variables() == {"ticket_id", "body"}
 
     # master_template subtracts factor names, IDs, *_level, *_name
@@ -783,8 +794,11 @@ def test_pr2_review_hardening_guards(tmp_path: Path):
         factor_id="A",
         content="Stale {{ should_not_appear }}",
         position=0,
+        interpolate=True,
     )
-    tmpl_stale.add_section(id="data_sec", content="{{ real_var }}", position=1)
+    tmpl_stale.add_section(
+        id="data_sec", content="{{ real_var }}", position=1, interpolate=True
+    )
     assert tmpl_stale.required_data_variables(factors) == {"real_var"}
 
 

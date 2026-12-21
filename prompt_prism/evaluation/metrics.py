@@ -19,6 +19,18 @@ from ..core.regex_safety import (
     is_safe_regex,
     safe_regex_search,
 )
+from ..core.tool_registry import (
+    DEFAULT_READ_TOOL_NAMES,
+    DEFAULT_SKILL_TOOL_NAMES,
+    READ_PATH_ARG_KEYS,
+    SKILL_NAME_ARG_KEYS,
+    normalize_arg_key,
+)
+
+try:
+    from rapidfuzz.distance import Levenshtein as _rapidfuzz_levenshtein  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - optional fast-path
+    _rapidfuzz_levenshtein = None
 
 # Thread-/context-local propagation of active Evaluator.on_error mode so composite
 # metrics (such as CheckSuiteMetric) honor Evaluator(on_error="raise") rather
@@ -46,6 +58,7 @@ class Metric:
     higher_is_better: bool = True
     is_llm_judge: bool = False
     accepts_llm_response: bool = False
+    bounded_unit_interval: Optional[bool] = None
 
     def compute(
         self, prediction: Any, target: Any, input_data: Optional[Dict[str, Any]] = None
@@ -86,6 +99,8 @@ class Metric:
 class ExactMatch(Metric):
     """Exact string or value equality metric."""
 
+    bounded_unit_interval: Optional[bool] = True
+
     def __init__(
         self,
         name: str = "exact_match",
@@ -118,6 +133,8 @@ class ExactMatch(Metric):
 
 class F1Score(Metric):
     """Token-level precision, recall, and F1 score for text overlap."""
+
+    bounded_unit_interval: Optional[bool] = True
 
     def __init__(self, name: str = "f1_score", mode: str = "f1"):
         self.name = name
@@ -167,6 +184,8 @@ class F1Score(Metric):
 
 class JSONValidation(Metric):
     """Validates if the LLM output is valid JSON and optionally conforms to schema/required keys."""
+
+    bounded_unit_interval: Optional[bool] = True
 
     def __init__(
         self,
@@ -278,6 +297,8 @@ class KeyValuesExtractionOverlap(Metric):
     Measures precision, recall, or F1 / Jaccard similarity across extracted key-value dictionaries.
     """
 
+    bounded_unit_interval: Optional[bool] = True
+
     def __init__(
         self,
         name: str = "attribute_overlap",
@@ -367,8 +388,64 @@ class KeyValuesExtractionOverlap(Metric):
 class LevenshteinSimilarity(Metric):
     """Normalized character-level Levenshtein similarity between prediction and target [0, 1]."""
 
-    def __init__(self, name: str = "levenshtein_sim"):
+    bounded_unit_interval: Optional[bool] = True
+
+    def __init__(
+        self,
+        name: str = "levenshtein_sim",
+        *,
+        max_chars: int = 10_000,
+    ):
+        if (
+            isinstance(max_chars, bool)
+            or not isinstance(max_chars, int)
+            or max_chars < 1
+        ):
+            raise ValueError(f"max_chars must be an integer >= 1, got {max_chars!r}.")
         self.name = name
+        self.max_chars = max_chars
+
+    @staticmethod
+    def _edit_distance(s1: str, s2: str) -> int:
+        """Compute Levenshtein edit distance with prefix/suffix trimming and optional rapidfuzz."""
+        if _rapidfuzz_levenshtein is not None:
+            return int(_rapidfuzz_levenshtein.distance(s1, s2))
+
+        min_len = min(len(s1), len(s2))
+        start = 0
+        while start < min_len and s1[start] == s2[start]:
+            start += 1
+
+        end1, end2 = len(s1), len(s2)
+        while end1 > start and end2 > start and s1[end1 - 1] == s2[end2 - 1]:
+            end1 -= 1
+            end2 -= 1
+
+        t1 = s1[start:end1]
+        t2 = s2[start:end2]
+        if not t1 or not t2:
+            return max(len(t1), len(t2))
+
+        if len(t2) > len(t1):
+            t1, t2 = t2, t1
+
+        len1, len2 = len(t1), len(t2)
+        previous_row = list(range(len2 + 1))
+        current_row = [0] * (len2 + 1)
+
+        for i in range(1, len1 + 1):
+            current_row[0] = i
+            c1 = t1[i - 1]
+            for j in range(1, len2 + 1):
+                cost = 0 if c1 == t2[j - 1] else 1
+                current_row[j] = min(
+                    previous_row[j] + 1,  # deletion
+                    current_row[j - 1] + 1,  # insertion
+                    previous_row[j - 1] + cost,  # substitution
+                )
+            previous_row, current_row = current_row, previous_row
+
+        return previous_row[len2]
 
     def compute(
         self, prediction: Any, target: Any, input_data: Optional[Dict[str, Any]] = None
@@ -380,29 +457,22 @@ class LevenshteinSimilarity(Metric):
         if not s1 or not s2:
             return 0.0
 
-        len1, len2 = len(s1), len(s2)
-        previous_row = list(range(len2 + 1))
-        current_row = [0] * (len2 + 1)
+        if len(s1) > self.max_chars:
+            s1 = s1[: self.max_chars]
+        if len(s2) > self.max_chars:
+            s2 = s2[: self.max_chars]
+        if s1 == s2:
+            return 1.0
 
-        for i in range(1, len1 + 1):
-            current_row[0] = i
-            c1 = s1[i - 1]
-            for j in range(1, len2 + 1):
-                cost = 0 if c1 == s2[j - 1] else 1
-                current_row[j] = min(
-                    previous_row[j] + 1,  # deletion
-                    current_row[j - 1] + 1,  # insertion
-                    previous_row[j - 1] + cost,  # substitution
-                )
-            previous_row, current_row = current_row, previous_row
-
-        distance = previous_row[len2]
-        max_len = max(len1, len2)
+        max_len = max(len(s1), len(s2))
+        distance = self._edit_distance(s1, s2)
         return 1.0 - (distance / max_len) if max_len > 0 else 1.0
 
 
 class RegexMatch(Metric):
     """Scores 1.0 if regular expression pattern matches the prediction, 0.0 otherwise."""
+
+    bounded_unit_interval: Optional[bool] = True
 
     def __init__(
         self,
@@ -439,6 +509,7 @@ class CustomMetric(Metric):
         is_llm_judge: bool = False,
         score_fn: Optional[Callable[..., float]] = None,
         accepts_llm_response: bool = False,
+        bounded_unit_interval: Optional[bool] = None,
     ):
         if fn is None and score_fn is not None:
             import warnings
@@ -457,6 +528,7 @@ class CustomMetric(Metric):
         self.higher_is_better = higher_is_better
         self.is_llm_judge = is_llm_judge
         self.accepts_llm_response = bool(accepts_llm_response)
+        self.bounded_unit_interval = bounded_unit_interval
         self._caller = self._compile_caller(fn)
 
     @staticmethod
@@ -617,39 +689,11 @@ class CustomMetric(Metric):
 # Deterministic Agent Tool-Call & Skill Scorers (zero LLM calls, bounded [0, 1])
 # ---------------------------------------------------------------------------
 
-_DEFAULT_SKILL_TOOL_NAMES: Tuple[str, ...] = (
-    "skill",
-    "activate_skill",
-    "use_skill",
-    "load_skill",
-    "invoke_skill",
-    "run_skill",
-)
-_DEFAULT_READ_TOOL_NAMES: Tuple[str, ...] = (
-    "read_file",
-    "read",
-    "view_file",
-    "open_file",
-    "cat_file",
-    "get_file",
-    "file_read",
-    "read_text_file",
-    "fs_read",
-)
-_SKILL_NAME_ARG_KEYS: frozenset[str] = frozenset(
-    {"skill", "name", "skillname", "id", "skillid", "command", "path"}
-)
-_READ_PATH_ARG_KEYS: frozenset[str] = frozenset(
-    {
-        "path",
-        "filepath",
-        "file",
-        "targetfile",
-        "absolutepath",
-        "filename",
-        "uri",
-    }
-)
+# Backward-compatible module aliases backed by prompt_prism.core.tool_registry
+_DEFAULT_SKILL_TOOL_NAMES: frozenset[str] = DEFAULT_SKILL_TOOL_NAMES
+_DEFAULT_READ_TOOL_NAMES: frozenset[str] = DEFAULT_READ_TOOL_NAMES
+_SKILL_NAME_ARG_KEYS: frozenset[str] = SKILL_NAME_ARG_KEYS
+_READ_PATH_ARG_KEYS: frozenset[str] = READ_PATH_ARG_KEYS
 _JSON_SCHEMA_SENTINEL_KEYS: frozenset[str] = frozenset(
     {
         "$schema",
@@ -827,6 +871,7 @@ class ToolSelectionMatch(Metric):
     """
 
     accepts_llm_response: bool = True
+    bounded_unit_interval: Optional[bool] = True
 
     def __init__(
         self,
@@ -964,6 +1009,7 @@ class ToolArgsSchemaValid(Metric):
     """
 
     accepts_llm_response: bool = True
+    bounded_unit_interval: Optional[bool] = True
 
     def __init__(
         self,
@@ -1127,6 +1173,7 @@ class ForbiddenToolGuard(Metric):
     """
 
     accepts_llm_response: bool = True
+    bounded_unit_interval: Optional[bool] = True
 
     def __init__(
         self,
@@ -1261,6 +1308,7 @@ class SkillTriggered(Metric):
     """
 
     accepts_llm_response: bool = True
+    bounded_unit_interval: Optional[bool] = True
 
     def __init__(
         self,
@@ -1463,7 +1511,7 @@ class SkillTriggered(Metric):
                 for arg_k, arg_v in args.items():
                     if not isinstance(arg_v, str):
                         continue
-                    arg_key_norm = str(arg_k).lower().replace("_", "").replace("-", "")
+                    arg_key_norm = normalize_arg_key(str(arg_k))
                     if arg_key_norm in _SKILL_NAME_ARG_KEYS:
                         name_match = (
                             self._matches_skill_name(arg_v, exp_name)
@@ -1484,7 +1532,7 @@ class SkillTriggered(Metric):
                 for arg_k, arg_v in args.items():
                     if not isinstance(arg_v, str):
                         continue
-                    arg_key_norm = str(arg_k).lower().replace("_", "").replace("-", "")
+                    arg_key_norm = normalize_arg_key(str(arg_k))
                     if arg_key_norm in _READ_PATH_ARG_KEYS:
                         if self._matches_skill_path(arg_v, exp_name, exp_path):
                             triggered = True

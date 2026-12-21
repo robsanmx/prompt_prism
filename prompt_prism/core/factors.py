@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import enum
 import numbers
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -73,7 +73,7 @@ class Level(BaseModel):
         description: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
-    ):
+    ) -> None:
         resolved_name = name
         if not resolved_name:
             if isinstance(content, str) and content.strip() and len(content) < 30:
@@ -113,20 +113,20 @@ class Factor(BaseModel):
     factor_type: FactorType = FactorType.SECTION
     levels: List[Level] = Field(default_factory=list, validate_default=True)
     description: Optional[str] = None
-    position: int = 0
+    position: Optional[int] = None
     default_level_code: int = 0
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("levels", mode="before")
     @classmethod
-    def normalize_levels(cls, v: Any) -> List[Level]:
+    def normalize_levels(cls, v: Any) -> Any:
         if not v:
             return [
                 Level(code=0, name="Disabled", content=""),
                 Level(code=1, name="Enabled", content=""),
             ]
         if isinstance(v, (list, tuple)):
-            res = []
+            res: List[Level] = []
             for idx, item in enumerate(v):
                 if isinstance(item, Level):
                     res.append(item)
@@ -172,7 +172,7 @@ class Factor(BaseModel):
         description: Optional[str] = None,
         level_0_name: str = "Off",
         level_1_name: str = "On",
-        position: int = 0,
+        position: Optional[int] = None,
         factor_type: FactorType = FactorType.SECTION,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Factor:
@@ -200,7 +200,7 @@ class Factor(BaseModel):
         id: str = "",
         description: Optional[str] = None,
         multi_turn: bool = True,
-        position: int = 0,
+        position: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Factor:
         """Construct a binary few-shot demonstration Factor (Off vs. native chat turn or text block).
@@ -217,7 +217,7 @@ class Factor(BaseModel):
             if multi_turn
             else f"Input:\n{user_content}\nOutput:\n{assistant_content}"
         )
-        meta = {"clause_role": "global_scaffold", "is_demo": True}
+        meta: Dict[str, Any] = {"clause_role": "global_scaffold", "is_demo": True}
         if metadata:
             meta.update(metadata)
         return cls.binary(
@@ -245,7 +245,7 @@ class FactorSet:
     # Standard DoE alphabet skips 'I' to avoid confusion with the defining-relation Identity I.
     DOE_ALPHABET: str = "ABCDEFGHJKLMNOPQRSTUVWXYZ"
 
-    def __init__(self, factors: Optional[Sequence[Factor]] = None):
+    def __init__(self, factors: Optional[Sequence[Factor]] = None) -> None:
         self._factors: List[Factor] = []
         self._by_id: Dict[str, Factor] = {}
         self._by_name: Dict[str, Factor] = {}
@@ -328,7 +328,7 @@ class FactorSet:
             raise KeyError(f"Factor '{key}' not found in FactorSet")
         return f
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[Factor]:
         return iter(self._factors)
 
     def __len__(self) -> int:

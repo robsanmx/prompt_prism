@@ -13,6 +13,7 @@ import json
 import math
 import re
 import threading
+from collections import OrderedDict
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -75,11 +76,6 @@ _JUDGE_SYSTEM_PROMPT = (
 def _escape_judge_delimiters(text: str) -> str:
     """Escape XML section delimiters inside untrusted judge payloads to prevent tag breakout."""
     return _JUDGE_DELIMITER_TAG_RE.sub(r"&lt;\1&gt;", text)
-
-
-def _is_retryable_judge_response(resp: Any) -> bool:
-    """Return True when an LLMResponse indicates a retryable transient failure."""
-    return is_retryable_response(resp)
 
 
 def _extract_clean_input(input_data: Optional[Dict[str, Any]]) -> str:
@@ -224,6 +220,8 @@ class CheckSuiteMetric(Metric):
     name: str = "check_suite"
     higher_is_better: bool = True
     is_llm_judge: bool = False  # Dynamic per-item; counted via estimate_judge_calls()
+    bounded_unit_interval: Optional[bool] = True
+    _MAX_CACHE_ENTRIES: int = 256
 
     def __init__(
         self,
@@ -291,8 +289,10 @@ class CheckSuiteMetric(Metric):
         self._exact_metric = ExactMatch(case_sensitive=self.case_sensitive, strip=True)
         self._lock = threading.Lock()
         self._local = threading.local()
-        self._schema_cache: Dict[str, JSONValidation] = {}
-        self._deepeval_cache: Dict[Tuple[str, bool], DeepEvalMetric] = {}
+        self._schema_cache: OrderedDict[str, JSONValidation] = OrderedDict()
+        self._deepeval_cache: OrderedDict[Tuple[str, bool], DeepEvalMetric] = (
+            OrderedDict()
+        )
 
     def pop_reason(self) -> Optional[str]:
         reason = getattr(self._local, "reason", None)
@@ -303,9 +303,14 @@ class CheckSuiteMetric(Metric):
         key = json.dumps(schema, sort_keys=True, separators=(",", ":"))
         with self._lock:
             validator = self._schema_cache.get(key)
-            if validator is None:
-                validator = JSONValidation(schema=schema)
-                self._schema_cache[key] = validator
+            if validator is not None:
+                self._schema_cache.move_to_end(key)
+                return validator
+            validator = JSONValidation(schema=schema)
+            self._schema_cache[key] = validator
+            self._schema_cache.move_to_end(key)
+            while len(self._schema_cache) > self._MAX_CACHE_ENTRIES:
+                self._schema_cache.popitem(last=False)
             return validator
 
     def _get_deepeval_judge(
@@ -314,46 +319,51 @@ class CheckSuiteMetric(Metric):
         cache_key = (rubric, bool(include_expected_output))
         with self._lock:
             metric = self._deepeval_cache.get(cache_key)
-            if metric is None:
+            if metric is not None:
+                self._deepeval_cache.move_to_end(cache_key)
+                return metric
+            try:
                 try:
-                    try:
-                        from deepeval.test_case import SingleTurnParams as _EvalParams
-                    except ImportError:
-                        from deepeval.test_case import LLMTestCaseParams as _EvalParams
-                except ImportError as exc:
-                    raise ImportError(
-                        "LLM judge checks without a `judge_client` require the 'deepeval' extra (>=4.2.0).\n"
-                        "Install it with: pip install 'prompt-prism[deepeval]', or pass `judge_client=...`."
-                    ) from exc
+                    from deepeval.test_case import SingleTurnParams as _EvalParams
+                except ImportError:
+                    from deepeval.test_case import LLMTestCaseParams as _EvalParams
+            except ImportError as exc:
+                raise ImportError(
+                    "LLM judge checks without a `judge_client` require the 'deepeval' extra (>=4.2.0).\n"
+                    "Install it with: pip install 'prompt-prism[deepeval]', or pass `judge_client=...`."
+                ) from exc
 
-                factory = deepeval_metric
-                if factory is None:
-                    from .deepeval_metrics import deepeval_metric as _deepeval_metric
+            factory = deepeval_metric
+            if factory is None:
+                from .deepeval_metrics import deepeval_metric as _deepeval_metric
 
-                    factory = _deepeval_metric
+                factory = _deepeval_metric
 
-                eval_params: List[Any] = [
-                    _EvalParams.INPUT,
-                    _EvalParams.ACTUAL_OUTPUT,
-                ]
-                if include_expected_output:
-                    expected_param = getattr(_EvalParams, "EXPECTED_OUTPUT", None)
-                    if expected_param is not None:
-                        eval_params.append(expected_param)
+            eval_params: List[Any] = [
+                _EvalParams.INPUT,
+                _EvalParams.ACTUAL_OUTPUT,
+            ]
+            if include_expected_output:
+                expected_param = getattr(_EvalParams, "EXPECTED_OUTPUT", None)
+                if expected_param is not None:
+                    eval_params.append(expected_param)
 
-                metric = factory(
-                    "g_eval",
-                    name=f"{self.name}_geval",
-                    criteria=rubric,
-                    evaluation_params=eval_params,
-                    model=self.judge_model,
-                    judge_model_id=self.judge_model_id,
-                    input_key=_CLEAN_INPUT_KEY,
-                    mode=self.judge_mode,
-                    threshold=self.judge_threshold,
-                    cache=self.judge_cache,
-                )
-                self._deepeval_cache[cache_key] = metric
+            metric = factory(
+                "g_eval",
+                name=f"{self.name}_geval",
+                criteria=rubric,
+                evaluation_params=eval_params,
+                model=self.judge_model,
+                judge_model_id=self.judge_model_id,
+                input_key=_CLEAN_INPUT_KEY,
+                mode=self.judge_mode,
+                threshold=self.judge_threshold,
+                cache=self.judge_cache,
+            )
+            self._deepeval_cache[cache_key] = metric
+            self._deepeval_cache.move_to_end(cache_key)
+            while len(self._deepeval_cache) > self._MAX_CACHE_ENTRIES:
+                self._deepeval_cache.popitem(last=False)
             return metric
 
     def _evaluate_llm_judge(
@@ -412,7 +422,7 @@ class CheckSuiteMetric(Metric):
                 lambda: judge_client.generate(judge_messages),
                 max_retries=2,
                 base_delay=0.1,
-                retry_if_result=_is_retryable_judge_response,
+                retry_if_result=is_retryable_response,
             )
             if resp.error:
                 raise RuntimeError(f"Judge client error: {resp.error}")

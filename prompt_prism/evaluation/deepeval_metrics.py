@@ -229,6 +229,7 @@ class DeepEvalMetric(Metric):
     """
 
     is_llm_judge: bool = True
+    bounded_unit_interval: Optional[bool] = True
 
     def __init__(
         self,

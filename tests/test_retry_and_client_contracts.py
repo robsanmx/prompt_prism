@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import ast
+import concurrent.futures
 import email.utils
 import sys
+import threading
+import time
 import types
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, List
 
 import pytest
@@ -15,6 +20,8 @@ from prompt_prism.core.llm import CallableLLM, LLMResponse
 from prompt_prism.core.models import DesignMatrix, RunConfig
 from prompt_prism.core.retry import (
     PERMANENT_HTTP_STATUS_CODES,
+    RATE_LIMIT_HTTP_STATUS_CODES,
+    RateLimitCoordinator,
     _extract_retry_after,
     _extract_status_code,
     call_with_retry,
@@ -318,3 +325,154 @@ def test_core_retry_helpers_status_code_and_retry_after():
     )
     assert out.content == "done"
     assert sleeps == [5.0]
+
+
+def test_rate_limit_coordinator_8_thread_429_backoff_no_thundering_herd():
+    assert 429 in RATE_LIMIT_HTTP_STATUS_CODES
+    assert 503 in RATE_LIMIT_HTTP_STATUS_CODES
+
+    coord = RateLimitCoordinator(max_cooldown=5.0)
+    state_lock = threading.Lock()
+    first_429_ts: List[float] = []
+    post_429_attempt_ts: List[float] = []
+    fired_429 = False
+    start_barrier = threading.Barrier(8)
+
+    def _worker(worker_id: int) -> LLMResponse:
+        # Worker 0 fires immediately to trip HTTP 429 + Retry-After: 0.2s;
+        # sibling workers 1..7 arrive shortly after while cooldown is active.
+        start_barrier.wait()
+        if worker_id > 0:
+            time.sleep(0.03)
+
+        def _call() -> LLMResponse:
+            nonlocal fired_429
+            now = time.monotonic()
+            with state_lock:
+                if not fired_429:
+                    fired_429 = True
+                    first_429_ts.append(now)
+                    return LLMResponse(
+                        error="429 Too Many Requests",
+                        metadata={"status_code": 429, "retry_after": 0.2},
+                    )
+                post_429_attempt_ts.append(now)
+            return LLMResponse(content=f"ok-{worker_id}")
+
+        return call_with_retry(
+            _call,
+            max_retries=2,
+            base_delay=0.01,
+            jitter=False,
+            retry_if_result=is_retryable_response,
+            rate_limiter=coord,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, range(8)))
+
+    assert len(first_429_ts) == 1
+    assert [r.content for r in results] == [f"ok-{i}" for i in range(8)]
+    assert len(post_429_attempt_ts) == 8
+    t_429 = first_429_ts[0]
+    # Every sibling and retrying worker waited for the shared 0.2s cooldown
+    assert all(
+        ts >= t_429 + 0.15 for ts in post_429_attempt_ts
+    ), f"Thundering herd detected: t_429={t_429}, attempts={post_429_attempt_ts}"
+
+
+def test_rate_limit_coordinator_rpm_pacing_clamping_and_runner_wiring():
+    now_box = [100.0]
+    sleeps: List[float] = []
+
+    def _fake_mono() -> float:
+        return now_box[0]
+
+    def _fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        now_box[0] += sec
+
+    coord = RateLimitCoordinator(
+        requests_per_minute=120.0,  # 0.5s interval
+        max_cooldown=2.0,
+        monotonic_fn=_fake_mono,
+        sleep_fn=_fake_sleep,
+    )
+    assert coord.acquire() == 0.0
+    assert coord.acquire() == pytest.approx(0.5)
+    assert coord.acquire() == pytest.approx(0.5)
+    assert sleeps == pytest.approx([0.5, 0.5])
+
+    # Cooldown clamped to max_cooldown and pushes RPM pacing slot cleanly
+    applied = coord.record_backoff(10.0)
+    assert applied == pytest.approx(2.0)
+    assert coord.cooldown_remaining() == pytest.approx(2.0)
+    assert coord.record_backoff(0.0) == 0.0
+    assert coord.record_backoff(-1.0) == 0.0
+    assert coord.record_backoff(float("nan")) == 0.0
+    assert coord.acquire() == pytest.approx(2.0)
+
+    for bad_rpm in (0.0, -5.0, float("inf"), True):
+        with pytest.raises(ValueError, match="requests_per_minute"):
+            RateLimitCoordinator(requests_per_minute=bad_rpm)  # type: ignore[arg-type]
+    for bad_cd in (-0.1, float("nan"), False):
+        with pytest.raises(ValueError, match="max_cooldown"):
+            RateLimitCoordinator(max_cooldown=bad_cd)  # type: ignore[arg-type]
+
+    # ExperimentRunner forwards rate_limiter into call_with_retry
+    runner_coord = RateLimitCoordinator(max_cooldown=5.0)
+    attempts = 0
+
+    def _flaky_503(_prompt: Any) -> LLMResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return LLMResponse(
+                error="503 Service Unavailable",
+                metadata={"status_code": 503, "retry_after": 0.02},
+            )
+        return LLMResponse(content="recovered")
+
+    fset = FactorSet([Factor.binary("rule", level_1_content="Be brief.")])
+    tmpl = PromptTemplate.from_factors(fset, data_template="{{ q }}")
+    runner = ExperimentRunner(
+        composer=PromptComposer(tmpl, fset),
+        client=_flaky_503,
+        evaluator=[ExactMatch()],
+        retry_limit=2,
+        retry_base_delay=0.0,
+        rate_limiter=runner_coord,
+    )
+    design = DesignMatrix(
+        plan_id="p_rl",
+        factor_ids=["A"],
+        runs=[RunConfig(run_id=1, factor_levels={"A": 1})],
+    )
+    res = runner.run(
+        design=design, dataset=[{"id": 1, "q": "hi", "target": "recovered"}]
+    )
+    assert attempts == 2
+    assert res.trials[0].raw_response == "recovered"
+    assert res.trials[0].error is None
+
+
+def test_no_duplicate_is_retryable_helpers_outside_core_retry():
+    repo_root = Path(__file__).resolve().parent.parent
+    pkg_root = repo_root / "prompt_prism"
+    allowed = {
+        (pkg_root / "core" / "retry.py").resolve(),
+        (pkg_root / "agent" / "runner.py").resolve(),
+    }
+    offenders: List[str] = []
+    for py_path in sorted(pkg_root.rglob("*.py")):
+        if py_path.resolve() in allowed:
+            continue
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name.startswith(
+                "_is_retryable"
+            ):
+                offenders.append(
+                    f"{py_path.relative_to(repo_root)}:{node.lineno}:{node.name}"
+                )
+    assert offenders == [], f"Found duplicate _is_retryable helpers: {offenders}"

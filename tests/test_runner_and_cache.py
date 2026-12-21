@@ -213,24 +213,45 @@ def test_runner_retry_limit_behavior():
     assert res_hard.trials[0].raw_response == "Recovered"
     assert hard_calls == 2
 
-    # 3. Persistent failure exhausts retries
+    # 3. Persistent transient failure exhausts retries
     fail_calls = 0
 
-    def always_fail_client(p):
+    def always_fail_transient_client(p):
         nonlocal fail_calls
         fail_calls += 1
-        raise ValueError("Permanent failure")
+        raise ConnectionError("Transient outage")
 
     runner_fail = ExperimentRunner(
         composer=composer,
-        client=always_fail_client,
+        client=always_fail_transient_client,
         evaluator=[ExactMatch()],
         retry_limit=2,
+        retry_base_delay=0.0,
     )
     res_fail = runner_fail.run(design=design, dataset=[{"id": 1, "text": "test"}])
     assert len(res_fail.trials) == 1
-    assert res_fail.trials[0].error == "Permanent failure"
+    assert res_fail.trials[0].error == "Transient outage"
     assert fail_calls == 3  # 1 initial + 2 retries
+
+    # 4. Permanent non-retryable ValueError fails fast without retrying
+    perm_calls = 0
+
+    def permanent_value_error_client(p):
+        nonlocal perm_calls
+        perm_calls += 1
+        raise ValueError("Permanent failure")
+
+    runner_perm = ExperimentRunner(
+        composer=composer,
+        client=permanent_value_error_client,
+        evaluator=[ExactMatch()],
+        retry_limit=2,
+        retry_base_delay=0.0,
+    )
+    res_perm = runner_perm.run(design=design, dataset=[{"id": 1, "text": "test"}])
+    assert len(res_perm.trials) == 1
+    assert res_perm.trials[0].error == "Permanent failure"
+    assert perm_calls == 1
 
 
 @pytest.mark.legacy
@@ -1032,3 +1053,200 @@ def test_response_cache_raise_on_error_and_runner_propagation(tmp_path):
     with pytest.raises(sqlite3.OperationalError):
         runner.run(design=design, dataset=[{"id": 1, "q": "hi", "target": "ok"}])
     cache.close()
+
+
+def test_sqlite_kv_cache_degrades_to_working_lru_and_enforces_readonly_query_one(
+    tmp_path,
+):
+    import os
+    import sqlite3
+    import warnings
+
+    from prompt_prism.core.sqlite_kv import SQLiteKVCache
+
+    # 1. Corrupt or unwritable db_path with raise_on_error=False degrades to bounded in-memory LRU
+    corrupt_path = tmp_path / "corrupt_lru.db"
+    corrupt_path.write_bytes(b"not-a-sqlite-database")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        degraded = SQLiteKVCache(
+            db_path=corrupt_path, max_memory_entries=2, raise_on_error=False
+        )
+    assert any(
+        issubclass(w.category, UserWarning) and "in-memory LRU" in str(w.message)
+        for w in caught
+    )
+    degraded.set_json("k1", {"v": 1})
+    degraded.set_json("k2", {"v": 2})
+    assert degraded.get_json("k1") == {"v": 1}  # promotes k1 to MRU
+    degraded.set_json("k3", {"v": 3})  # evicts k2
+    assert degraded.get_json("k2") is None
+    assert degraded.get_json("k1") == {"v": 1}
+    assert degraded.get_json("k3") == {"v": 3}
+    degraded.close()
+    assert degraded.get_json("k1") is None
+    degraded.set_json("k4", {"v": 4})
+    assert degraded.get_json("k4") is None
+
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        ro_dir = tmp_path / "ro_lru_dir"
+        ro_dir.mkdir()
+        os.chmod(ro_dir, 0o555)
+        try:
+            with warnings.catch_warnings(record=True) as caught_ro:
+                warnings.simplefilter("always")
+                ro_cache = SQLiteKVCache(
+                    db_path=ro_dir / "nested" / "cache.db",
+                    max_memory_entries=3,
+                    raise_on_error=False,
+                )
+            assert any(
+                issubclass(w.category, UserWarning)
+                and "in-memory LRU" in str(w.message)
+                for w in caught_ro
+            )
+            ro_cache.set_json("alpha", {"ok": True})
+            assert ro_cache.get_json("alpha") == {"ok": True}
+            ro_cache.close()
+        finally:
+            os.chmod(ro_dir, 0o755)
+
+    # 2. In-memory cache post-close raises ProgrammingError when raise_on_error=True
+    strict_mem = SQLiteKVCache(db_path=None, raise_on_error=True)
+    strict_mem.set_json("a", {"x": 1})
+    assert strict_mem.get_json("a") == {"x": 1}
+    strict_mem.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        strict_mem.get_json("a")
+    with pytest.raises(sqlite3.ProgrammingError):
+        strict_mem.set_json("a", {"x": 2})
+
+    # 3. query_one() rejects non-SELECT or multi-statement SQL with ValueError and runs query_only
+    db_path = tmp_path / "readonly_guard.db"
+    with SQLiteKVCache(db_path=db_path, raise_on_error=True) as kv:
+        kv.set_json("seed", {"n": 42})
+        for bad_sql in (
+            "DELETE FROM kv_cache",
+            "UPDATE kv_cache SET value_json = '{}'",
+            "INSERT INTO kv_cache (cache_key, value_json) VALUES ('x', '{}')",
+            "DROP TABLE kv_cache",
+            "PRAGMA journal_mode=DELETE",
+            "SELECT 1; DELETE FROM kv_cache",
+            "SELECTIVE 1",
+            "",
+        ):
+            with pytest.raises(ValueError, match="SELECT"):
+                kv.query_one(bad_sql)
+
+        row = kv.query_one(
+            "  select value_json FROM kv_cache WHERE cache_key = ?", ("seed",)
+        )
+        assert row is not None and row[0] == '{"n": 42}'
+        # PRAGMA query_only is restored to OFF after query_one so subsequent writes succeed
+        kv.set_json("after_select", {"n": 43})
+        assert kv.get_json("after_select") == {"n": 43}
+
+
+def test_cli_client_loader_layering_and_runner_loader_contract(monkeypatch):
+    import ast
+    import sys
+    import types
+    import warnings
+    from pathlib import Path
+
+    from prompt_prism.cli.client_loader import load_client_from_spec as cli_load
+    from prompt_prism.cli.client_loader import resolve_cli_client as cli_resolve
+    from prompt_prism.runner.client import LiteLLMClient
+    from prompt_prism.runner.loader import load_client_from_spec as runner_load
+    from prompt_prism.runner.loader import resolve_cli_client as runner_resolve
+    from prompt_prism.testgen.loaders import load_client_from_spec as deprecated_load
+    from prompt_prism.testgen.loaders import resolve_cli_client as deprecated_resolve
+
+    # 1. AST check: cli/client_loader.py must NOT import testgen anywhere
+    repo_root = Path(__file__).resolve().parent.parent
+    cli_loader_path = repo_root / "prompt_prism" / "cli" / "client_loader.py"
+    tree = ast.parse(
+        cli_loader_path.read_text(encoding="utf-8"), filename=str(cli_loader_path)
+    )
+    imported_modules = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.append(node.module)
+    assert not any(
+        "testgen" in mod for mod in imported_modules
+    ), f"Layering inversion found in cli/client_loader.py: {imported_modules}"
+    assert any("runner.loader" in mod for mod in imported_modules)
+
+    # 2. Single canonical resolve_cli_client(..., temperature=0.2) path
+    fake_litellm = types.SimpleNamespace(
+        completion=lambda **kw: {"choices": [{"message": {"content": "ok"}}]}
+    )
+    monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+
+    c_runner = runner_resolve(model="gpt-4o-mini", temperature=0.2)
+    c_cli = cli_resolve(model="gpt-4o-mini", temperature=0.2)
+    assert isinstance(
+        c_runner, LiteLLMClient
+    ) and c_runner.temperature == pytest.approx(0.2)
+    assert isinstance(c_cli, LiteLLMClient) and c_cli.temperature == pytest.approx(0.2)
+
+    for bad_temp in (-0.1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="temperature"):
+            runner_resolve(model="gpt-4o-mini", temperature=bad_temp)  # type: ignore[arg-type]
+
+    # 3. testgen.loaders shims emit DeprecationWarning and delegate cleanly
+    with warnings.catch_warnings(record=True) as w_resolve:
+        warnings.simplefilter("always")
+        c_dep = deprecated_resolve(model="gpt-4o-mini", temperature=0.3)
+    assert isinstance(c_dep, LiteLLMClient) and c_dep.temperature == pytest.approx(0.3)
+    assert any(issubclass(w.category, DeprecationWarning) for w in w_resolve)
+
+    with warnings.catch_warnings(record=True) as w_load:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="module.path:callable"):
+            deprecated_load("missing_colon")
+    assert any(issubclass(w.category, DeprecationWarning) for w in w_load)
+    with pytest.raises(ValueError, match="module.path:callable"):
+        runner_load("missing_colon")
+    with pytest.raises(ValueError, match="module.path:callable"):
+        cli_load("missing_colon")
+
+
+def test_factor_position_none_default_and_required_data_variables_skips_literal():
+    f1 = Factor.binary("first", level_1_content="Rule 1")
+    f2 = Factor.binary("second", level_1_content="Rule 2")
+    f3 = Factor.demo("demo_1", user_content="u", assistant_content="a")
+    f_explicit = Factor.binary("pinned", level_1_content="Pinned", position=0)
+
+    assert f1.position is None
+    assert f2.position is None
+    assert f3.position is None
+    assert f_explicit.position == 0
+
+    tmpl = PromptTemplate.from_factors(
+        [f1, f2],
+        system_prompt="System header with literal $100 and {{ json_literal }}",
+        data_template="Query: {{ user_query }}",
+    )
+    assert [(s.id, s.position) for s in tmpl.sections] == [
+        ("system_static", 0),
+        ("first", 1),
+        ("second", 2),
+        ("data_payload", 3),
+    ]
+
+    # Literal sections (interpolate=False) must NOT produce false-positive required vars
+    tmpl.add_section(
+        id="literal_pricing",
+        content="Price is $100 or $USD_AMOUNT; return {{ json_example }}",
+        interpolate=False,
+    )
+    assert tmpl.required_data_variables([f1, f2]) == {"user_query"}
+    assert tmpl.required_data_variables([f1, f2], include_literal=True) == {
+        "user_query",
+        "json_literal",
+        "json_example",
+    }

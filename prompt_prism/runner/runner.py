@@ -18,7 +18,7 @@ from jinja2.sandbox import SecurityError
 
 from ..core.llm import CallableLLM, LLMClient, LLMResponse
 from ..core.models import DesignMatrix, ExperimentResults, RunConfig, Trial
-from ..core.retry import PERMANENT_HTTP_STATUS_CODES, call_with_retry
+from ..core.retry import RateLimitCoordinator, call_with_retry, is_retryable_response
 from ..evaluation.evaluator import Evaluator
 from ..evaluation.metrics import Metric
 from ..template.composer import PromptComposer
@@ -30,7 +30,7 @@ DEFAULT_PASSTHROUGH_COLS: Tuple[str, ...] = ("env_id", "group_id", "kind", "spli
 class _FatalEvaluationError(Exception):
     """Internal wrapper propagating exceptions raised under Evaluator(on_error='raise')."""
 
-    def __init__(self, original: Exception):
+    def __init__(self, original: Exception) -> None:
         super().__init__(str(original))
         self.original = original
 
@@ -41,16 +41,6 @@ def _trial_sort_key(trial: Trial) -> Tuple[int, int, Any]:
     if isinstance(sid, int) and not isinstance(sid, bool):
         return (trial.run_id, 0, sid)
     return (trial.run_id, 1, str(sid))
-
-
-def _is_retryable_response(response: LLMResponse) -> bool:
-    """Return True when an LLMResponse indicates a retryable transient failure."""
-    if not response.error:
-        return False
-    status_code = response.metadata.get("status_code")
-    if isinstance(status_code, int) and status_code in PERMANENT_HTTP_STATUS_CODES:
-        return False
-    return True
 
 
 class ExperimentRunner:
@@ -72,8 +62,9 @@ class ExperimentRunner:
         retry_base_delay: float = 0.1,
         retry_max_delay: float = 60.0,
         retry_jitter: bool = True,
+        rate_limiter: Optional[RateLimitCoordinator] = None,
         passthrough_cols: Optional[Sequence[str]] = None,
-    ):
+    ) -> None:
         """
         Initialize ExperimentRunner.
 
@@ -105,6 +96,7 @@ class ExperimentRunner:
         self.retry_base_delay = max(0.0, float(retry_base_delay))
         self.retry_max_delay = max(0.0, float(retry_max_delay))
         self.retry_jitter = bool(retry_jitter)
+        self.rate_limiter: Optional[RateLimitCoordinator] = rate_limiter
         self.passthrough_cols: Tuple[str, ...] = tuple(
             dict.fromkeys((*DEFAULT_PASSTHROUGH_COLS, *(passthrough_cols or ())))
         )
@@ -304,7 +296,8 @@ class ExperimentRunner:
                         base_delay=self.retry_base_delay,
                         max_delay=self.retry_max_delay,
                         jitter=self.retry_jitter,
-                        retry_if_result=_is_retryable_response,
+                        retry_if_result=is_retryable_response,
+                        rate_limiter=self.rate_limiter,
                     )
                 except (PermissionError, ImportError):
                     raise
