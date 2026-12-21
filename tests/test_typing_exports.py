@@ -121,19 +121,13 @@ def test_mypy_and_bandit_configuration_present_in_pyproject():
     mypy_cfg = pyproject["tool"]["mypy"]
     assert mypy_cfg["python_version"] == "3.11"
     assert mypy_cfg["files"] == ["prompt_prism"]
+    assert mypy_cfg["strict"] is True
+    assert mypy_cfg["disallow_untyped_defs"] is True
+    assert mypy_cfg["warn_return_any"] is True
     assert mypy_cfg["warn_unused_ignores"] is True
     assert mypy_cfg["warn_redundant_casts"] is True
     assert mypy_cfg["no_implicit_optional"] is True
-    assert mypy_cfg["check_untyped_defs"] is True
-
-    overrides = mypy_cfg["overrides"]
-    strict_override = next(
-        ov
-        for ov in overrides
-        if set(ov.get("module", [])) == {"prompt_prism.agent.*", "prompt_prism.core.*"}
-    )
-    assert strict_override["strict"] is True
-    assert strict_override["disallow_untyped_defs"] is True
+    assert "overrides" not in mypy_cfg
 
     bandit_cfg = pyproject["tool"]["bandit"]
     assert bandit_cfg["targets"] == ["prompt_prism"]

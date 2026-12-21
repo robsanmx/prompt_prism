@@ -1,5 +1,5 @@
 """
-prompt_prism 2.3.0: Agent Context-Rot Auditing, Calibrated Prompt Diagnostics,
+prompt_prism 3.0.0: Agent Context-Rot Auditing, Calibrated Prompt Diagnostics,
 Coverage-Aware Safe Token Pruning, Frozen Test Set Generation, and Fail-Closed
 Operating-Envelope Stability Certification.
 

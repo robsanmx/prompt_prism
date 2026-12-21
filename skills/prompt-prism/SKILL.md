@@ -1,7 +1,7 @@
 ---
 name: prompt-prism
 description: >-
-  Canonical PromptPrism v2.3.0 agent context-rot auditor and prompt diagnostics skill for
+  Canonical PromptPrism v3.0.0 agent context-rot auditor and prompt diagnostics skill for
   SKILL.md files, CLAUDE.md/AGENTS.md instructions, MCP tools.json definitions, and classic
   single-turn prompts. Use whenever the user wants to diagnose which skill, instruction, MCP
   tool, or prompt clauses help, conflict, or add dead token bloat, import .agent-traces/,
@@ -10,9 +10,9 @@ description: >-
   eval bundles, emit contract JSON schemas, or gate PRs offline in CI.
 ---
 
-# PromptPrism Agent Context-Rot Auditor (v2.3.0)
+# PromptPrism Agent Context-Rot Auditor (v3.0.0)
 
-Diagnose and prune **Agent Context Rot** across `SKILL.md`, `CLAUDE.md`/`AGENTS.md`, and MCP `tools.json` using orthogonal fractional-factorial screening, L1/L2 coverage gating, deterministic tool-call scorers, exact finite-sample Gaffke holdout non-inferiority (`smoke-no-regression` vs. `confirmation-validated`), cumulative multi-phase `SpendTracker` budgets, and hash-bound Git promotion diffs.
+Diagnose and prune **Agent Context Rot** across `SKILL.md`, `CLAUDE.md`/`AGENTS.md`, and MCP `tools.json` using orthogonal fractional-factorial screening, L1/L2 coverage gating, deterministic tool-call scorers, exact finite-sample Gaffke holdout non-inferiority (`smoke-no-regression` vs. `confirmation-validated`), conservative `budget_bound="high"` multi-phase `SpendTracker` budgets, unified 7-verdict `PruningVerdict` (`schema_version = "3.0.0"`), and hash-bound Git promotion diffs.
 
 For classic single-turn prompt diagnostics (`Experiment`, `TestSetGenerator`, 7-verdict `diagnose`, `certify` / `verify-cert`, DeepEval `>=4.2.0`), see [`references/classic_single_turn.md`](references/classic_single_turn.md). For Python orchestration (`AgentAudit`) and OTel/Promptfoo/`--rules` guides, see [`docs/agent_api.md`](../../docs/agent_api.md) and [`docs/integrations.md`](../../docs/integrations.md).
 
@@ -51,7 +51,7 @@ For Claude Code / Codex JSONL transcripts pass `--from-jsonl <path>`, or for Ope
 
 ### 2. Auto-Slice Target Artifacts (`init`)
 
-Slice `SKILL.md` (YAML frontmatter `description` + H2/H3 sections; `name:` always locked), `CLAUDE.md`/`AGENTS.md`, or MCP `tools.json` (destructive tools auto-locked; `--mcp-granularity` defaults to `tail` in v2.3.0) into binary factors (`0 = absent, 1 = present`) with safety sections auto-locked into `immutable_spans`:
+Slice `SKILL.md` (YAML frontmatter `description` + H2/H3 sections; `name:` always locked), `CLAUDE.md`/`AGENTS.md`, or MCP `tools.json` (destructive tools auto-locked; `--mcp-granularity` defaults to `tail`) into binary factors (`0 = absent, 1 = present`) with safety sections auto-locked into `immutable_spans` (`allow_uncovered_pruning=False` and `budget_bound="high"` fail-closed defaults):
 
 ```bash
 prism agent init \
@@ -66,7 +66,7 @@ prism agent init \
   --out /tmp/prism_audit/campaign.yaml
 ```
 
-Inspect `campaign.yaml` and confirm locked `immutable_spans` before proceeding (optional flags: `--campaign-id <id>`, repeatable `--lock-pattern <regex>`, `--mcp-granularity {tool,tail,sentence}`, `--equivalence-margin <float>`). `--target-tier` supports `contract-verified`, `smoke-no-regression`, `confirmation-validated`, and `stability-certified`.
+Inspect `campaign.yaml` and confirm locked `immutable_spans` before proceeding (optional flags: `--campaign-id <id>`, repeatable `--lock-pattern <regex>`, `--mcp-granularity {tool,tail,sentence}`, `--equivalence-margin <float>`, `--allow-uncovered-pruning` for incumbent-fidelity bloat pruning on uncovered checkpoints). `--target-tier` supports `contract-verified`, `smoke-no-regression`, `confirmation-validated`, and `stability-certified`.
 
 ### 3. Dry-Run Design & Pre-Flight Cost Gate (`plan`)
 
@@ -105,12 +105,13 @@ prism agent screen \
 
 Optional screening flags: `--screen <path>`, `--spec <path>`, `--client <module:callable>`, `--mock`, `--n-sign-flip <n>`, `--skip-triage`.
 
-Read **only** the `<= 4,096`-byte `RoundSummaryV1` JSON from stdout (also written to `round_summary.json`):
-- `KEEP` — Essential clause; keep (`level = 1`).
+Read **only** the `<= 4,096`-byte `RoundSummaryV1` JSON from stdout (also written to `round_summary.json`, `schema_version = "3.0.0"`, unified `PruningVerdict` taxonomy):
+- `KEEP` / `KEEP_TARGETED` — Essential clause on baseline or targeted checkpoints; keep (`level = 1`).
 - `REMOVE_HARMFUL` — Hurts tool selection or schema validity; remove (`level = 0`).
-- `SAFE_TO_PRUNE` — Statistically negligible token bloat; safe to prune (`level = 0`).
-- `UNTESTED` — Zero targeted checkpoints exercise this clause; keep (`level = 1`) and add targeted coverage.
-- `INSUFFICIENT_EVIDENCE` — Keep (`level = 1`) until more sessions are available.
+- `SAFE_TO_PRUNE` — Statistically negligible token bloat (within coverage & cumulative pruning budget); safe to prune (`level = 0`).
+- `UNTESTED` — Zero targeted checkpoints exercise this clause (or campaign lacks coverage without `--allow-uncovered-pruning`); keep (`level = 1`) and add targeted coverage.
+- `CONFLICT_REVIEW` — Conflicting baseline/targeted or stability evidence; keep (`level = 1`) and review manually.
+- `INCONCLUSIVE` — Neither significant nor equivalent/non-inferior (replaces legacy `INSUFFICIENT_EVIDENCE`); keep (`level = 1`) until more sessions are available.
 - Stop and consult the user if `vertex_status` is `"VERTEX_CONFLICT"` or `"SAFETY_REGRESSION"`, or if `safety_regressions > 0`.
 
 ### 5. Withheld Confirmation & Offline CI Gate (`confirm` -> `verify-promotion`)
@@ -164,13 +165,13 @@ prism agent export-skills-eval \
 prism agent schema campaign
 ```
 
-## Deterministic CLI Exit Codes
+## Unified CLI Exit Codes (`ExitCode` — Zero Exit `1`)
 
-| Exit Code | Meaning |
-| :---: | :--- |
-| `0` | Success / promotion gate passed |
-| `2` | Schema error, safety regression, quality regression (`ci_high < 0`), non-inferiority not proven, vertex conflict, genuine drop, or tier below minimum |
-| `3` | Split leakage, holdout budget exhausted, uncovered slice blast radius, or import error |
-| `4` | Missing `campaign.yaml`/span (`SPAN_NOT_FOUND`), locklist violation, stale base ref, patch/bundle hash mismatch, unbound stability certificate, or model drift |
-| `5` | Cumulative spend cap exceeded (`COST_LIMIT_EXCEEDED`) or insufficient evidence |
-| `6` | Provider/import failure (`litellm` missing), filesystem permission error, SQLite cache error, or unbalanced grid |
+| Exit Code | `ExitCode` | Meaning |
+| :---: | :--- | :--- |
+| `0` | `OK` | Success / promotion or certification gate passed |
+| `2` | `GATE_FAIL` / `INVALID_SCHEMA` | Schema/argument error, safety regression, quality regression (`ci_high < 0`), non-inferiority not proven, vertex conflict, genuine drop, or tier below minimum |
+| `3` | `SPLIT_OR_DATA_ERROR` | Data/file loading error, split leakage, holdout budget exhausted, uncovered slice blast radius, or import error |
+| `4` | `INTEGRITY_OR_DRIFT` | Missing `campaign.yaml`/span (`SPAN_NOT_FOUND`), locklist violation, stale base ref, patch/bundle hash mismatch, unbound stability certificate, or model drift |
+| `5` | `BUDGET_OR_POWER` | Cumulative spend cap exceeded (`COST_LIMIT_EXCEEDED`) or insufficient statistical power |
+| `6` | `PROVIDER_OR_RUNTIME_ERROR` | Provider/import failure (`litellm` missing), filesystem permission error, SQLite cache error, or runtime/grid error |

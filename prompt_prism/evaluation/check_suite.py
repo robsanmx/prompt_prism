@@ -607,7 +607,10 @@ class CheckSuiteMetric(Metric):
         if hasattr(dataset, "to_dataset") and callable(dataset.to_dataset):
             items: Sequence[Dict[str, Any]] = dataset.to_dataset()
         elif isinstance(dataset, pd.DataFrame):
-            items = dataset.to_dict(orient="records")
+            items = [
+                {str(k): v for k, v in rec.items()}
+                for rec in dataset.to_dict(orient="records")
+            ]
         else:
             items = list(dataset)
 

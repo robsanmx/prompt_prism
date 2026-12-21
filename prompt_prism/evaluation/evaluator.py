@@ -209,7 +209,7 @@ class Evaluator:
         for _, row in out.iterrows():
             pred = row.get(pred_col)
             target = row.get(target_col)
-            row_dict = row.to_dict()
+            row_dict: Dict[str, Any] = {str(k): v for k, v in row.to_dict().items()}
             scores = self.evaluate(prediction=pred, target=target, input_data=row_dict)
             results.append(scores)
 

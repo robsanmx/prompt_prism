@@ -83,17 +83,52 @@ from prompt_prism.runner.loader import load_client_from_spec, resolve_cli_client
 
 ---
 
-## 3. Upcoming in v3.0.0 (Next Stages)
+## 3. Fail-Closed Statistical & Budget Defaults (Breaking in v3.0.0)
 
-In addition to Gen-1 legacy retirement above, the full v3.0.0 release will finalize two additional breaking contract upgrades (previewed via warnings in v2.3.0):
+v3.0.0 flips six previously permissive defaults to fail closed (each was previewed with deprecation warnings in v2.3.0):
 
-1. **Fail-Closed Statistical & Budget Defaults:**
-   - `bounded_unit_interval` will default to `False` (requiring explicit `bounded_unit_interval=True` or `Metric.bounded_unit_interval = True` instead of auto-inferring `[0, 1]` bounds from observed sample ranges).
-   - `overlap_policy` in `run_calibrated_attribution_audit()` will default to `"error"` (requiring explicit `baseline_sample_ids` or `overlap_policy="exclude_targeted"` whenever `F` and `T` overlap).
-   - `strict_orthogonality` will default to `True` (explicit `strict_orthogonality=False` required for non-orthogonal observational design matrices).
-   - `max_cumulative_pruning_loss` will default to `equivalence_margin` (enforcing joint cumulative pruning budget protection automatically).
-   - `SpendTracker` / pre-flight budget gating will default to `budget_bound="high"` (conservative upper cost bound).
-   - `f_helps + FRAGILE` will escalate symmetrically to `CONFLICT_REVIEW`, and `CampaignSpecV1.allow_uncovered_pruning` will default to `False`.
-2. **Unified 7-Verdict Taxonomy, Exit Codes, `--json`, and `schema_version = "3.0.0"`:**
-   - Classic `PRUNING_VERDICTS` and agent `FactorDecision` will unify onto one 7-verdict vocabulary (`KEEP`, `KEEP_TARGETED`, `REMOVE_HARMFUL`, `SAFE_TO_PRUNE`, `UNTESTED`, `CONFLICT_REVIEW`, `INCONCLUSIVE`) with v1 reader compatibility and `schema_version = "3.0.0"`.
-   - All CLI subcommands (`diagnose`, `certify`, `verify-cert`, `agent *`) will share one `ExitCode` contract (`0, 2, 3, 4, 5, 6`) and consistent `--json` stdout output.
+| Parameter / Behavior | v2.x Default | **v3.0.0 Default** | How to Opt Out / Migrate |
+| :--- | :--- | :--- | :--- |
+| `bounded_unit_interval` (`run_calibrated_attribution_audit`, `evaluate_simultaneous_perturbation_certificate`, `diagnose`, `certify`) | `None` (auto-inferred from observed `[0, 1]` sample range) | **`False`** (explicit opt-in; `Experiment.diagnose()` reads `Metric.bounded_unit_interval` on built-in metrics and defaults custom metrics to `False`) | Pass `bounded_unit_interval=True` in Python, set `bounded_unit_interval = True` on custom `Metric` subclasses, or pass `--bounded-unit-interval` to `prompt-prism diagnose` / `certify`. |
+| `overlap_policy` (`run_calibrated_attribution_audit`, `Experiment.diagnose`, `diagnose`) | `"warn"` | **`"error"`** (raises `ValueError` whenever baseline `F` and targeted `T` sample sets overlap) | Provide disjoint `baseline_sample_ids`, pass `overlap_policy="exclude_targeted"` / `--overlap-policy exclude_targeted`, or pass `--overlap-policy warn`. |
+| `strict_orthogonality` (`run_calibrated_attribution_audit`, `Experiment.diagnose`) | `False` | **`True`** (rejects non-orthogonal design matrices with off-diagonal Gram correlation) | Pass `strict_orthogonality=False` explicitly for observational or imbalanced post-hoc grids. |
+| `max_cumulative_pruning_loss` (`run_calibrated_attribution_audit`, `Experiment.diagnose`) | `None` (unbounded) | **`"auto"`** (resolves to `equivalence_margin`, enforcing joint greedy cumulative pruning loss protection) | Pass `max_cumulative_pruning_loss=None` to disable cumulative pruning budget capping, or pass an explicit float ceiling. |
+| `f_helps` / `t_helps` + `FRAGILE` stability verdict | Warning only (`KEEP` / `KEEP_TARGETED`) | **`CONFLICT_REVIEW`** (symmetric with `f_hurts` + `STABILIZING`) | Inspect `audit.factors[*].stability_drop_delta` and `audit.warnings`; clauses that help clean accuracy but degrade under perturbation are held for manual review. |
+| `CampaignSpecV1.budget_bound` | `"mid"` | **`"high"`** (conservative upper-bound USD pre-flight spend gating) | Set `budget_bound: "mid"` in `campaign.yaml` or `CampaignSpecV1(..., budget_bound="mid")` if mid-estimate gating is desired. |
+| `CampaignSpecV1.allow_uncovered_pruning` | `True` (implicit) | **`False`** (uncovered campaigns downgrade `SAFE_TO_PRUNE` -> `UNTESTED`) | Add targeted `surface_tags` / `target_tags` coverage, or pass `--allow-uncovered-pruning` to `prompt-prism agent init` (or `allow_uncovered_pruning=True` in Python) for incumbent-fidelity bloat pruning. |
+
+---
+
+## 4. Unified 7-Verdict Taxonomy & `schema_version = "3.0.0"`
+
+Classic single-turn diagnostics (`PRUNING_VERDICTS`) and agent context-rot screening (`FactorDecision`) now share a single canonical enum: `prompt_prism.core.verdicts.PruningVerdict` (re-exported from `prompt_prism`, `prompt_prism.core`, `prompt_prism.analysis`, and aliased as `prompt_prism.agent.FactorDecision is PruningVerdict`).
+
+| Verdict (`PruningVerdict`) | Action | Meaning Across Classic & Agent Audits |
+| :--- | :--- | :--- |
+| `KEEP` | Keep (`1`) | Statistically helpful on baseline (`F`) or clean-neutral & `STABILIZING` under perturbations. |
+| `KEEP_TARGETED` | Keep (`1`) | Baseline neutral, but statistically helpful on targeted (`T`) checkpoints (`n_T >= min_targeted_items`). |
+| `REMOVE_HARMFUL` | Prune (`0`) | Statistically harmful on baseline (with passing targeted NI & non-`STABILIZING`) or harmful on targeted checkpoints. |
+| `SAFE_TO_PRUNE` | Prune (`0`) | Baseline TOST equivalent within `equivalence_margin`, passing targeted NI (when covered), not `STABILIZING`, and within cumulative pruning budget. |
+| `UNTESTED` | Keep (`1`) | Zero targeted checkpoints exercise the clause (or campaign lacks coverage with `allow_uncovered_pruning=False`). |
+| `CONFLICT_REVIEW` | Keep (`1`) | Conflicting baseline/targeted or clean/perturbation evidence (including `f_helps`/`t_helps` + `FRAGILE` and `f_hurts` + `STABILIZING`). |
+| `INCONCLUSIVE` | Keep (`1`) | Neither statistically significant nor equivalent/non-inferior (replaces legacy `"INSUFFICIENT_EVIDENCE"` and `"INCONCLUSIVE_NEED_MORE_ITEMS"`). |
+
+- **v1/v2 Reader Compatibility Shim:** Historical `v1` / `v2` JSON artifacts containing `"INSUFFICIENT_EVIDENCE"` or `"INCONCLUSIVE_NEED_MORE_ITEMS"` are automatically normalized to `PruningVerdict.INCONCLUSIVE` via `normalize_verdict()` and Pydantic field validators when loading `CalibratedAttributionAudit`, `RoundSummaryV1`, and `VerdictV1`.
+- **Schema & Certification Versions:** Newly emitted `CalibratedAttributionAudit`, `RoundSummaryV1`, and `VerdictV1` objects stamp `schema_version = "3.0.0"`. Stability certification emits `CERTIFICATION_ALGORITHM_VERSION = "promptprism_cert_v3.0.0"`.
+
+---
+
+## 5. Unified CLI Exit Codes (`ExitCode`) & Universal `--json`
+
+v3.0.0 eliminates legacy exit code `1` across every `prompt-prism` / `prism` subcommand (`list-designs`, `design`, `alias`, `list-metrics`, `diagnose`, `certify`, `verify-cert`, `tests *`, and `agent *`) and standardizes on `prompt_prism.core.exit_codes.ExitCode`:
+
+| Exit Code | `ExitCode` Constant(s) | Meaning |
+| :---: | :--- | :--- |
+| `0` | `OK` | Command or CI promotion/certification gate passed. |
+| `2` | `GATE_FAIL`, `INVALID_SCHEMA` | Statistical, safety, threshold (`verify-cert` `FAIL` / `--max-epsilon`), or schema/CLI argument failure. |
+| `3` | `SPLIT_OR_DATA_ERROR` (`SPLIT_OR_HOLDOUT_ERROR`) | Data/file loading, pairing, split leakage, holdout lease exhaustion, or import error. |
+| `4` | `INTEGRITY_OR_DRIFT` (`INTEGRITY_OR_DRIFT_ERROR`) | Envelope, digest/SHA-256, locklist, missing `campaign.yaml`/span, git base-ref, or model-version drift mismatch. |
+| `5` | `BUDGET_OR_POWER` (`BUDGET_OR_POWER_BLOCKED`, `COST_OR_POWER_ERROR`) | Cumulative spend cap exceeded (`COST_LIMIT_EXCEEDED`) or insufficient statistical power. |
+| `6` | `PROVIDER_OR_RUNTIME_ERROR` (`PROVIDER_OR_CACHE_ERROR`) | LLM provider/optional-extra import failure, SQLite cache error, OS I/O error, or runtime error. |
+
+- **Universal `--json` Output:** All classic and testgen subcommands (`list-designs`, `design`, `alias`, `list-metrics`, `diagnose`, `certify`, `verify-cert`, `tests generate|stats|freeze|review export|review import`) now accept `--json`, emitting strictly parseable JSON to `stdout` and routing diagnostic messages/errors to `stderr` (matching `prompt-prism agent *`).

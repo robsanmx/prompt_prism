@@ -199,8 +199,12 @@ class ExperimentRunner:
         Execute all experimental runs across all dataset samples.
         """
         # Normalize dataset to list of dicts
+        data_items: List[Dict[str, Any]]
         if isinstance(dataset, pd.DataFrame):
-            data_items = dataset.to_dict(orient="records")
+            data_items = [
+                {str(k): v for k, v in rec.items()}
+                for rec in dataset.to_dict(orient="records")
+            ]
         else:
             data_items = list(dataset)
 

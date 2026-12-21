@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "prompt-prism"
-version = "2.3.0"
+version = "3.0.0"
 description = "Prompt diagnostics, clause attribution, safe prompt pruning, and agent context-rot auditing (SKILL.md, CLAUDE.md, MCP tools) for LLMs."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -52,6 +52,7 @@ dev = [
     "mypy>=1.10.0",
     "types-PyYAML>=6.0",
     "types-jsonschema>=4.0",
+    "pandas-stubs>=2.0.0",
     "bandit[toml]>=1.7.8",
     "pip-audit>=2.7.0",
 ]
@@ -117,20 +118,20 @@ markers = [
     "live_provider: live paid LLM provider smoke tests (excluded from offline CI)",
 ]
 
+[tool.coverage.run]
+branch = true
+source = ["prompt_prism"]
+
 [tool.mypy]
 python_version = "3.11"
 files = ["prompt_prism"]
-warn_unused_ignores = true
-warn_redundant_casts = true
-warn_return_any = false
-no_implicit_optional = true
-check_untyped_defs = true
-ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = ["prompt_prism.agent.*", "prompt_prism.core.*"]
 strict = true
 disallow_untyped_defs = true
+warn_return_any = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+ignore_missing_imports = true
 
 [tool.bandit]
 targets = ["prompt_prism"]

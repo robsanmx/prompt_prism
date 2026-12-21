@@ -97,13 +97,13 @@ def build_perturbation_drop_frame(
     )
     ref_agg = (
         df_env_scope.loc[scope_ref_mask]
-        .groupby(key_cols, as_index=False)[target_col]
+        .groupby(key_cols, as_index=False)[[target_col]]
         .mean()
         .rename(columns={target_col: "_ref_score"})
     )
     pert_agg = (
         df_env_scope.loc[scope_pert_mask]
-        .groupby(key_cols + ["_prism_env_id"], as_index=False)[target_col]
+        .groupby(key_cols + ["_prism_env_id"], as_index=False)[[target_col]]
         .mean()
         .rename(columns={target_col: "_pert_score"})
     )

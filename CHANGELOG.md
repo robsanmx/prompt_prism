@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.0.0] - 2026-12-21
+
+### Breaking Changes — Gen-1 Legacy Retirement
+- **Retired Gen-1 Pooled-RCBD ANOVA & Reporting Stack (`P3-01`):** Removed `prompt_prism/analysis/{anova,effects,optimizer}.py`, `prompt_prism/reporting/`, `prompt-prism analyze` / `prism analyze`, `Experiment.{analyze,get_optimal_prompt_template,selection_report,experimental_select_two_stage}`, `ExperimentalTwoStageSelector`, `PromptSelectionReport`, `build_selection_report_from_recommendation`, `PROMOTED_TO_DEFAULT_PUBLIC_API`, `REAL_V4_REGISTERED_VERDICT`, and `plot_interaction_effects()`.
+- **Removed Legacy Packaging, Shims & Unused Args:** Removed the `[legacy]` (`statsmodels`) extra and `@pytest.mark.legacy` marker (`statsmodels` lives strictly under `[research]` for Paper-1 archival scripts), deleted deprecated `.agents/skills/prompt_prism/`, removed deprecated client-loader shims from `prompt_prism/testgen/loaders.py` (use `prompt_prism.runner.loader`), and removed dead legacy kwargs (`factor_effects`, `base_quality`, `noise_std`) from `MockLLM`. Archived v1 draft articles and `napkin_math_demo.py` under `docs/archive/v1/`.
+
+### Breaking Changes — Fail-Closed Statistical & Budget Defaults
+- **Explicit Boundedness & Overlap Safety (`P3-02`):** Flipped `bounded_unit_interval` default from `None` (auto-inferred) to `False` across `run_calibrated_attribution_audit()`, `evaluate_simultaneous_perturbation_certificate()`, `Experiment.diagnose()` (resolves `Metric.bounded_unit_interval` on built-in metrics, defaults unannotated custom metrics to `False`), and CLI `diagnose` / `certify` (explicit `--bounded-unit-interval` flag added). Flipped `overlap_policy` default from `"warn"` to `"error"` (`--overlap-policy` CLI flag added).
+- **Strict Orthogonality, Cumulative Pruning Budget & Symmetric Stability Conflicts (`P3-02`):** Flipped `strict_orthogonality` default to `True`, defaulted `max_cumulative_pruning_loss="auto"` (resolving to `equivalence_margin`; pass `None` to opt out), and escalated `f_helps`/`t_helps` + `FRAGILE` symmetrically to `CONFLICT_REVIEW` (matching `f_hurts` + `STABILIZING`).
+- **Fail-Closed Agent Budgets & Coverage (`P3-02`):** Flipped `CampaignSpecV1.budget_bound` default from `"mid"` to `"high"` and `CampaignSpecV1.allow_uncovered_pruning` default to `False` (blocking `SAFE_TO_PRUNE -> UNTESTED` on uncovered campaigns unless `--allow-uncovered-pruning` / `allow_uncovered_pruning=True` is explicitly set; default values are omitted from `spec_sha256()` for bit-exact v2.2 benchmark digest parity).
+
+### Breaking Changes — Unified v3.0.0 Contracts & CLI
+- **Unified 7-Verdict Taxonomy (`prompt_prism/core/verdicts.py`, `P3-03`):** Consolidated classic `PRUNING_VERDICTS` and agent `FactorDecision` onto a single `PruningVerdict(StrEnum)` (`KEEP`, `KEEP_TARGETED`, `REMOVE_HARMFUL`, `SAFE_TO_PRUNE`, `UNTESTED`, `CONFLICT_REVIEW`, `INCONCLUSIVE`), with `agent.models.FactorDecision is PruningVerdict` and `normalize_verdict()` + Pydantic v1/v2 reader shims normalizing historical `"INSUFFICIENT_EVIDENCE"` and `"INCONCLUSIVE_NEED_MORE_ITEMS"` artifacts to `INCONCLUSIVE`.
+- **Unified `ExitCode` & Universal `--json` (`prompt_prism/core/exit_codes.py`, `prompt_prism/cli/`, `P3-03`):** Eliminated legacy exit code `1` across the entire CLI in favor of one canonical `ExitCode` contract (`0=OK`, `2=GATE_FAIL/INVALID_SCHEMA`, `3=SPLIT_OR_DATA_ERROR`, `4=INTEGRITY_OR_DRIFT`, `5=BUDGET_OR_POWER`, `6=PROVIDER_OR_RUNTIME_ERROR`) and added consistent `--json` stdout output across all CLI subcommands (`list-designs`, `design`, `alias`, `list-metrics`, `diagnose`, `certify`, `verify-cert`, `tests *`, `agent *`).
+- **Schema & Algorithm Version Bump (`P3-03`):** Stamped `schema_version = "3.0.0"` on newly emitted `CalibratedAttributionAudit`, `RoundSummaryV1`, and `VerdictV1` artifacts (retaining backward-compatible loading of v1/v2 artifacts) and bumped stability certification to `CERTIFICATION_ALGORITHM_VERSION = "promptprism_cert_v3.0.0"`.
+
+### Added & Changed — Architecture, Strict Typing & QA Milestones
+- **Focused Module Decomposition & Dual-Facade ADR (`P3-04`):** Decomposed `cli/cmd_agent.py` into `prompt_prism/cli/agent/{__init__,common,init_plan,screen_confirm,verify,import_export}.py` behind a thin facade and `analysis/diagnostics.py` into `prompt_prism/analysis/{contrasts,equivalence,coverage_gate,_stability,diagnostics}.py` (all modules `<= 650` LOC). Published [`docs/adr/0001-dual-facade-over-shared-core.md`](docs/adr/0001-dual-facade-over-shared-core.md) and locked strict acyclic subpackage layering via stdlib AST tests (`tests/test_architecture_invariants.py`).
+- **Repo-Wide `mypy --strict` & `>= 90%` Branch Coverage (`P3-05`):** Added `pandas-stubs>=2.0.0` to `[dev]`, removed per-module `[tool.mypy.overrides]`, promoted `mypy --strict` (`disallow_untyped_defs`, `warn_return_any`, `warn_unused_ignores`, `warn_redundant_casts`, `no_implicit_optional`) across 100% of `prompt_prism/` (zero errors + downstream consumer `mypy --strict` CI check), and enabled `branch = true` coverage under `[tool.coverage.run]` with `--cov-branch --cov-fail-under=90` enforced in CI.
+- **Manual Pre-Release 3-Provider Live Smoke Workflow (`P3-05`):** Added quarantined manual `workflow_dispatch`-only `.github/workflows/live-providers.yml` and `tests/test_live_provider_smoke.py` validating OpenAI, Anthropic, and Gemini under a hard `$0.05` total spend cap with fail-loud HTTP 401/403 authentication checks.
+- **Release & Documentation Sync:** Bumped package, plugin, and marketplace manifests to `3.0.0`; finalized [`docs/migration_v2_to_v3.md`](docs/migration_v2_to_v3.md) and synchronized `README.md`, `skills/prompt-prism/SKILL.md`, and `skills/prompt-prism/references/classic_single_turn.md`.
+
+---
+
 ## [2.3.0] - 2026-12-21
 
 ### Added

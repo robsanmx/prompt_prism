@@ -180,6 +180,7 @@ def test_core_dependencies_and_optional_extras():
         "mypy",
         "types-pyyaml",
         "types-jsonschema",
+        "pandas-stubs",
         "bandit",
         "pip-audit",
     ):
@@ -224,6 +225,10 @@ def test_pytest_config_preserved_without_pytest_ini():
         "live_provider",
     }.issubset(marker_names)
     assert "legacy" not in marker_names
+
+    cov_run = pyproject["tool"]["coverage"]["run"]
+    assert cov_run["branch"] is True
+    assert cov_run["source"] == ["prompt_prism"]
 
 
 def test_ci_and_publish_workflows_valid_and_classifiers_match():
@@ -284,11 +289,12 @@ def test_ci_and_publish_workflows_valid_and_classifiers_match():
     assert "not legacy" not in minimal_runs
     assert "--strict-markers" in minimal_runs
 
-    # core-tests enforces >= 90% coverage floor, writes step summary, and uploads coverage.xml
+    # core-tests enforces >= 90% branch-enabled coverage floor, writes step summary, and uploads coverage.xml
     core_tests_runs = "\n".join(
         step.get("run", "") for step in ci_jobs["core-tests"]["steps"]
     )
     assert ",legacy" not in core_tests_runs
+    assert "--cov-branch" in core_tests_runs
     assert "--cov-fail-under=90" in core_tests_runs
     assert "GITHUB_STEP_SUMMARY" in core_tests_runs
     assert "benchmarks scripts" in core_tests_runs
@@ -298,12 +304,12 @@ def test_ci_and_publish_workflows_valid_and_classifiers_match():
         for step in ci_jobs["core-tests"]["steps"]
     )
 
-    # typecheck runs mypy on prompt_prism and a downstream consumer mypy --strict check
+    # typecheck runs repo-wide mypy --strict on prompt_prism and a downstream consumer mypy --strict check
     typecheck_runs = "\n".join(
         step.get("run", "") for step in ci_jobs["typecheck"]["steps"]
     )
     assert "mypy prompt_prism" in typecheck_runs
-    assert "mypy --strict" in typecheck_runs
+    assert "mypy --strict prompt_prism" in typecheck_runs
 
     # security runs bandit and pip-audit
     security_runs = "\n".join(

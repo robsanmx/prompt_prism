@@ -179,7 +179,7 @@ class FractionalFactorialGenerator:
         # Step 4: Build RunConfig objects
         factor_names_list = _resolve_factor_names(col_order, factor_names)
         runs: List[RunConfig] = []
-        for idx, row in df_final.iterrows():
+        for idx, (_, row) in enumerate(df_final.iterrows()):
             levels = {col: int(row[col]) for col in col_order}
             run_factor_names = {
                 factor_names_list[j]: levels[col] for j, col in enumerate(col_order)
@@ -187,7 +187,7 @@ class FractionalFactorialGenerator:
             combination_str = "".join(str(levels[col]) for col in col_order)
             runs.append(
                 RunConfig(
-                    run_id=int(idx) + 1,
+                    run_id=idx + 1,
                     factor_levels=levels,
                     factor_names=run_factor_names,
                     combination_string=combination_str,

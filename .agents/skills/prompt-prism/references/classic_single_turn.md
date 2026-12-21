@@ -1,15 +1,15 @@
-# PromptPrism Classic Single-Turn Diagnostics, Coverage-Gated Pruning & Release Gating (v2.3.0)
+# PromptPrism Classic Single-Turn Diagnostics, Coverage-Gated Pruning & Release Gating (v3.0.0)
 
-Progressive-disclosure reference for classic single-turn PromptPrism workflows (`Experiment`, `TestSetGenerator`, 7-verdict `diagnose`, `certify`, `verify-cert`, and DeepEval `>= 4.2.0,<5`), linked from the canonical [`SKILL.md`](../SKILL.md).
+Progressive-disclosure reference for classic single-turn PromptPrism workflows (`Experiment`, `TestSetGenerator`, unified 7-verdict `diagnose`, `certify`, `verify-cert`, universal `--json`, unified `ExitCode`, and DeepEval `>= 4.2.0,<5`), linked from the canonical [`SKILL.md`](../SKILL.md).
 
 Use this workflow whenever you or the user need to:
 - **Generate a frozen, scored, coverage-tagged test set (`prompt-prism tests` / `TestSetGenerator`)** when lacking `N >= 100` hand-labelled items or when baseline traffic rarely exercises conditional rules. Separates `conditional_rule` vs. `global_scaffold` clauses (avoiding tautological surface checks), prefers deterministic checks with `(reference_pass, reference_fail)` sanity filtering, runs independent blind coverage tagging (`require_tag_agreement=True`, failing closed on unverified/disagreed tags), stratifies by `(intended_factor, tagger_agrees)` into `discovery`/`confirmation`, and freezes atomically with canonical-JSON SHA-256.
-- **Attribute modular binary prompt clauses** across 3 to 23 **binary 2-level** factors (persona, few-shot examples, reasoning cues, output contracts, guardrails, delimiters) using balanced `2^(k-p)` fractional factorial (27 catalog plans, `k = 3..15`) or Plackett-Burman (`k <= 23`, `N <= 24`) designs — achieving **35.38% lower** 6-factor main-effect RMSE prospectively (`17/18` cells), **1.01x–1.09x** (MMLU 5-factor) / **1.40x** (Cohort-2 4-factor) lower main-effect RMSE retrospectively, and **4.11x** in-sample (**2.64x** held-out) lower MMLU 5-factor 2FI-product RMSE.
-- **Remove harmful clauses & prune redundant bloat with coverage and stability gates (`KEEP`, `KEEP_TARGETED`, `REMOVE_HARMFUL`, `CONFLICT_REVIEW`, `UNTESTED`, `SAFE_TO_PRUNE`, `INCONCLUSIVE_NEED_MORE_ITEMS`)** — reducing instruction interference, latency, uncached output-token drag, and prompt maintenance overhead while blocking `SAFE_TO_PRUNE` on unexercised or stabilizing clauses. In **v2.2.1**, bounded `[0, 1]` TOST equivalence and targeted non-inferiority use exact deterministic **Gaffke (2005) / Vlassis–Thomas (2026)** bounds via Gil-Pelaez CF inversion (`tost_method="auto"` default; `tost_method="student_t"` opt-out for unbounded/asymptotic comparisons), with default `min_targeted_items = 40` (exceeding the exact zero-flip floor $N_{\min}(0.05, 0.08) = 36$) and `targeted_margin = max(2 * equivalence_margin, 0.08)`.
-- **Separate signal from item-sampling noise** using `audit.noise_floor` (`rms_observed`, `rms_item_noise`, `rms_signal_corrected`, `noise_variance_share_pct`) and calibrated contrast-specific item-clustered `t`-tests (`4.0%–5.1%` BH FDR at `N >= 100`) plus 2,000-draw Rademacher sign-flip randomization for small `N`, instead of deprecated pooled fixed-block RCBD ANOVA (`18.4%` FDR).
+- **Attribute modular binary prompt clauses** across 3 to 23 **binary 2-level** factors (persona, few-shot examples, reasoning cues, output contracts, guardrails, delimiters) using balanced `2^(k-p)` fractional factorial (32 catalog plans, `k = 3..16`, including 32-run Res IV for `k = 12..16`) or Plackett-Burman + fold-over (`k <= 23`) designs — achieving **35.38% lower** 6-factor main-effect RMSE prospectively (`17/18` cells), **1.01x–1.09x** (MMLU 5-factor) / **1.40x** (Cohort-2 4-factor) lower main-effect RMSE retrospectively, and **4.11x** in-sample (**2.64x** held-out) lower MMLU 5-factor 2FI-product RMSE.
+- **Remove harmful clauses & prune redundant bloat with fail-closed coverage, orthogonality, cumulative budget, and stability gates (`PruningVerdict`: `KEEP`, `KEEP_TARGETED`, `REMOVE_HARMFUL`, `CONFLICT_REVIEW`, `UNTESTED`, `SAFE_TO_PRUNE`, `INCONCLUSIVE`)** — reducing instruction interference, latency, uncached output-token drag, and prompt maintenance overhead while blocking `SAFE_TO_PRUNE` on unexercised or stabilizing clauses. In **v3.0.0**, fail-closed defaults apply: `bounded_unit_interval=False` (explicit opt-in via `--bounded-unit-interval` or `Metric.bounded_unit_interval=True` to engage exact deterministic **Gaffke (2005) / Vlassis–Thomas (2026)** bounds via Gil-Pelaez CF inversion), `overlap_policy="error"`, `strict_orthogonality=True`, `max_cumulative_pruning_loss="auto"` (resolving to `equivalence_margin`), default `min_targeted_items = 40` (exceeding the exact zero-flip floor $N_{\min}(0.05, 0.08) = 36$), `targeted_margin = max(2 * equivalence_margin, 0.08)`, and `schema_version = "3.0.0"` (with v1/v2 reader shim via `normalize_verdict()`).
+- **Separate signal from item-sampling noise** using `audit.noise_floor` (`rms_observed`, `rms_item_noise`, `rms_signal_corrected`, `noise_variance_share_pct`) and calibrated contrast-specific item-clustered `t`-tests (`4.0%–5.1%` BH FDR at `N >= 100`) plus 2,000-draw Rademacher sign-flip randomization for small `N` (retired Gen-1 pooled-RCBD ANOVA removed in v3.0.0).
 - **Gate production releases & detect behavioral drift in CI/CD:**
-  - **`prompt-prism verify-cert` (offline CI gate, zero LLM calls, zero scientific-stack imports):** Fails closed whenever any declared `OperatingEnvelopeSpec` boundary differs (`task_id`, `model_id`, `model_version`, `dataset_partition_hash`, `parser_hash`, `prompt_sha256`, `maximize`, `decoding_config`, `algorithm_version`, `perturbation_env_ids`, `--max-epsilon`) or `n_items <= 0`.
-  - **Scheduled `prompt-prism certify` canary runs (behavioral drift check):** Providers can update weights without changing `model_version`. Re-run `prompt-prism certify` periodically on a fresh perturbation/canary batch to test `U95_sim < epsilon` using deterministic **Bonferroni-Gaffke** (`promptprism_cert_v2.2.1`) on bounded `[0, 1]` scores (or regularized cluster studentized bootstrap-$t$ on unbounded metrics).
+  - **`prompt-prism verify-cert` (offline CI gate, zero LLM calls, zero scientific-stack imports):** Fails closed whenever any declared `OperatingEnvelopeSpec` boundary differs (`task_id`, `model_id`, `model_version`, `dataset_partition_hash`, `parser_hash`, `prompt_sha256`, `maximize`, `decoding_config`, `algorithm_version`, `perturbation_env_ids`, `--max-epsilon`) or `n_items <= 0` (exit `2` on threshold/status gate failure; exit `4` on envelope/digest/drift mismatch).
+  - **Scheduled `prompt-prism certify` canary runs (behavioral drift check):** Providers can update weights without changing `model_version`. Re-run `prompt-prism certify` periodically on a fresh perturbation/canary batch to test `U95_sim < epsilon` using deterministic **Bonferroni-Gaffke** (`promptprism_cert_v3.0.0`) when `--bounded-unit-interval` / `bounded_unit_interval=True` is set (or regularized cluster studentized bootstrap-$t$ on unbounded metrics).
 
 > **Scope & Empirical Calibration:**
 > - **Peak accuracy vs. black-box search & budget scope:** Do **not** claim PromptPrism beats equal-budget random or Bayesian search on peak clean accuracy or claim equivalence from non-significant `p`-values. Across the 1,033-cube retrospective audit (7,006,016 outcomes: `+0.013 pp` MMLU, `-0.327 pp` Cohort 2 BBH/LMentry) and 501,300-call prospective Real-v4 study (which did not cross either preregistered superiority gate: `+0.22 pp` vs. balanced random, `p = 0.161`; `+0.14 pp` vs. Bayesian optimization, `p = 0.244`), there was **no statistically significant peak-accuracy difference**. Budget parity applies strictly to **screening attribution, baseline TOST equivalence, and noise-floor auditing** computed from the screening matrix; `TestSetGenerator`, targeted edge-case items, untouched confirmation splits, and multi-environment `certify` waves require additional LLM calls.
@@ -198,15 +198,15 @@ pruned = exp.build_prompt_template(audit)
 
 | Priority | Verdict | Trigger Condition (`F`, `T`, and `env_col` Stability) | Action |
 |:---:|:---|:---|:---|
-| 1 | `CONFLICT_REVIEW` | `f_helps` & `t_hurts`; OR `f_hurts` with `n_T < min_targeted_items`, `t_helps`, failed targeted NI (`p_ni_T >= alpha`), or `STABILIZING`; OR `t_hurts` & `STABILIZING`. | Retain (`build_prompt_template` keeps Level `1`); inspect manually. |
-| 2 | `KEEP` | `f_helps` (not `t_hurts`); OR clean-neutral and not targeted-harmful/untested with `stability_verdict == "STABILIZING"`. | Keep Level `1`. |
+| 1 | `CONFLICT_REVIEW` | `f_helps` & (`t_hurts` or `FRAGILE`); OR `t_helps` & `FRAGILE`; OR `f_hurts` with `n_T < min_targeted_items`, `t_helps`, failed targeted NI (`p_ni_T >= alpha`), or `STABILIZING`; OR `t_hurts` & `STABILIZING`. | Retain (`build_prompt_template` keeps Level `1`); inspect manually. |
+| 2 | `KEEP` | `f_helps` (not `t_hurts` and not `FRAGILE`); OR clean-neutral and not targeted-harmful/untested with `stability_verdict == "STABILIZING"`. | Keep Level `1`. |
 | 3 | `REMOVE_HARMFUL` | `f_hurts` with adequate coverage & passing targeted NI (not `STABILIZING`); OR `t_hurts` (not `STABILIZING`). | Prune to Level `0`. |
 | 4 | `UNTESTED` | Coverage supplied, baseline non-significant, and `n_T == 0`. | Keep Level `1`; add targeted tests before pruning. |
-| 5 | `KEEP_TARGETED` | Baseline non-significant, `n_T >= min_targeted_items`, and `t_helps` (`q_T < alpha`, `oriented_delta_T > 0`). | Keep Level `1` (rare rule protection). |
-| 6 | `SAFE_TO_PRUNE` | `tost_p_value < alpha`, not `STABILIZING`, and (if coverage present) `n_T >= min_targeted_items` with `p_noninferiority_targeted < alpha`. | Prune to Level `0` (watch Simultaneous Multi-Factor Pruning Hazard). |
-| 7 | `INCONCLUSIVE_NEED_MORE_ITEMS` | Neither significant nor equivalent/non-inferior (or `0 < n_T < min_targeted_items`). | Keep Level `1` or collect more paired items. |
+| 5 | `KEEP_TARGETED` | Baseline non-significant, `n_T >= min_targeted_items`, and `t_helps` (`q_T < alpha`, `oriented_delta_T > 0`, not `FRAGILE`). | Keep Level `1` (rare rule protection). |
+| 6 | `SAFE_TO_PRUNE` | `tost_p_value < alpha`, not `STABILIZING`, within cumulative pruning budget (`max_cumulative_pruning_loss`), and (if coverage present) `n_T >= min_targeted_items` with `p_noninferiority_targeted < alpha`. | Prune to Level `0` (watch Simultaneous Multi-Factor Pruning Hazard). |
+| 7 | `INCONCLUSIVE` | Neither significant nor equivalent/non-inferior (or `0 < n_T < min_targeted_items`; legacy v1/v2 `"INCONCLUSIVE_NEED_MORE_ITEMS"` / `"INSUFFICIENT_EVIDENCE"` normalize here). | Keep Level `1` or collect more paired items. |
 
-*(When `stability_verdict == "FRAGILE"` — `q_drop < alpha` and `stability_drop_delta > 0` — PromptPrism appends a warning to `audit.warnings`. Single-environment adverse drops masked by the cross-environment mean also emit an exploratory warning.)*
+*(When `stability_verdict == "FRAGILE"` — `q_drop < alpha` and `stability_drop_delta > 0` — PromptPrism escalates `f_helps`/`t_helps` to `CONFLICT_REVIEW` and appends a warning to `audit.warnings`. Single-environment adverse drops masked by the cross-environment mean also emit an exploratory warning.)*
 
 ### Step 5: Confirm on Untouched Confirmation Data & Gate Releases (`certify` / `verify-cert`)
 
@@ -240,6 +240,7 @@ cert = evaluate_simultaneous_perturbation_certificate(
     },
     group_ids=conf_group_ids,
     maximize=True,                  # Set False (and envelope.maximize=False) for latency/error metrics
+    bounded_unit_interval=True,     # Explicit v3.0.0 opt-in for exact Bonferroni-Gaffke [0, 1] bounds
     epsilon_stability=0.02,
     n_bootstrap=2000,
 )
@@ -258,13 +259,13 @@ print(validation.valid, validation.evidence_state, validation.badge_label)
 
 ```bash
 prompt-prism --version
-# prompt-prism 2.3.0
+# prompt-prism 3.0.0
 
-# 1. Design discovery, aliasing, matrix export & metric names
-prompt-prism list-designs --factors 6 --min-resolution 4
-prompt-prism alias --plan "2(6-2)IV"
+# 1. Design discovery, aliasing, matrix export & metric names (all support --json)
+prompt-prism list-designs --factors 6 --min-resolution 4 --json
+prompt-prism alias --plan "2(6-2)IV" --json
 prompt-prism design --factors 6 --plan "2(6-2)IV" --output design_matrix.csv
-prompt-prism list-metrics
+prompt-prism list-metrics --json
 
 # 2. Scored test set generation, coverage stats, CSV-only review & freezing
 prompt-prism tests generate \
@@ -280,7 +281,7 @@ prompt-prism tests generate \
   --out tests/my_suite/
 # Or with prompt-prism[cloud]: --model gemini/gemini-2.5-flash --tagger-model gemini/gemini-2.5-flash
 
-prompt-prism tests stats tests/my_suite/
+prompt-prism tests stats tests/my_suite/ --json
 prompt-prism tests review export tests/my_suite/ --out review.csv               # CSV-only (formula-neutralized)
 prompt-prism tests review import tests/my_suite/ review.csv                     # updates changed rows & re-freezes
 prompt-prism tests freeze tests/my_suite/                                       # freeze a --no-freeze draft
@@ -288,19 +289,22 @@ prompt-prism tests generate --factors factors.yaml --template template.yaml \
   --client mypkg.clients:generator --refresh-confirmation tests/my_suite/       # refreshes confirmation split only
 
 # 3. Calibrated attribution, noise floor & coverage/stability-gated Gaffke TOST pruning
-#    Add `--env-col env_id --ref-env ref` for STABILIZING/FRAGILE; add `--minimize` for lower-is-better metrics.
+#    Pass `--bounded-unit-interval` for exact Gaffke [0, 1] bounds; `--overlap-policy` defaults to `error`.
+#    Add `--env-col env_id --ref-env ref` for STABILIZING/FRAGILE; add `--minimize` for lower-is-better metrics; add `--json` for stdout JSON.
 prompt-prism diagnose \
   --data screen_results.csv \
   --target check_suite \
   --tests tests/my_suite/ \
   --sample-col sample_id \
   --prune-margin 0.02 \
+  --bounded-unit-interval \
+  --overlap-policy error \
   --token-costs specialist_persona=8,brief_reasoning=12,few_shot_demos=63,strict_output_contract=19 \
   --output-report diagnostic_audit.md \
   --json-out diagnostic_audit.json
 
 # 4. Issue stability certificate on untouched confirmation + perturbation/canary data
-#    Exit code 2 on FAIL or INVALID/OUT_OF_ENVELOPE with --fail-on-error. Add --minimize for lower-is-better metrics.
+#    Exit code 2 on FAIL or INVALID/OUT_OF_ENVELOPE with --fail-on-error. Add --bounded-unit-interval for [0, 1] Bonferroni-Gaffke; add --json for stdout JSON.
 prompt-prism certify \
   --data stability_wave.csv \
   --target score \
@@ -314,11 +318,13 @@ prompt-prism certify \
   --parser-hash sha256_exact_label \
   --prompt-sha256 sha256_pruned_prompt \
   --decoding-json '{"temperature":0.0,"max_output_tokens":512,"seed":42}' \
+  --bounded-unit-interval \
   --epsilon 0.02 \
   --output stability_cert.json \
   --fail-on-error
 
 # 5. Offline CI/CD config gate (zero LLM calls) — exits 0 ONLY when PASS, epsilon <= --max-epsilon, and every declared field matches
+#    Exits 2 on status/threshold gate failure, 4 on envelope/digest/drift mismatch; supports --json.
 prompt-prism verify-cert \
   --cert stability_cert.json \
   --task-id banking77_intent \
@@ -329,8 +335,11 @@ prompt-prism verify-cert \
   --prompt-sha256 sha256_pruned_prompt \
   --max-epsilon 0.02 \
   --decoding-json '{"temperature":0.0,"max_output_tokens":512,"seed":42}' \
-  --envs fmt_whitespace word_paraphrase_1 temporal_wave_2
+  --envs fmt_whitespace word_paraphrase_1 temporal_wave_2 \
+  --json
 ```
+
+**Unified CLI Exit Codes (`ExitCode` — Zero Exit `1`):** `0` (`OK`), `2` (`GATE_FAIL` / `INVALID_SCHEMA`), `3` (`SPLIT_OR_DATA_ERROR`), `4` (`INTEGRITY_OR_DRIFT`), `5` (`BUDGET_OR_POWER`), `6` (`PROVIDER_OR_RUNTIME_ERROR`).
 
 ---
 
@@ -344,5 +353,5 @@ prompt-prism verify-cert \
 6. **Respect Binary 2-Level `diagnose()` & Single-Step Scope:** `2^(k-p)`, Plackett-Burman, and `diagnose()` accept only binary 2-level factors (`{0, 1}` / `{-1, +1}`). Bundle interdependent instructions as intact Level-0 vs. Level-1 binary alternatives. For multi-turn agents, use `prompt-prism agent` (see [`../SKILL.md`](../SKILL.md)).
 7. **Freeze Before Testing, Protect Confirmation Splits & Security Boundaries:** Freeze test sets (`prompt-prism tests freeze`) before running experiments, keep `split="discovery"` separate from `confirmation`, watch for split-leakage and generator-equals-model warnings, avoid `RESERVED_TEST_CASE_KEYS` in template inputs, and note that `CheckSpec(kind="custom")` is removed (use `CustomMetric(fn)` explicitly in Python code).
 8. **Inspect the Noise Floor Before Interpreting Small Swings:** On small per-task benchmarks (~100 items), `79%–85%` of apparent higher-order variance is item-sampling noise. Inspect `audit.noise_floor.noise_variance_share_pct` before acting on marginal deltas.
-9. **Never Equate `p >= 0.05` with Safe Deletion:** Only prune when `pruning_verdict == "SAFE_TO_PRUNE"` (baseline TOST + targeted non-inferiority both pass at `alpha`, and `stability_verdict != "STABILIZING"`). If `INCONCLUSIVE_NEED_MORE_ITEMS`, keep the clause or collect more paired items.
+9. **Never Equate `p >= 0.05` with Safe Deletion:** Only prune when `pruning_verdict == "SAFE_TO_PRUNE"` (baseline TOST + targeted non-inferiority both pass at `alpha`, `stability_verdict != "STABILIZING"`, and cumulative pruning budget holds). If `INCONCLUSIVE`, keep the clause or collect more paired items.
 10. **Separate Declared Config Gates from Behavioral Drift Canaries & Cache Safely:** `prompt-prism verify-cert` checks declared config/prompt/model/parser/env boundaries offline at zero LLM cost; catching silent provider weight updates requires periodic `prompt-prism certify` re-runs on fresh canary waves. Always pass `cache_db` with an explicit `model_id` on `CallableLLM` / `LiteLLMClient` (omit `cache_db` on stochastic `repeat` perturbation waves) and pass `JudgeCache` to judge metrics (`temperature=0.0`).

@@ -89,7 +89,7 @@ jobs:
 
       - name: Run Test Suite (non-research)
         run: |
-          pytest --ignore=tests/research -v --strict-markers --cov=prompt_prism --cov-report=xml --cov-report=term --cov-fail-under=90
+          pytest --ignore=tests/research -m "not live_provider" -v --strict-markers --cov=prompt_prism --cov-branch --cov-report=xml --cov-report=term --cov-fail-under=90
 
       - name: Write coverage summary to GitHub Step Summary
         if: always() && hashFiles('coverage.xml') != ''
@@ -106,11 +106,15 @@ jobs:
               line_rate = float(root.attrib.get("line-rate", "0")) * 100.0
               lines_covered = int(root.attrib.get("lines-covered", "0"))
               lines_valid = int(root.attrib.get("lines-valid", "0"))
+              branch_rate = float(root.attrib.get("branch-rate", "0")) * 100.0
+              branches_covered = int(root.attrib.get("branches-covered", "0"))
+              branches_valid = int(root.attrib.get("branches-valid", "0"))
               py_ver = os.environ.get("PYTHON_VER", "")
               lines = [
                   f"### Coverage Summary (Python {py_ver})",
                   "",
-                  f"- **Line coverage:** `{line_rate:.2f}%` (`{lines_covered}/{lines_valid}` lines, gate `>= 90%`)",
+                  f"- **Line coverage:** `{line_rate:.2f}%` (`{lines_covered}/{lines_valid}` lines)",
+                  f"- **Branch coverage:** `{branch_rate:.2f}%` (`{branches_covered}/{branches_valid}` branches, combined gate `>= 90%`)",
                   "",
               ]
               with open(summary_path, "a", encoding="utf-8") as fh:
@@ -153,8 +157,10 @@ jobs:
           python -m pip install --upgrade pip setuptools wheel
           pip install -e ".[dev]"
 
-      - name: Run mypy across prompt_prism (strict on agent.* and core.*)
-        run: mypy prompt_prism
+      - name: Run repo-wide mypy --strict across prompt_prism
+        run: |
+          mypy prompt_prism
+          mypy --strict prompt_prism
 
       - name: Run downstream consumer mypy --strict smoke check
         run: |
@@ -165,18 +171,22 @@ jobs:
 
           import prompt_prism
           from prompt_prism import (
+              PRUNING_VERDICTS,
               AgentAudit,
               CalibratedAttributionAudit,
               ExactMatch,
+              ExitCode,
               Experiment,
               Factor,
               ForbiddenToolGuard,
               LLMResponse,
               OperatingEnvelopeSpec,
               PromptStabilityCertificate,
+              PruningVerdict,
               SkillTriggered,
               ToolArgsSchemaValid,
               ToolSelectionMatch,
+              normalize_verdict,
               recommend_design,
           )
           from prompt_prism.agent import (
@@ -210,7 +220,12 @@ jobs:
               _env: OperatingEnvelopeSpec = build_verdict_stability_envelope(
                   campaign, candidate_bundle_sha256="abc"
               )
+              code: ExitCode = ExitCode.OK
+              verdict: PruningVerdict = normalize_verdict("INCONCLUSIVE_NEED_MORE_ITEMS")
               _ = (
+                  code,
+                  verdict,
+                  PRUNING_VERDICTS,
                   tracker,
                   tier,
                   dec,
