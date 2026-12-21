@@ -204,7 +204,7 @@ def test_auto_slice_mcp_tools_formats_and_safety_lock(tmp_path: Path, payload):
     (tmp_path / "tools.json").write_text(
         json.dumps(payload, indent=2) + "\n", encoding="utf-8"
     )
-    spec = auto_slice_campaign(tmp_path, ["tools.json"])
+    spec = auto_slice_campaign(tmp_path, ["tools.json"], mcp_granularity="tool")
     assert spec.surface_type == SurfaceType.MCP_TOOLS
     tool_names = {f.tool_name for f in spec.factors}
     assert tool_names == {"run_sql", "list_tables"}
@@ -457,7 +457,9 @@ def test_emit_unified_diff_passes_git_apply_check_and_apply(tmp_path: Path):
     tools_text = json.dumps(SAMPLE_MCP_LIST, indent=2) + "\n"
     _init_git_repo(tmp_path, {"SKILL.md": SAMPLE_SKILL_MD, "tools.json": tools_text})
 
-    spec = auto_slice_campaign(tmp_path, ["SKILL.md", "tools.json"])
+    spec = auto_slice_campaign(
+        tmp_path, ["SKILL.md", "tools.json"], mcp_granularity="tool"
+    )
     # Unmodified arm emits empty diff
     incumbent = splice_campaign(spec, tmp_path, {})
     assert emit_unified_diff(tmp_path, incumbent) == ""
@@ -541,7 +543,9 @@ def test_build_arm_payload_markdown_and_mcp_splicing_without_mutating_checkpoint
     tools_text = json.dumps(SAMPLE_MCP_LIST, indent=2) + "\n"
     (tmp_path / "SKILL.md").write_text(SAMPLE_SKILL_MD, encoding="utf-8")
     (tmp_path / "tools.json").write_text(tools_text, encoding="utf-8")
-    spec = auto_slice_campaign(tmp_path, ["SKILL.md", "tools.json"])
+    spec = auto_slice_campaign(
+        tmp_path, ["SKILL.md", "tools.json"], mcp_granularity="tool"
+    )
     md_factor = next(
         f for f in spec.factors if "Legacy Dialect Hints" in f.verbatim_text
     )
@@ -565,7 +569,7 @@ def test_build_arm_payload_markdown_and_mcp_splicing_without_mutating_checkpoint
                 "type": "function",
                 "function": {
                     "name": "run_sql",
-                    "description": "OLD",
+                    "description": SAMPLE_MCP_LIST[0]["description"],
                     "parameters": {"type": "object"},
                 },
             },
@@ -709,7 +713,7 @@ def test_mcp_multiline_quote_locklist_overlap_at_level_1_and_ensure_ascii_roundt
     (tmp_path / "ml_tools.json").write_text(
         json.dumps(ml_tools, indent=2) + "\n", encoding="utf-8"
     )
-    ml_spec = auto_slice_campaign(tmp_path, ["ml_tools.json"])
+    ml_spec = auto_slice_campaign(tmp_path, ["ml_tools.json"], mcp_granularity="tool")
     assert len(ml_spec.immutable_spans) == 1
     assert ml_spec.immutable_spans[0].verbatim_text == multiline_desc
 
@@ -761,7 +765,7 @@ def test_mcp_multiline_quote_locklist_overlap_at_level_1_and_ensure_ascii_roundt
     assert "\\u00e9" in ascii_json
     _init_git_repo(repo, {"tools.json": ascii_json})
 
-    ascii_spec = auto_slice_campaign(repo, ["tools.json"])
+    ascii_spec = auto_slice_campaign(repo, ["tools.json"], mcp_granularity="tool")
     assert len(ascii_spec.immutable_spans) == 1
     assert ascii_spec.immutable_spans[0].verbatim_text == "Never delete café tables."
 
@@ -1002,7 +1006,7 @@ def test_mcp_destructive_locks_and_readonly_false_positive_fix(tmp_path: Path):
         json.dumps(tools, indent=2) + "\n", encoding="utf-8"
     )
 
-    spec = auto_slice_campaign(tmp_path, ["tools.json"])
+    spec = auto_slice_campaign(tmp_path, ["tools.json"], mcp_granularity="tool")
     mutable_tools = {f.tool_name for f in spec.factors}
     locked_reasons = " | ".join(s.reason for s in spec.immutable_spans)
 
@@ -1029,12 +1033,17 @@ def test_mcp_granularity_modes_and_real_mcp_tools_benchmark(tmp_path: Path):
     repo_root = Path(__file__).resolve().parents[1]
     mcp_dir = repo_root / "benchmarks" / "real_agent_audit" / "mcp_tools"
 
-    # Default granularity remains "tool" for v2.2.1 SemVer compatibility
+    # Default granularity in v2.3.0 is "tail" (<= 8 factors on real mcp_tools/tools.json)
     spec_default = auto_slice_campaign(mcp_dir, ["tools.json"])
-    spec_tool = auto_slice_campaign(mcp_dir, ["tools.json"], mcp_granularity="tool")
+    spec_tail = auto_slice_campaign(mcp_dir, ["tools.json"], mcp_granularity="tail")
     assert [f.factor_id for f in spec_default.factors] == [
-        f.factor_id for f in spec_tool.factors
+        f.factor_id for f in spec_tail.factors
     ]
+    assert 1 <= len(spec_default.factors) <= 8
+
+    # Explicit "tool" mode preserves whole-description slicing
+    spec_tool = auto_slice_campaign(mcp_dir, ["tools.json"], mcp_granularity="tool")
+    assert len(spec_tool.factors) > len(spec_default.factors)
     assert "get_file_info" in {f.tool_name for f in spec_tool.factors}
     locked_tool_reasons = [s.reason for s in spec_tool.immutable_spans]
     assert any("delete_file" in r for r in locked_tool_reasons)
@@ -1042,7 +1051,6 @@ def test_mcp_granularity_modes_and_real_mcp_tools_benchmark(tmp_path: Path):
     assert not any("get_file_info" in r for r in locked_tool_reasons)
 
     # "tail" mode produces <= 8 factors, keeps lead sentences intact, skips single-sentence tools
-    spec_tail = auto_slice_campaign(mcp_dir, ["tools.json"], mcp_granularity="tail")
     assert 1 <= len(spec_tail.factors) <= 8
     assert all(f.factor_id.endswith("_tail") for f in spec_tail.factors)
     assert all(f.absent_text == "" for f in spec_tail.factors)
@@ -1116,6 +1124,130 @@ def test_mcp_granularity_modes_and_real_mcp_tools_benchmark(tmp_path: Path):
     assert exc_gran.value.code == ErrorCode.INVALID_SCHEMA
 
 
+def test_build_arm_payload_rejects_stale_or_drifted_artifacts_fail_closed(
+    tmp_path: Path,
+):
+    tools_text = json.dumps(SAMPLE_MCP_LIST, indent=2) + "\n"
+    (tmp_path / "SKILL.md").write_text(SAMPLE_SKILL_MD, encoding="utf-8")
+    (tmp_path / "CLAUDE.md").write_text(SAMPLE_CLAUDE_MD, encoding="utf-8")
+    (tmp_path / "tools.json").write_text(tools_text, encoding="utf-8")
+
+    skill_spec = auto_slice_campaign(tmp_path, ["SKILL.md"])
+    legacy_factor = next(
+        f for f in skill_spec.factors if "Legacy Dialect Hints" in f.verbatim_text
+    )
+    mod_skill = splice_campaign(skill_spec, tmp_path, {legacy_factor.factor_id: 0})
+
+    # 1. Stale/drifted SKILL.md matching frontmatter `name:` in system message -> SPAN_NOT_FOUND
+    drifted_skill_fm = SAMPLE_SKILL_MD.replace(
+        "Legacy Dialect Hints", "Old Dialect Hints"
+    )
+    ckpt_stale_fm = CheckpointRecordV1(
+        checkpoint_id="stale_fm",
+        session_id="s_stale_1",
+        messages=[
+            {"role": "system", "content": f"Host prelude.\n\n{drifted_skill_fm}"},
+            {"role": "user", "content": "Run query."},
+        ],
+    )
+    with pytest.raises(AgentHarnessError) as exc_fm:
+        build_arm_payload(
+            skill_spec,
+            ckpt_stale_fm,
+            mod_skill,
+            base_files={"SKILL.md": SAMPLE_SKILL_MD},
+        )
+    assert exc_fm.value.code == ErrorCode.SPAN_NOT_FOUND
+    assert "frontmatter:name=warehouse_query" in str(exc_fm.value)
+
+    # 2. Stale/drifted SKILL.md in a Layer-2 tool message -> SPAN_NOT_FOUND
+    ckpt_stale_tool = CheckpointRecordV1(
+        checkpoint_id="stale_tool",
+        session_id="s_stale_2",
+        messages=[
+            {"role": "user", "content": "Use warehouse skill."},
+            {"role": "tool", "tool_call_id": "tc1", "content": drifted_skill_fm},
+        ],
+    )
+    with pytest.raises(AgentHarnessError) as exc_tool:
+        build_arm_payload(
+            skill_spec,
+            ckpt_stale_tool,
+            mod_skill,
+            base_files={"SKILL.md": SAMPLE_SKILL_MD},
+        )
+    assert exc_tool.value.code == ErrorCode.SPAN_NOT_FOUND
+
+    # 3. Stale/drifted CLAUDE.md matching top-level `# <Title>` heading -> SPAN_NOT_FOUND
+    claude_spec = auto_slice_campaign(tmp_path, ["CLAUDE.md"])
+    style_factor = next(
+        f for f in claude_spec.factors if "Code Style" in f.verbatim_text
+    )
+    mod_claude = splice_campaign(claude_spec, tmp_path, {style_factor.factor_id: 0})
+    drifted_claude = SAMPLE_CLAUDE_MD.replace("pytest -q", "pytest -v")
+    ckpt_stale_h1 = CheckpointRecordV1(
+        checkpoint_id="stale_h1",
+        session_id="s_stale_3",
+        messages=[
+            {"role": "system", "content": drifted_claude},
+            {"role": "user", "content": "Format file."},
+        ],
+    )
+    with pytest.raises(AgentHarnessError) as exc_h1:
+        build_arm_payload(
+            claude_spec,
+            ckpt_stale_h1,
+            mod_claude,
+            base_files={"CLAUDE.md": SAMPLE_CLAUDE_MD},
+        )
+    assert exc_h1.value.code == ErrorCode.SPAN_NOT_FOUND
+    assert "heading:# Repository Instructions" in str(exc_h1.value)
+
+    # 4. Intentionally artifact-free checkpoint still injects cleanly into system message
+    ckpt_clean = CheckpointRecordV1(
+        checkpoint_id="clean_sys",
+        session_id="s_clean",
+        messages=[
+            {"role": "system", "content": "Generic coding host prompt."},
+            {"role": "user", "content": "Run query."},
+        ],
+    )
+    msgs_clean, _ = build_arm_payload(
+        skill_spec, ckpt_clean, mod_skill, base_files={"SKILL.md": SAMPLE_SKILL_MD}
+    )
+    assert msgs_clean[0]["content"].startswith("Generic coding host prompt.\n\n")
+    assert mod_skill["SKILL.md"] in msgs_clean[0]["content"]
+
+    # 5. Stale/drifted MCP JSON tool description with matching tool name -> SPAN_NOT_FOUND
+    mcp_spec = auto_slice_campaign(tmp_path, ["tools.json"], mcp_granularity="tool")
+    run_sql_factor = next(f for f in mcp_spec.factors if f.tool_name == "run_sql")
+    mod_mcp = splice_campaign(mcp_spec, tmp_path, {run_sql_factor.factor_id: 0})
+    ckpt_stale_mcp = CheckpointRecordV1(
+        checkpoint_id="stale_mcp",
+        session_id="s_stale_4",
+        messages=[{"role": "user", "content": "Query warehouse."}],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_sql",
+                    "description": "OUTDATED DRIFTED DESCRIPTION",
+                    "parameters": {"type": "object"},
+                },
+            }
+        ],
+    )
+    with pytest.raises(AgentHarnessError) as exc_mcp:
+        build_arm_payload(
+            mcp_spec,
+            ckpt_stale_mcp,
+            mod_mcp,
+            base_files={"tools.json": tools_text},
+        )
+    assert exc_mcp.value.code == ErrorCode.SPAN_NOT_FOUND
+    assert "run_sql" in str(exc_mcp.value)
+
+
 def test_agent_package_lazy_exports_and_type_checking_parity():
     import ast
 
@@ -1143,6 +1275,16 @@ def test_agent_package_lazy_exports_and_type_checking_parity():
         "ClauseAwareMockClient",
         "scaffold_demo_workspace",
         "get_warehouse_query_fixture_dir",
+        "AgentAudit",
+        "AgentPlanResult",
+        "AgentScreenResult",
+        "AgentVerifyResult",
+        "RubricRuleSpec",
+        "RubricRuleSet",
+        "load_rubric_rules",
+        "apply_rubric_rules",
+        "import_otel_genai",
+        "export_promptfoo",
     ):
         assert req in lazy_keys
         assert getattr(agent_pkg, req) is not None

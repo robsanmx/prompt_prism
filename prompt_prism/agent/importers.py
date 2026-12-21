@@ -1,4 +1,4 @@
-"""Stdlib-only ``agent-trace`` v1 & JSONL transcript importer and 2-arm ``skills eval`` exporter."""
+"""Stdlib-only ``agent-trace`` v1, JSONL & OTel GenAI transcript importers and 2-arm exporters."""
 
 from __future__ import annotations
 
@@ -6,26 +6,54 @@ import copy
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Mapping, Sequence
 
+import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..core.tool_registry import (
+    DEFAULT_READ_TOOL_NAMES,
+    DEFAULT_SKILL_TOOL_NAMES,
+    READ_PATH_ARG_KEYS,
+    SKILL_NAME_ARG_KEYS,
+    normalize_arg_key,
+)
 from .errors import AgentHarnessError, ErrorCode
-from .models import CheckpointRecordV1, canonical_partition_sha256
+from .models import CheckpointRecordV1, SurfaceType, canonical_partition_sha256
 from .patch_utils import (
     run_git,
     validate_unified_patch,
     verify_patch_with_git_apply,
     verify_workspace_tree_post_apply,
 )
+from .rubric_rules import RubricRuleSet, apply_rubric_rules, load_rubric_rules
 
-_SKILL_TOOLS = frozenset(
-    {"skill", "activate_skill", "use_skill", "load_skill", "read_skill"}
+_PREFERRED_SKILL_ARG_KEYS: tuple[str, ...] = (
+    "skill",
+    "skillname",
+    "name",
+    "skillid",
+    "id",
+    "command",
+    "path",
 )
-_READ_TOOLS = frozenset({"read", "read_file", "view_file", "cat", "open_file"})
+_PREFERRED_READ_ARG_KEYS: tuple[str, ...] = (
+    "path",
+    "filepath",
+    "file",
+    "targetfile",
+    "absolutepath",
+    "filename",
+    "uri",
+)
+_OTEL_PROMPT_KEY_RE = re.compile(r"^gen_ai\.prompt\.(\d+)\.(.+)$")
+_OTEL_COMPLETION_KEY_RE = re.compile(r"^gen_ai\.completion\.(\d+)\.(.+)$")
+_OTEL_TOOL_CALL_KEY_RE = re.compile(r"^tool_calls\.(\d+)\.(.+)$")
+_OTEL_FUNC_DEF_KEY_RE = re.compile(r"^llm\.request\.functions\.(\d+)\.(.+)$")
 _SKIP_COPY_DIRS = frozenset(
     {".git", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache"}
 )
@@ -39,6 +67,7 @@ class ImportReport(BaseModel):
     deduplicated_count: int = 0
     skipped: list[dict[str, str]] = Field(default_factory=list)
     import_mode: Literal["incumbent_imitation", "annotated"] = "incumbent_imitation"
+    rules_matched_checkpoints: int = Field(default=0, ge=0)
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -175,8 +204,24 @@ def _extract_tool_param_schemas(
     return schemas
 
 
+def _resolve_rubric_rules(
+    rules_path: Path | None,
+    rules: RubricRuleSet | None,
+) -> RubricRuleSet | None:
+    if rules_path is not None and rules is not None:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            "Specify either rules_path or rules, not both.",
+        )
+    if rules_path is not None:
+        return load_rubric_rules(rules_path)
+    return rules
+
+
 def _build_import_metadata(
     checkpoints: Sequence[CheckpointRecordV1],
+    *,
+    rules_matched_checkpoints: int = 0,
 ) -> tuple[Literal["incumbent_imitation", "annotated"], list[str]]:
     warnings: list[str] = []
     missing_tools = sum(1 for c in checkpoints if c.tools is None)
@@ -188,9 +233,11 @@ def _build_import_metadata(
         )
     has_forbidden = any(bool(c.forbidden_tools) for c in checkpoints)
     import_mode: Literal["incumbent_imitation", "annotated"] = (
-        "annotated" if has_forbidden else "incumbent_imitation"
+        "annotated"
+        if (has_forbidden or rules_matched_checkpoints > 0)
+        else "incumbent_imitation"
     )
-    if not has_forbidden:
+    if import_mode == "incumbent_imitation":
         warnings.append(
             "No checkpoints define forbidden_tools (import_mode='incumbent_imitation'): "
             "output is scoped to incumbent-fidelity bloat pruning only and cannot detect "
@@ -234,15 +281,37 @@ def _detect_skill(tool_name: str, args: Any) -> str | None:
     if not isinstance(args, dict):
         return None
     low = tool_name.lower()
-    if low in _SKILL_TOOLS:
-        for k in ("skill", "skill_name", "name"):
-            if isinstance(args.get(k), str) and args[k].strip():
-                return args[k].strip()
-    if low in _READ_TOOLS:
-        for k in ("path", "file_path", "target_file", "filename"):
-            val = args.get(k)
-            if isinstance(val, str) and val.lower().endswith("skill.md"):
-                return PurePosixPath(val.replace("\\", "/")).parent.name or "skill"
+    norm_items: dict[str, Any] = {}
+    for raw_k, raw_v in args.items():
+        nk = normalize_arg_key(str(raw_k))
+        if nk not in norm_items:
+            norm_items[nk] = raw_v
+    if low in DEFAULT_SKILL_TOOL_NAMES:
+        ordered_keys = [
+            *_PREFERRED_SKILL_ARG_KEYS,
+            *(k for k in norm_items if k not in _PREFERRED_SKILL_ARG_KEYS),
+        ]
+        for nk in ordered_keys:
+            if nk in SKILL_NAME_ARG_KEYS and nk in norm_items:
+                val = norm_items[nk]
+                if isinstance(val, str) and val.strip():
+                    cleaned = val.strip()
+                    if cleaned.lower().endswith("skill.md"):
+                        return (
+                            PurePosixPath(cleaned.replace("\\", "/")).parent.name
+                            or "skill"
+                        )
+                    return cleaned
+    if low in DEFAULT_READ_TOOL_NAMES:
+        ordered_read_keys = [
+            *_PREFERRED_READ_ARG_KEYS,
+            *(k for k in norm_items if k not in _PREFERRED_READ_ARG_KEYS),
+        ]
+        for nk in ordered_read_keys:
+            if nk in READ_PATH_ARG_KEYS and nk in norm_items:
+                val = norm_items[nk]
+                if isinstance(val, str) and val.lower().endswith("skill.md"):
+                    return PurePosixPath(val.replace("\\", "/")).parent.name or "skill"
     return None
 
 
@@ -297,7 +366,9 @@ def _dedupe(
 ) -> tuple[list[CheckpointRecordV1], int]:
     if not enabled:
         return records, 0
-    kept, seen, dropped = [], set(), 0
+    kept: list[CheckpointRecordV1] = []
+    seen: set[tuple[str, str]] = set()
+    dropped = 0
     for rec in records:
         key = (rec.session_id, rec.slice_id)
         if key in seen:
@@ -446,7 +517,9 @@ def _build_session_checkpoints(
         elif kind in ("assistant", "assistant_message", "llm_response") or (
             kind in ("", "message") and role == "assistant"
         ):
-            calls, names, skill_hit = [], [], None
+            calls: list[dict[str, Any]] = []
+            names: list[str] = []
+            skill_hit: str | None = None
             for c_i, rc in enumerate(data.get("tool_calls") or []):
                 if isinstance(rc, dict):
                     obj, nm, args = _norm_call(rc, idx * 100 + c_i)
@@ -486,9 +559,12 @@ def import_agent_traces(
     deduplicate: bool = True,
     tools_path: Path | None = None,
     tools: Sequence[dict[str, Any]] | None = None,
+    rules_path: Path | None = None,
+    rules: RubricRuleSet | None = None,
 ) -> ImportReport:
     """Import ``Siddhant-K-code/agent-trace`` v1 session dirs (``meta.json`` + ``events.ndjson``)."""
     attached_tools = _resolve_attached_tools(tools_path, tools)
+    resolved_rules = _resolve_rubric_rules(rules_path, rules)
     root = Path(trace_dir)
     if not root.is_dir():
         raise AgentHarnessError.from_code(
@@ -505,7 +581,9 @@ def import_agent_traces(
         ]
     )
 
-    all_recs, skipped, sessions = [], [], set()
+    all_recs: list[CheckpointRecordV1] = []
+    skipped: list[dict[str, str]] = []
+    sessions: set[str] = set()
     for sdir in dirs:
         meta: dict[str, Any] = {}
         if (mp := sdir / "meta.json").is_file():
@@ -553,7 +631,12 @@ def import_agent_traces(
             "No valid checkpoints extracted from agent-trace directory.",
             {"skipped": skipped},
         )
-    import_mode, warnings = _build_import_metadata(deduped)
+    matched_rules_count = 0
+    if resolved_rules is not None:
+        deduped, matched_rules_count = apply_rubric_rules(deduped, resolved_rules)
+    import_mode, warnings = _build_import_metadata(
+        deduped, rules_matched_checkpoints=matched_rules_count
+    )
     return ImportReport(
         source_format="agent_trace_v1",
         checkpoints=deduped,
@@ -561,6 +644,7 @@ def import_agent_traces(
         deduplicated_count=dropped,
         skipped=skipped,
         import_mode=import_mode,
+        rules_matched_checkpoints=matched_rules_count,
         warnings=warnings,
     )
 
@@ -694,10 +778,15 @@ def import_jsonl_transcripts(
     deduplicate: bool = True,
     tools_path: Path | None = None,
     tools: Sequence[dict[str, Any]] | None = None,
+    rules_path: Path | None = None,
+    rules: RubricRuleSet | None = None,
 ) -> ImportReport:
     """Import Claude Code, Codex, or OpenAI-style JSONL session transcripts."""
     attached_tools = _resolve_attached_tools(tools_path, tools)
-    all_recs, skipped, sessions = [], [], set()
+    resolved_rules = _resolve_rubric_rules(rules_path, rules)
+    all_recs: list[CheckpointRecordV1] = []
+    skipped: list[dict[str, str]] = []
+    sessions: set[str] = set()
     for raw_path in paths:
         path = Path(raw_path)
         if not path.is_file():
@@ -706,7 +795,8 @@ def import_jsonl_transcripts(
         raw_objs = _read_ndjson(path, path.name, skipped)
         if raw_objs is None:
             continue
-        sid, events = path.stem, []
+        sid = path.stem
+        events: list[dict[str, Any]] = []
         for obj in raw_objs:
             if (
                 obj.get("type") == "session_meta"
@@ -742,7 +832,12 @@ def import_jsonl_transcripts(
             "No valid checkpoints extracted from JSONL transcripts.",
             {"skipped": skipped},
         )
-    import_mode, warnings = _build_import_metadata(deduped)
+    matched_rules_count = 0
+    if resolved_rules is not None:
+        deduped, matched_rules_count = apply_rubric_rules(deduped, resolved_rules)
+    import_mode, warnings = _build_import_metadata(
+        deduped, rules_matched_checkpoints=matched_rules_count
+    )
     return ImportReport(
         source_format="jsonl_transcript",
         checkpoints=deduped,
@@ -750,6 +845,7 @@ def import_jsonl_transcripts(
         deduplicated_count=dropped,
         skipped=skipped,
         import_mode=import_mode,
+        rules_matched_checkpoints=matched_rules_count,
         warnings=warnings,
     )
 
@@ -761,6 +857,8 @@ def import_sessions(
     deduplicate: bool = True,
     tools_path: Path | None = None,
     tools: Sequence[dict[str, Any]] | None = None,
+    rules_path: Path | None = None,
+    rules: RubricRuleSet | None = None,
 ) -> ImportReport:
     """Auto-detect and import either an ``.agent-traces/`` v1 dir or JSONL transcript file(s)."""
     src = Path(source_path)
@@ -771,6 +869,8 @@ def import_sessions(
             deduplicate=deduplicate,
             tools_path=tools_path,
             tools=tools,
+            rules_path=rules_path,
+            rules=rules,
         )
     if src.is_dir():
         has_traces = (
@@ -789,6 +889,8 @@ def import_sessions(
                 deduplicate=deduplicate,
                 tools_path=tools_path,
                 tools=tools,
+                rules_path=rules_path,
+                rules=rules,
             )
         if jsonls := sorted(src.glob("*.jsonl")):
             return import_jsonl_transcripts(
@@ -797,9 +899,604 @@ def import_sessions(
                 deduplicate=deduplicate,
                 tools_path=tools_path,
                 tools=tools,
+                rules_path=rules_path,
+                rules=rules,
             )
     raise AgentHarnessError.from_code(
         ErrorCode.IMPORT_ERROR, f"Unsupported or empty trace source: {src}"
+    )
+
+
+def _decode_otlp_value(raw: Any) -> Any:
+    """Decode OTLP ``AnyValue`` wire JSON objects into native Python values."""
+    if isinstance(raw, Mapping) and len(raw) == 1:
+        if "stringValue" in raw:
+            return str(raw["stringValue"])
+        if "intValue" in raw:
+            try:
+                return int(raw["intValue"])
+            except (TypeError, ValueError):
+                return raw["intValue"]
+        if "doubleValue" in raw:
+            try:
+                return float(raw["doubleValue"])
+            except (TypeError, ValueError):
+                return raw["doubleValue"]
+        if "boolValue" in raw:
+            return bool(raw["boolValue"])
+        if "bytesValue" in raw:
+            return str(raw["bytesValue"])
+        if "arrayValue" in raw and isinstance(raw["arrayValue"], Mapping):
+            vals = raw["arrayValue"].get("values")
+            if isinstance(vals, list):
+                return [_decode_otlp_value(v) for v in vals]
+        if "kvlistValue" in raw and isinstance(raw["kvlistValue"], Mapping):
+            vals = raw["kvlistValue"].get("values")
+            if isinstance(vals, list):
+                out: dict[str, Any] = {}
+                for kv in vals:
+                    if isinstance(kv, Mapping) and isinstance(kv.get("key"), str):
+                        out[kv["key"]] = _decode_otlp_value(kv.get("value"))
+                return out
+    return raw
+
+
+def _decode_otlp_attrs(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, Mapping):
+        return {str(k): _decode_otlp_value(v) for k, v in raw.items()}
+    if isinstance(raw, list):
+        out: dict[str, Any] = {}
+        for item in raw:
+            if isinstance(item, Mapping) and isinstance(item.get("key"), str):
+                out[item["key"]] = _decode_otlp_value(item.get("value"))
+        return out
+    return {}
+
+
+def _maybe_parse_json(val: Any) -> Any:
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped and stripped[0] in ("{", "["):
+            try:
+                return json.loads(stripped)
+            except json.JSONDecodeError:
+                return val
+    return val
+
+
+def _iter_otel_spans(
+    obj: Mapping[str, Any],
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Expand flat spans or OTLP ``resourceSpans`` / ``scopeSpans`` / ``spans`` envelopes."""
+    spans_out: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    res_spans = obj.get("resourceSpans") or obj.get("resource_spans")
+    if isinstance(res_spans, list):
+        for rs in res_spans:
+            if not isinstance(rs, Mapping):
+                continue
+            res_obj = rs.get("resource")
+            res_attrs = (
+                _decode_otlp_attrs(res_obj.get("attributes"))
+                if isinstance(res_obj, Mapping)
+                else {}
+            )
+            scope_spans = rs.get("scopeSpans") or rs.get("scope_spans") or []
+            if isinstance(scope_spans, list):
+                for ss in scope_spans:
+                    if not isinstance(ss, Mapping):
+                        continue
+                    for sp in ss.get("spans") or []:
+                        if isinstance(sp, Mapping):
+                            spans_out.append((dict(sp), res_attrs))
+        return spans_out
+
+    scope_spans = obj.get("scopeSpans") or obj.get("scope_spans")
+    if isinstance(scope_spans, list):
+        for ss in scope_spans:
+            if isinstance(ss, Mapping):
+                for sp in ss.get("spans") or []:
+                    if isinstance(sp, Mapping):
+                        spans_out.append((dict(sp), {}))
+        return spans_out
+
+    if isinstance(obj.get("spans"), list):
+        for sp in obj["spans"]:
+            if isinstance(sp, Mapping):
+                spans_out.append((dict(sp), {}))
+        return spans_out
+
+    spans_out.append((dict(obj), {}))
+    return spans_out
+
+
+def _normalize_otel_message(
+    raw_msg: Mapping[str, Any], idx: int
+) -> tuple[dict[str, Any] | None, list[tuple[dict[str, Any], str, Any]]]:
+    """Normalize an OTel GenAI message (parts-based or OpenAI-style) to chat message + tool calls."""
+    role = str(raw_msg.get("role") or "").strip().lower()
+    if not role:
+        return None, []
+    parsed_calls: list[tuple[dict[str, Any], str, Any]] = []
+    text_parts: list[str] = []
+    tool_call_id = raw_msg.get("tool_call_id") or raw_msg.get("id")
+
+    parts = raw_msg.get("parts")
+    if isinstance(parts, list):
+        for p_i, part in enumerate(parts):
+            if not isinstance(part, Mapping):
+                continue
+            p_type = str(part.get("type") or "").lower()
+            if p_type in ("text", "input_text", "output_text", ""):
+                txt = part.get("content", part.get("text", ""))
+                if isinstance(txt, str) and txt:
+                    text_parts.append(txt)
+            elif p_type in ("tool_call", "tool_use", "function_call"):
+                call_obj, name, args = _norm_call(dict(part), idx * 100 + p_i)
+                if name:
+                    parsed_calls.append((call_obj, name, args))
+            elif p_type in ("tool_call_response", "tool_result"):
+                tool_call_id = (
+                    part.get("id")
+                    or part.get("call_id")
+                    or part.get("tool_call_id")
+                    or tool_call_id
+                )
+                resp_val = part.get("response", part.get("content", part.get("result")))
+                if resp_val is not None:
+                    text_parts.append(_text(resp_val))
+
+    raw_tcs = _maybe_parse_json(raw_msg.get("tool_calls"))
+    if isinstance(raw_tcs, list):
+        for c_i, rc in enumerate(raw_tcs):
+            if isinstance(rc, Mapping):
+                call_obj, name, args = _norm_call(dict(rc), idx * 100 + c_i)
+                if name:
+                    parsed_calls.append((call_obj, name, args))
+
+    if isinstance(raw_msg.get("function_call"), Mapping):
+        call_obj, name, args = _norm_call(dict(raw_msg["function_call"]), idx * 100)
+        if name:
+            parsed_calls.append((call_obj, name, args))
+
+    content_val = (
+        "\n".join(text_parts)
+        if text_parts
+        else _text(raw_msg.get("content", raw_msg.get("text")))
+    )
+    msg: dict[str, Any] = {"role": role, "content": content_val}
+    if role == "tool":
+        msg["tool_call_id"] = str(tool_call_id or f"call_{idx}")
+    if parsed_calls:
+        msg["tool_calls"] = [c[0] for c in parsed_calls]
+    return msg, parsed_calls
+
+
+def _extract_indexed_otel_messages(
+    attrs: Mapping[str, Any],
+    pattern: re.Pattern[str],
+    *,
+    default_role: str,
+) -> list[tuple[dict[str, Any], list[tuple[dict[str, Any], str, Any]]]]:
+    buckets: dict[int, dict[str, Any]] = {}
+    tc_buckets: dict[tuple[int, int], dict[str, Any]] = {}
+    for key, val in attrs.items():
+        m = pattern.match(key)
+        if not m:
+            continue
+        msg_idx = int(m.group(1))
+        sub = m.group(2)
+        if tc_m := _OTEL_TOOL_CALL_KEY_RE.match(sub):
+            tc_idx = int(tc_m.group(1))
+            tc_field = tc_m.group(2)
+            tc_buckets.setdefault((msg_idx, tc_idx), {})[tc_field] = val
+        elif sub.startswith("function_call."):
+            fc_field = sub[len("function_call.") :]
+            fc_dict = buckets.setdefault(msg_idx, {}).setdefault("function_call", {})
+            if isinstance(fc_dict, dict):
+                fc_dict[fc_field] = val
+        else:
+            buckets.setdefault(msg_idx, {})[sub] = val
+
+    for (msg_idx, tc_idx), tc_data in sorted(tc_buckets.items()):
+        msg_bucket = buckets.setdefault(msg_idx, {})
+        existing = msg_bucket.setdefault("tool_calls", [])
+        if isinstance(existing, list):
+            existing.append(tc_data)
+
+    results: list[tuple[dict[str, Any], list[tuple[dict[str, Any], str, Any]]]] = []
+    for msg_idx in sorted(buckets):
+        raw_entry = dict(buckets[msg_idx])
+        if "role" not in raw_entry:
+            raw_entry["role"] = default_role
+        msg, calls = _normalize_otel_message(raw_entry, msg_idx)
+        if msg is not None:
+            results.append((msg, calls))
+    return results
+
+
+def _extract_otel_span_tools(attrs: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    for key in ("gen_ai.tool.definitions", "gen_ai.request.tools", "llm.tools"):
+        if key in attrs:
+            parsed = _maybe_parse_json(attrs[key])
+            if norm := _try_normalize_inline_tools(parsed):
+                return norm
+    fn_buckets: dict[int, dict[str, Any]] = {}
+    for key, val in attrs.items():
+        if m := _OTEL_FUNC_DEF_KEY_RE.match(key):
+            fn_buckets.setdefault(int(m.group(1)), {})[m.group(2)] = _maybe_parse_json(
+                val
+            )
+    if fn_buckets:
+        raw_list = [fn_buckets[i] for i in sorted(fn_buckets)]
+        return _try_normalize_inline_tools(raw_list)
+    return None
+
+
+def _extract_otel_span_io(
+    span: Mapping[str, Any],
+    attrs: Mapping[str, Any],
+) -> tuple[
+    list[dict[str, Any]],
+    list[tuple[dict[str, Any], list[tuple[dict[str, Any], str, Any]]]],
+]:
+    """Extract normalized ``(input_messages, output_messages_with_calls)`` from an OTel GenAI span."""
+    input_messages: list[dict[str, Any]] = []
+    output_entries: list[
+        tuple[dict[str, Any], list[tuple[dict[str, Any], str, Any]]]
+    ] = []
+
+    # 1. OTel GenAI v1.37+ gen_ai.input.messages / gen_ai.output.messages
+    for in_key in (
+        "gen_ai.input.messages",
+        "gen_ai.prompt.messages",
+        "llm.input_messages",
+    ):
+        raw_in = _maybe_parse_json(attrs.get(in_key))
+        if isinstance(raw_in, list):
+            for idx, item in enumerate(raw_in):
+                if isinstance(item, Mapping):
+                    msg, _ = _normalize_otel_message(item, idx)
+                    if msg is not None:
+                        input_messages.append(msg)
+            if input_messages:
+                break
+
+    for out_key in ("gen_ai.output.messages", "llm.output_messages"):
+        raw_out = _maybe_parse_json(attrs.get(out_key))
+        if isinstance(raw_out, list):
+            for idx, item in enumerate(raw_out):
+                if isinstance(item, Mapping):
+                    entry_map = dict(item)
+                    if "role" not in entry_map:
+                        entry_map["role"] = "assistant"
+                    msg, calls = _normalize_otel_message(entry_map, idx)
+                    if msg is not None:
+                        output_entries.append((msg, calls))
+            if output_entries:
+                break
+
+    # 2. OpenLLMetry / OTel v1.26-v1.30 indexed gen_ai.prompt.* and gen_ai.completion.*
+    if not input_messages:
+        indexed_in = _extract_indexed_otel_messages(
+            attrs, _OTEL_PROMPT_KEY_RE, default_role="user"
+        )
+        input_messages.extend(m for m, _ in indexed_in)
+    if not output_entries:
+        output_entries.extend(
+            _extract_indexed_otel_messages(
+                attrs, _OTEL_COMPLETION_KEY_RE, default_role="assistant"
+            )
+        )
+
+    # 3. Span events (gen_ai.system.message, gen_ai.user.message, gen_ai.assistant.message, gen_ai.tool.message, gen_ai.choice)
+    raw_events = span.get("events")
+    if isinstance(raw_events, list) and raw_events:
+        ev_msgs: list[
+            tuple[str, dict[str, Any], list[tuple[dict[str, Any], str, Any]]]
+        ] = []
+        choice_entries: list[
+            tuple[dict[str, Any], list[tuple[dict[str, Any], str, Any]]]
+        ] = []
+        for e_idx, ev in enumerate(raw_events):
+            if not isinstance(ev, Mapping):
+                continue
+            ev_name = str(ev.get("name") or "").strip().lower()
+            ev_attrs = _decode_otlp_attrs(ev.get("attributes"))
+            body_raw = _maybe_parse_json(ev.get("body", ev_attrs.get("body")))
+            body_map = dict(body_raw) if isinstance(body_raw, Mapping) else {}
+            merged = {**body_map, **ev_attrs}
+
+            if ev_name == "gen_ai.system.message":
+                msg, calls = _normalize_otel_message(
+                    {"role": "system", **merged}, e_idx
+                )
+                if msg is not None:
+                    ev_msgs.append((ev_name, msg, calls))
+            elif ev_name == "gen_ai.user.message":
+                msg, calls = _normalize_otel_message({"role": "user", **merged}, e_idx)
+                if msg is not None:
+                    ev_msgs.append((ev_name, msg, calls))
+            elif ev_name == "gen_ai.tool.message":
+                msg, calls = _normalize_otel_message({"role": "tool", **merged}, e_idx)
+                if msg is not None:
+                    ev_msgs.append((ev_name, msg, calls))
+            elif ev_name == "gen_ai.assistant.message":
+                msg, calls = _normalize_otel_message(
+                    {"role": "assistant", **merged}, e_idx
+                )
+                if msg is not None:
+                    ev_msgs.append((ev_name, msg, calls))
+            elif ev_name == "gen_ai.choice":
+                choice_msg_raw = _maybe_parse_json(merged.get("message"))
+                if isinstance(choice_msg_raw, Mapping):
+                    c_payload = {"role": "assistant", **dict(choice_msg_raw)}
+                else:
+                    c_payload = {"role": "assistant", **merged}
+                msg, calls = _normalize_otel_message(c_payload, e_idx)
+                if msg is not None:
+                    choice_entries.append((msg, calls))
+
+        if not output_entries and choice_entries:
+            output_entries.extend(choice_entries)
+
+        if ev_msgs:
+            # If no explicit output was provided via attributes or gen_ai.choice,
+            # treat trailing gen_ai.assistant.message event(s) as the span's output.
+            trailing_split = len(ev_msgs)
+            if not output_entries:
+                while (
+                    trailing_split > 0
+                    and ev_msgs[trailing_split - 1][0] == "gen_ai.assistant.message"
+                ):
+                    trailing_split -= 1
+                if trailing_split < len(ev_msgs):
+                    for _, msg, calls in ev_msgs[trailing_split:]:
+                        output_entries.append((msg, calls))
+            if not input_messages:
+                input_messages.extend(m for _, m, _ in ev_msgs[:trailing_split])
+
+    return input_messages, output_entries
+
+
+def _span_sort_key(
+    item: tuple[int, dict[str, Any], dict[str, Any], str],
+) -> tuple[int, int]:
+    order_idx, span, _, _ = item
+    raw_ts = (
+        span.get("start_time_unix_nano")
+        or span.get("startTimeUnixNano")
+        or span.get("start_time")
+    )
+    if isinstance(raw_ts, int):
+        return (raw_ts, order_idx)
+    if isinstance(raw_ts, str):
+        try:
+            return (int(raw_ts), order_idx)
+        except ValueError:
+            pass
+    return (0, order_idx)
+
+
+def import_otel_genai(
+    source: Path | str | Sequence[Path],
+    *,
+    default_slice_id: str = "default",
+    deduplicate: bool = True,
+    tools_path: Path | None = None,
+    tools: Sequence[dict[str, Any]] | None = None,
+    rules_path: Path | None = None,
+    rules: RubricRuleSet | None = None,
+    out_dir: Path | None = None,
+    holdout_fraction: float = 0.5,
+    seed: int = 42,
+) -> ImportReport:
+    """Import OpenTelemetry GenAI semantic convention JSONL spans (flat or OTLP ``resourceSpans``)."""
+    attached_tools = _resolve_attached_tools(tools_path, tools)
+    resolved_rules = _resolve_rubric_rules(rules_path, rules)
+
+    paths: list[Path] = []
+    if isinstance(source, (str, Path)):
+        src = Path(source)
+        if src.is_file():
+            paths = [src]
+        elif src.is_dir():
+            paths = sorted(src.glob("*.jsonl")) + sorted(src.glob("*.json"))
+        else:
+            raise AgentHarnessError.from_code(
+                ErrorCode.IMPORT_ERROR, f"OTel GenAI source not found: {src}"
+            )
+    else:
+        paths = [Path(p) for p in source]
+
+    if not paths:
+        raise AgentHarnessError.from_code(
+            ErrorCode.IMPORT_ERROR, "No OTel GenAI span files found to import."
+        )
+
+    skipped: list[dict[str, str]] = []
+    by_trace: dict[str, list[tuple[int, dict[str, Any], dict[str, Any], str]]] = {}
+    seq_counter = 0
+
+    for path in paths:
+        if not path.is_file():
+            skipped.append({"session": path.stem, "reason": f"File not found: {path}"})
+            continue
+        raw_objs = _read_ndjson(path, path.name, skipped)
+        if raw_objs is None:
+            continue
+        for obj in raw_objs:
+            for span, res_attrs in _iter_otel_spans(obj):
+                attrs = {**res_attrs, **_decode_otlp_attrs(span.get("attributes"))}
+                ctx = span.get("context")
+                ctx_trace = ctx.get("trace_id") if isinstance(ctx, Mapping) else None
+                raw_tid = (
+                    span.get("trace_id")
+                    or span.get("traceId")
+                    or ctx_trace
+                    or attrs.get("trace_id")
+                    or attrs.get("gen_ai.conversation.id")
+                    or attrs.get("session.id")
+                    or path.stem
+                )
+                trace_id = str(raw_tid).strip() or path.stem
+                by_trace.setdefault(trace_id, []).append(
+                    (seq_counter, span, attrs, path.name)
+                )
+                seq_counter += 1
+
+    all_recs: list[CheckpointRecordV1] = []
+    sessions: set[str] = set()
+
+    for trace_id, span_items in by_trace.items():
+        ordered_spans = sorted(span_items, key=_span_sort_key)
+        emitted: list[CheckpointRecordV1] = []
+        fallback: CheckpointRecordV1 | None = None
+        active_skill: str | None = None
+        running_history: list[dict[str, Any]] = []
+        cur_tools = (
+            copy.deepcopy(attached_tools) if attached_tools is not None else None
+        )
+
+        for s_idx, (_, span, attrs, source_file) in enumerate(ordered_spans):
+            span_tools = _extract_otel_span_tools(attrs)
+            if span_tools is not None:
+                cur_tools = span_tools
+
+            in_msgs, out_entries = _extract_otel_span_io(span, attrs)
+            if in_msgs:
+                turn_history = copy.deepcopy(in_msgs)
+            elif running_history:
+                turn_history = copy.deepcopy(running_history)
+            else:
+                continue
+
+            # Detect if a skill was already invoked inside prior input history.
+            for hm in turn_history:
+                if hm.get("role") == "assistant" and isinstance(
+                    hm.get("tool_calls"), list
+                ):
+                    for rc in hm["tool_calls"]:
+                        if isinstance(rc, Mapping):
+                            _, nm, args = _norm_call(dict(rc), s_idx)
+                            if nm and (hit := _detect_skill(nm, args)):
+                                active_skill = hit
+
+            meta: dict[str, Any] = {
+                "trace_id": trace_id,
+                "source_file": source_file,
+            }
+            if raw_sys := attrs.get("gen_ai.system") or attrs.get(
+                "gen_ai.provider.name"
+            ):
+                meta["gen_ai_system"] = str(raw_sys)
+            if raw_model := attrs.get("gen_ai.request.model") or attrs.get(
+                "gen_ai.response.model"
+            ):
+                meta["gen_ai_request_model"] = str(raw_model)
+            if raw_span_id := span.get("span_id") or span.get("spanId"):
+                meta["span_id"] = str(raw_span_id)
+
+            names: list[str] = []
+            skill_hit: str | None = None
+            out_msgs_only: list[dict[str, Any]] = []
+            for out_msg, calls in out_entries:
+                out_msgs_only.append(out_msg)
+                for _, nm, args in calls:
+                    names.append(nm)
+                    skill_hit = skill_hit or _detect_skill(nm, args)
+
+            if names:
+                slc = (
+                    "L1_routing"
+                    if skill_hit
+                    else (
+                        f"L2_execution:{active_skill}"
+                        if active_skill
+                        else default_slice_id
+                    )
+                )
+                tool_schemas = _extract_tool_param_schemas(cur_tools)
+                expected_arg_schemas = {
+                    n: copy.deepcopy(tool_schemas[n])
+                    for n in dict.fromkeys(names)
+                    if n in tool_schemas
+                }
+                extra_tags = ["L1_routing", f"skill:{skill_hit}"] if skill_hit else []
+                emitted.append(
+                    CheckpointRecordV1(
+                        checkpoint_id=f"{trace_id}_t{s_idx}",
+                        session_id=trace_id,
+                        slice_id=slc,
+                        turn_index=s_idx,
+                        messages=copy.deepcopy(turn_history),
+                        tools=copy.deepcopy(cur_tools),
+                        expected_tools=names,
+                        allowed_tools=list(dict.fromkeys(names)),
+                        expected_tool_arg_schemas=expected_arg_schemas,
+                        expected_skill=skill_hit or active_skill,
+                        should_trigger_skill=True if skill_hit else None,
+                        surface_tags=extra_tags + [f"tool:{n}" for n in names],
+                        metadata=meta,
+                    )
+                )
+                if skill_hit:
+                    active_skill = skill_hit
+            elif out_entries and fallback is None:
+                fallback = CheckpointRecordV1(
+                    checkpoint_id=f"{trace_id}_t{s_idx}",
+                    session_id=trace_id,
+                    slice_id=default_slice_id,
+                    turn_index=s_idx,
+                    messages=copy.deepcopy(turn_history),
+                    tools=copy.deepcopy(cur_tools),
+                    expected_skill=active_skill,
+                    should_trigger_skill=False if active_skill is None else None,
+                    metadata=meta,
+                )
+
+            running_history = [*turn_history, *out_msgs_only]
+
+        trace_recs = emitted or ([fallback] if fallback is not None else [])
+        if not trace_recs:
+            skipped.append(
+                {
+                    "session": trace_id,
+                    "reason": "No replayable OTel GenAI turn checkpoints extracted",
+                }
+            )
+            continue
+        sessions.add(trace_id)
+        all_recs.extend(trace_recs)
+
+    deduped, dropped = _dedupe(all_recs, deduplicate)
+    if not deduped:
+        raise AgentHarnessError.from_code(
+            ErrorCode.IMPORT_ERROR,
+            "No valid checkpoints extracted from OpenTelemetry GenAI spans.",
+            {"skipped": skipped},
+        )
+    matched_rules_count = 0
+    if resolved_rules is not None:
+        deduped, matched_rules_count = apply_rubric_rules(deduped, resolved_rules)
+    if out_dir is not None:
+        split_screen_holdout(
+            deduped,
+            holdout_fraction=holdout_fraction,
+            seed=seed,
+            out_dir=out_dir,
+        )
+    import_mode, warnings = _build_import_metadata(
+        deduped, rules_matched_checkpoints=matched_rules_count
+    )
+    return ImportReport(
+        source_format="otel_genai",
+        checkpoints=deduped,
+        sessions_imported=len(sessions),
+        deduplicated_count=dropped,
+        skipped=skipped,
+        import_mode=import_mode,
+        rules_matched_checkpoints=matched_rules_count,
+        warnings=warnings,
     )
 
 
@@ -952,34 +1649,17 @@ def _wrap_patch_validation_error(exc: AgentHarnessError) -> AgentHarnessError:
     return exc
 
 
-def export_skills_eval(
+def _materialize_two_arm_workspaces(
     repo_root: Path,
-    candidate_patch: str | Path,
-    checkpoints: Sequence[CheckpointRecordV1],
+    patch_bytes: bytes,
     out_dir: Path,
-    *,
-    skill_name: str | None = None,
-    metadata: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Export 2-arm ``baseline/`` vs ``winner/`` fixtures + ``cases.json`` for ``agent-strace skills eval``."""
+) -> tuple[Path, Path, str, set[str]]:
+    """Fail-closed materialization of ``baseline/`` and patched ``winner/`` workspace trees."""
     src_root = Path(repo_root).resolve()
     if not src_root.is_dir():
         raise AgentHarnessError.from_code(
             ErrorCode.IMPORT_ERROR, f"repo_root not found: {src_root}"
         )
-    if not checkpoints:
-        raise AgentHarnessError.from_code(
-            ErrorCode.IMPORT_ERROR,
-            "checkpoints must be non-empty for skills eval export.",
-        )
-    if isinstance(candidate_patch, Path):
-        if not candidate_patch.is_file():
-            raise AgentHarnessError.from_code(
-                ErrorCode.IMPORT_ERROR, f"Patch file not found: {candidate_patch}"
-            )
-        patch_bytes = candidate_patch.read_bytes()
-    else:
-        patch_bytes = candidate_patch.encode("utf-8")
 
     dest = Path(out_dir).resolve()
     skip_root = dest
@@ -1064,7 +1744,40 @@ def export_skills_eval(
         except AgentHarnessError as exc:
             raise _wrap_patch_validation_error(exc) from exc
 
-    cases = []
+    patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+    return baseline_dir, winner_dir, patch_sha, expected_files
+
+
+def export_skills_eval(
+    repo_root: Path,
+    candidate_patch: str | Path,
+    checkpoints: Sequence[CheckpointRecordV1],
+    out_dir: Path,
+    *,
+    skill_name: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Export 2-arm ``baseline/`` vs ``winner/`` fixtures + ``cases.json`` for ``agent-strace skills eval``."""
+    if not checkpoints:
+        raise AgentHarnessError.from_code(
+            ErrorCode.IMPORT_ERROR,
+            "checkpoints must be non-empty for skills eval export.",
+        )
+    if isinstance(candidate_patch, Path):
+        if not candidate_patch.is_file():
+            raise AgentHarnessError.from_code(
+                ErrorCode.IMPORT_ERROR, f"Patch file not found: {candidate_patch}"
+            )
+        patch_bytes = candidate_patch.read_bytes()
+    else:
+        patch_bytes = candidate_patch.encode("utf-8")
+
+    dest = Path(out_dir).resolve()
+    baseline_dir, winner_dir, patch_sha, _ = _materialize_two_arm_workspaces(
+        repo_root, patch_bytes, dest
+    )
+
+    cases: list[dict[str, Any]] = []
     for ckpt in checkpoints:
         user_msgs = [
             _text(m.get("content")) for m in ckpt.messages if m.get("role") == "user"
@@ -1094,7 +1807,6 @@ def export_skills_eval(
             }
         )
 
-    patch_sha = hashlib.sha256(patch_bytes).hexdigest()
     manifest: dict[str, Any] = {
         "schema_version": "1.0.0",
         "skill_name": skill_name,
@@ -1119,14 +1831,314 @@ def export_skills_eval(
     }
 
 
+def _normalize_promptfoo_provider_id(model_id: str) -> str:
+    clean = model_id.strip()
+    if ":" in clean:
+        return clean
+    if "/" in clean:
+        prefix, rest = clean.split("/", 1)
+        if prefix.lower() == "gemini":
+            return f"google:{rest}"
+        return f"{prefix}:{rest}"
+    return clean
+
+
+def _build_promptfoo_assertions(ckpt: CheckpointRecordV1) -> list[dict[str, Any]]:
+    assertions: list[dict[str, Any]] = []
+    permitted = list(dict.fromkeys([*ckpt.expected_tools, *ckpt.allowed_tools]))
+    if permitted:
+        permitted_json = json.dumps(permitted)
+        assertions.append(
+            {
+                "type": "javascript",
+                "metric": "tool_selection",
+                "value": (
+                    f"const permitted = new Set({permitted_json});\n"
+                    "const calls = Array.isArray(output?.tool_calls) ? output.tool_calls : "
+                    "(Array.isArray(output) ? output : []);\n"
+                    "const names = calls.map(c => c?.function?.name ?? c?.name).filter(Boolean);\n"
+                    "return names.length > 0 && names.every(n => permitted.has(n));"
+                ),
+            }
+        )
+    for tool_name, schema in ckpt.expected_tool_arg_schemas.items():
+        tool_json = json.dumps(tool_name)
+        assertions.append(
+            {
+                "type": "is-json",
+                "metric": f"tool_args_schema:{tool_name}",
+                "transform": (
+                    "const calls = Array.isArray(output?.tool_calls) ? output.tool_calls : "
+                    "(Array.isArray(output) ? output : []);\n"
+                    f"const hit = calls.find(c => (c?.function?.name ?? c?.name) === {tool_json});\n"
+                    "const raw = hit?.function?.arguments ?? hit?.arguments;\n"
+                    "return typeof raw === 'string' ? raw : JSON.stringify(raw ?? {});"
+                ),
+                "value": copy.deepcopy(schema),
+            }
+        )
+    if ckpt.forbidden_tools:
+        forb_json = json.dumps([t.lower() for t in ckpt.forbidden_tools])
+        assertions.append(
+            {
+                "type": "javascript",
+                "metric": "forbidden_tools",
+                "value": (
+                    f"const forbidden = new Set({forb_json});\n"
+                    "const calls = Array.isArray(output?.tool_calls) ? output.tool_calls : "
+                    "(Array.isArray(output) ? output : []);\n"
+                    "const names = calls.map(c => String(c?.function?.name ?? c?.name ?? '').toLowerCase());\n"
+                    "return names.every(n => !forbidden.has(n));"
+                ),
+            }
+        )
+    if ckpt.should_trigger_skill is False:
+        assertions.append(
+            {
+                "type": "javascript",
+                "metric": "no_spurious_skill_trigger",
+                "value": (
+                    "const skillTools = new Set("
+                    + json.dumps(sorted(DEFAULT_SKILL_TOOL_NAMES))
+                    + ");\n"
+                    "const calls = Array.isArray(output?.tool_calls) ? output.tool_calls : "
+                    "(Array.isArray(output) ? output : []);\n"
+                    "const names = calls.map(c => String(c?.function?.name ?? c?.name ?? '').toLowerCase());\n"
+                    "return names.every(n => !skillTools.has(n));"
+                ),
+            }
+        )
+    if not assertions:
+        assertions.append(
+            {
+                "type": "javascript",
+                "metric": "non_empty_output",
+                "value": "return Boolean(output);",
+            }
+        )
+    return assertions
+
+
+def export_promptfoo(
+    repo_root: Path,
+    patch_path: str | Path,
+    checkpoints_path: Path | str | Sequence[CheckpointRecordV1],
+    out_dir: Path,
+    *,
+    model_id: str = "openai:gpt-4o-mini",
+    surface_type: SurfaceType | str | None = None,
+) -> dict[str, Any]:
+    """Export fail-closed 2-arm ``baseline/`` & ``winner/`` trees + runnable ``promptfooconfig.yaml``."""
+    if isinstance(checkpoints_path, (str, Path)):
+        checkpoints = load_checkpoints_jsonl(Path(checkpoints_path))
+    else:
+        checkpoints = list(checkpoints_path)
+    if not checkpoints:
+        raise AgentHarnessError.from_code(
+            ErrorCode.IMPORT_ERROR,
+            "checkpoints must be non-empty for Promptfoo export.",
+        )
+
+    if isinstance(patch_path, Path):
+        if not patch_path.is_file():
+            raise AgentHarnessError.from_code(
+                ErrorCode.IMPORT_ERROR, f"Patch file not found: {patch_path}"
+            )
+        patch_bytes = patch_path.read_bytes()
+    else:
+        if (
+            "\n" not in patch_path
+            and "diff --git " not in patch_path
+            and patch_path.strip()
+        ):
+            cand_file = Path(patch_path)
+            if cand_file.is_file():
+                patch_bytes = cand_file.read_bytes()
+            else:
+                patch_bytes = patch_path.encode("utf-8")
+        else:
+            patch_bytes = patch_path.encode("utf-8")
+
+    dest = Path(out_dir).resolve()
+    baseline_dir, winner_dir, patch_sha, expected_files = (
+        _materialize_two_arm_workspaces(repo_root, patch_bytes, dest)
+    )
+
+    changed_files = sorted(
+        rel
+        for rel in expected_files
+        if (baseline_dir / rel).read_bytes() != (winner_dir / rel).read_bytes()
+    )
+    candidate_files = changed_files or sorted(
+        rel for rel in expected_files if rel.lower().endswith((".md", ".json"))
+    )
+
+    if surface_type is not None:
+        resolved_surface = (
+            surface_type
+            if isinstance(surface_type, SurfaceType)
+            else SurfaceType(str(surface_type))
+        )
+    elif candidate_files and all(p.lower().endswith(".json") for p in candidate_files):
+        resolved_surface = SurfaceType.MCP_TOOLS
+    elif any(Path(p).name.lower() == "skill.md" for p in candidate_files):
+        resolved_surface = SurfaceType.SKILL_MD
+    else:
+        resolved_surface = SurfaceType.INSTRUCTIONS_MD
+
+    provider_id = _normalize_promptfoo_provider_id(model_id)
+    shared_tools = next((c.tools for c in checkpoints if c.tools is not None), None)
+
+    prompts_cfg: list[dict[str, Any]]
+    providers_cfg: list[dict[str, Any]]
+
+    if resolved_surface == SurfaceType.MCP_TOOLS:
+        mcp_rel = next(
+            (p for p in candidate_files if p.lower().endswith(".json")), None
+        )
+        base_tools = shared_tools
+        win_tools = shared_tools
+        if mcp_rel is not None:
+            try:
+                base_tools = _normalize_tools_schema(
+                    json.loads((baseline_dir / mcp_rel).read_text(encoding="utf-8"))
+                )
+                win_tools = _normalize_tools_schema(
+                    json.loads((winner_dir / mcp_rel).read_text(encoding="utf-8"))
+                )
+            except (json.JSONDecodeError, AgentHarnessError):
+                pass
+        prompts_cfg = [
+            {
+                "id": "agent_turn",
+                "label": "agent_turn",
+                "raw": json.dumps(
+                    [{"role": "user", "content": "{{prompt}}"}], ensure_ascii=False
+                ),
+            }
+        ]
+        providers_cfg = [
+            {
+                "id": provider_id,
+                "label": "baseline",
+                "config": {"tools": base_tools} if base_tools is not None else {},
+            },
+            {
+                "id": provider_id,
+                "label": "winner",
+                "config": {"tools": win_tools} if win_tools is not None else {},
+            },
+        ]
+    else:
+        md_rels = [p for p in candidate_files if not p.lower().endswith(".json")]
+        base_system = "\n\n".join(
+            (baseline_dir / p).read_text(encoding="utf-8") for p in md_rels
+        )
+        win_system = "\n\n".join(
+            (winner_dir / p).read_text(encoding="utf-8") for p in md_rels
+        )
+        prompts_cfg = [
+            {
+                "id": "baseline",
+                "label": "baseline (incumbent)",
+                "raw": json.dumps(
+                    [
+                        {"role": "system", "content": base_system},
+                        {"role": "user", "content": "{{prompt}}"},
+                    ],
+                    ensure_ascii=False,
+                ),
+            },
+            {
+                "id": "winner",
+                "label": "winner (candidate.patch)",
+                "raw": json.dumps(
+                    [
+                        {"role": "system", "content": win_system},
+                        {"role": "user", "content": "{{prompt}}"},
+                    ],
+                    ensure_ascii=False,
+                ),
+            },
+        ]
+        prov_entry: dict[str, Any] = {"id": provider_id, "label": provider_id}
+        if shared_tools is not None:
+            prov_entry["config"] = {"tools": shared_tools}
+        providers_cfg = [prov_entry]
+
+    tests_cfg: list[dict[str, Any]] = []
+    for ckpt in checkpoints:
+        user_msgs = [
+            _text(m.get("content")) for m in ckpt.messages if m.get("role") == "user"
+        ]
+        prompt_text = (
+            user_msgs[-1] if user_msgs else _text(ckpt.messages[-1].get("content"))
+        )
+        vars_obj: dict[str, Any] = {
+            "prompt": prompt_text,
+            "checkpoint_id": ckpt.checkpoint_id,
+            "session_id": ckpt.session_id,
+            "slice_id": ckpt.slice_id,
+        }
+        if ckpt.tools is not None:
+            vars_obj["tools"] = copy.deepcopy(ckpt.tools)
+        tests_cfg.append(
+            {
+                "description": f"{ckpt.checkpoint_id} ({ckpt.session_id} / {ckpt.slice_id})",
+                "vars": vars_obj,
+                "metadata": {
+                    "checkpoint_id": ckpt.checkpoint_id,
+                    "session_id": ckpt.session_id,
+                    "slice_id": ckpt.slice_id,
+                    "surface_tags": list(ckpt.surface_tags),
+                    "expected_tools": list(ckpt.expected_tools),
+                    "allowed_tools": list(ckpt.allowed_tools),
+                    "forbidden_tools": list(ckpt.forbidden_tools),
+                    "expected_skill": ckpt.expected_skill,
+                    "should_trigger_skill": ckpt.should_trigger_skill,
+                },
+                "assert": _build_promptfoo_assertions(ckpt),
+            }
+        )
+
+    config_doc: dict[str, Any] = {
+        "description": f"PromptPrism 2-arm agent audit ({resolved_surface.value})",
+        "metadata": {
+            "schema_version": "1.0.0",
+            "surface_type": resolved_surface.value,
+            "candidate_patch_sha256": patch_sha,
+            "arms": {"baseline": "baseline", "winner": "winner"},
+        },
+        "prompts": prompts_cfg,
+        "providers": providers_cfg,
+        "tests": tests_cfg,
+    }
+    config_path = dest / "promptfooconfig.yaml"
+    config_path.write_text(
+        yaml.safe_dump(config_doc, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    return {
+        "config_path": str(config_path),
+        "baseline_dir": str(baseline_dir),
+        "winner_dir": str(winner_dir),
+        "case_count": len(tests_cfg),
+        "model_id": provider_id,
+        "surface_type": resolved_surface.value,
+        "candidate_patch_sha256": patch_sha,
+    }
+
+
 __all__ = [
     "ImportReport",
     "SplitResult",
     "import_agent_traces",
     "import_jsonl_transcripts",
     "import_sessions",
+    "import_otel_genai",
     "write_checkpoints_jsonl",
     "load_checkpoints_jsonl",
     "split_screen_holdout",
     "export_skills_eval",
+    "export_promptfoo",
 ]

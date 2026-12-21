@@ -85,10 +85,22 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "import_agent_traces": (".importers", "import_agent_traces"),
     "import_jsonl_transcripts": (".importers", "import_jsonl_transcripts"),
     "import_sessions": (".importers", "import_sessions"),
+    "import_otel_genai": (".importers", "import_otel_genai"),
     "write_checkpoints_jsonl": (".importers", "write_checkpoints_jsonl"),
     "load_checkpoints_jsonl": (".importers", "load_checkpoints_jsonl"),
     "split_screen_holdout": (".importers", "split_screen_holdout"),
     "export_skills_eval": (".importers", "export_skills_eval"),
+    "export_promptfoo": (".importers", "export_promptfoo"),
+    # rubric_rules.py
+    "RubricRuleSpec": (".rubric_rules", "RubricRuleSpec"),
+    "RubricRuleSet": (".rubric_rules", "RubricRuleSet"),
+    "load_rubric_rules": (".rubric_rules", "load_rubric_rules"),
+    "apply_rubric_rules": (".rubric_rules", "apply_rubric_rules"),
+    # audit.py
+    "AgentAudit": (".audit", "AgentAudit"),
+    "AgentPlanResult": (".audit", "AgentPlanResult"),
+    "AgentScreenResult": (".audit", "AgentScreenResult"),
+    "AgentVerifyResult": (".audit", "AgentVerifyResult"),
     # mock.py
     "ClauseAwareMockClient": (".mock", "ClauseAwareMockClient"),
     "get_warehouse_query_fixture_dir": (".mock", "get_warehouse_query_fixture_dir"),
@@ -96,12 +108,20 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 if TYPE_CHECKING:
+    from .audit import (
+        AgentAudit,
+        AgentPlanResult,
+        AgentScreenResult,
+        AgentVerifyResult,
+    )
     from .importers import (
         ImportReport,
         SplitResult,
+        export_promptfoo,
         export_skills_eval,
         import_agent_traces,
         import_jsonl_transcripts,
+        import_otel_genai,
         import_sessions,
         load_checkpoints_jsonl,
         split_screen_holdout,
@@ -111,6 +131,12 @@ if TYPE_CHECKING:
         ClauseAwareMockClient,
         get_warehouse_query_fixture_dir,
         scaffold_demo_workspace,
+    )
+    from .rubric_rules import (
+        RubricRuleSet,
+        RubricRuleSpec,
+        apply_rubric_rules,
+        load_rubric_rules,
     )
     from .runner import (
         DEFAULT_MODEL_PRICING_PER_1M,
@@ -233,10 +259,22 @@ __all__ = [
     "import_agent_traces",
     "import_jsonl_transcripts",
     "import_sessions",
+    "import_otel_genai",
     "write_checkpoints_jsonl",
     "load_checkpoints_jsonl",
     "split_screen_holdout",
     "export_skills_eval",
+    "export_promptfoo",
+    # rubric_rules.py
+    "RubricRuleSpec",
+    "RubricRuleSet",
+    "load_rubric_rules",
+    "apply_rubric_rules",
+    # audit.py
+    "AgentAudit",
+    "AgentPlanResult",
+    "AgentScreenResult",
+    "AgentVerifyResult",
     # mock.py
     "ClauseAwareMockClient",
     "get_warehouse_query_fixture_dir",

@@ -20,6 +20,7 @@ from ._version import __version__
 
 if TYPE_CHECKING:
     from . import agent as agent
+    from .agent.audit import AgentAudit
     from .analysis.anova import ANOVAEngine, ANOVAResult, ANOVARow
     from .analysis.diagnostics import (
         PRUNING_VERDICTS,
@@ -102,6 +103,7 @@ if TYPE_CHECKING:
 __all__ = [
     "__version__",
     "agent",
+    "AgentAudit",
     # Core & Contracts
     "Factor",
     "Level",
@@ -191,6 +193,8 @@ __all__ = [
 ]
 
 _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
+    # Agent Audit Orchestrator
+    "AgentAudit": (".agent.audit", "AgentAudit"),
     # Core & Contracts
     "Factor": (".core.factors", "Factor"),
     "Level": (".core.factors", "Level"),
