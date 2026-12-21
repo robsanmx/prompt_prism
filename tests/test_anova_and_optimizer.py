@@ -15,10 +15,7 @@ from prompt_prism.analysis.effects import EffectAnalyzer
 from prompt_prism.analysis.optimizer import OptimalPromptFinder
 from prompt_prism.design.generators import FractionalFactorialGenerator
 
-pytestmark = [
-    pytest.mark.legacy,
-    pytest.mark.filterwarnings("ignore::DeprecationWarning"),
-]
+pytestmark = pytest.mark.legacy
 
 
 @pytest.fixture
@@ -89,12 +86,13 @@ def test_main_effects_computation(synthetic_factorial_dataset):
 
 def test_anova_engine(synthetic_factorial_dataset):
     df = synthetic_factorial_dataset
-    anova_res = ANOVAEngine.run_anova(
-        data=df,
-        factor_cols=["A", "B", "C", "D", "E"],
-        target_col="f1_score",
-        alpha=0.05,
-    )
+    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
+        anova_res = ANOVAEngine.run_anova(
+            data=df,
+            factor_cols=["A", "B", "C", "D", "E"],
+            target_col="f1_score",
+            alpha=0.05,
+        )
 
     assert anova_res.r_squared > 0.85
     assert anova_res.target_metric == "f1_score"
@@ -115,13 +113,15 @@ def test_anova_engine(synthetic_factorial_dataset):
 
 def test_optimal_prompt_finder(synthetic_factorial_dataset):
     df = synthetic_factorial_dataset
-    anova_res = ANOVAEngine.run_anova(
-        data=df,
-        factor_cols=["A", "B", "C", "D", "E"],
-        target_col="f1_score",
-    )
+    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
+        anova_res = ANOVAEngine.run_anova(
+            data=df,
+            factor_cols=["A", "B", "C", "D", "E"],
+            target_col="f1_score",
+        )
 
-    opt = OptimalPromptFinder.find_optimal_prompt(anova_res, maximize=True)
+    with pytest.warns(DeprecationWarning, match="OptimalPromptFinder"):
+        opt = OptimalPromptFinder.find_optimal_prompt(anova_res, maximize=True)
 
     # Optimal levels must enable positive drivers (A=1, C=1), disable negative (B=0), default neutral (D=0, E=0)
     assert opt.optimal_factor_levels["A"] == 1
@@ -141,14 +141,16 @@ def test_optimizer_ignores_block_coefficients_that_contain_factor_letters(
     synthetic_factorial_dataset,
 ):
     """A factor named C must not substring-match C(__block_var__) coefficients."""
-    anova_res = ANOVAEngine.run_anova(
-        data=synthetic_factorial_dataset,
-        factor_cols=["A", "B", "C", "D", "E"],
-        target_col="f1_score",
-        block_col="sample_id",
-    )
+    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
+        anova_res = ANOVAEngine.run_anova(
+            data=synthetic_factorial_dataset,
+            factor_cols=["A", "B", "C", "D", "E"],
+            target_col="f1_score",
+            block_col="sample_id",
+        )
 
-    opt = OptimalPromptFinder.find_optimal_prompt(anova_res, maximize=True)
+    with pytest.warns(DeprecationWarning, match="OptimalPromptFinder"):
+        opt = OptimalPromptFinder.find_optimal_prompt(anova_res, maximize=True)
 
     assert opt.expected_gain_absolute > 0.30
     assert opt.predicted_optimal_score > opt.baseline_score
@@ -156,16 +158,18 @@ def test_optimizer_ignores_block_coefficients_that_contain_factor_letters(
 
 def test_optimal_prompt_finder_minimization(synthetic_factorial_dataset):
     df = synthetic_factorial_dataset
-    anova_res = ANOVAEngine.run_anova(
-        data=df,
-        factor_cols=["A", "B", "C", "D", "E"],
-        target_col="f1_score",
-    )
+    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
+        anova_res = ANOVAEngine.run_anova(
+            data=df,
+            factor_cols=["A", "B", "C", "D", "E"],
+            target_col="f1_score",
+        )
 
     # When minimizing (e.g. toxicity/bias/hallucination):
     # Factor B (negative effect_delta = -0.25) improves the metric (lowers it) -> B=1
     # Factors A & C (positive effect_delta) hurt the metric (raise it) -> A=0, C=0
-    opt_min = OptimalPromptFinder.find_optimal_prompt(anova_res, maximize=False)
+    with pytest.warns(DeprecationWarning, match="OptimalPromptFinder"):
+        opt_min = OptimalPromptFinder.find_optimal_prompt(anova_res, maximize=False)
 
     assert opt_min.optimal_factor_levels["B"] == 1
     assert opt_min.optimal_factor_levels["A"] == 0
@@ -190,10 +194,12 @@ def test_optimal_prompt_unbounded_metric_minimization():
                 lat = 500.0 - 150.0 * a + 200.0 * b + float(np.random.normal(0, 10))
                 records.append({"sample_id": s_id, "A": a, "B": b, "latency_ms": lat})
     df = pd.DataFrame(records)
-    anova_res = ANOVAEngine.run_anova(
-        data=df, factor_cols=["A", "B"], target_col="latency_ms", maximize=False
-    )
-    opt = OptimalPromptFinder.find_optimal_prompt(anova_res, maximize=False)
+    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
+        anova_res = ANOVAEngine.run_anova(
+            data=df, factor_cols=["A", "B"], target_col="latency_ms", maximize=False
+        )
+    with pytest.warns(DeprecationWarning, match="OptimalPromptFinder"):
+        opt = OptimalPromptFinder.find_optimal_prompt(anova_res, maximize=False)
     assert opt.optimal_factor_levels["A"] == 1
     assert opt.optimal_factor_levels["B"] == 0
     # Optimal and baseline should be on the milliseconds scale (~350ms and ~500ms), NOT clipped to [0, 1]
@@ -221,12 +227,14 @@ def _minimize_frame():
 def test_optimizer_does_not_mutate_effect_actions():
     """R36: EffectAnalyzer is the sole producer; find_optimal_prompt only reads."""
     df = _minimize_frame()
-    anova_res = ANOVAEngine.run_anova(
-        data=df, factor_cols=["A"], target_col="err_rate", maximize=False
-    )
+    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
+        anova_res = ANOVAEngine.run_anova(
+            data=df, factor_cols=["A"], target_col="err_rate", maximize=False
+        )
     before = [e.action_recommendation for e in anova_res.main_effects]
 
-    opt = OptimalPromptFinder.find_optimal_prompt(anova_res, maximize=False)
+    with pytest.warns(DeprecationWarning, match="OptimalPromptFinder"):
+        opt = OptimalPromptFinder.find_optimal_prompt(anova_res, maximize=False)
     after = [e.action_recommendation for e in anova_res.main_effects]
 
     assert before == after, "find_optimal_prompt must not write action_recommendation"
@@ -239,12 +247,14 @@ def test_optimizer_rederives_when_direction_disagrees():
     """R36: a caller asking for the other direction still gets a correct answer."""
     df = _minimize_frame()
     # Effects computed for maximize, then asked to minimize.
-    anova_res = ANOVAEngine.run_anova(
-        data=df, factor_cols=["A"], target_col="err_rate", maximize=True
-    )
+    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
+        anova_res = ANOVAEngine.run_anova(
+            data=df, factor_cols=["A"], target_col="err_rate", maximize=True
+        )
     assert anova_res.main_effects[0].action_recommendation == "DISABLE"
 
-    opt = OptimalPromptFinder.find_optimal_prompt(anova_res, maximize=False)
+    with pytest.warns(DeprecationWarning, match="OptimalPromptFinder"):
+        opt = OptimalPromptFinder.find_optimal_prompt(anova_res, maximize=False)
     assert opt.optimal_factor_levels["A"] == 1
     # ...and the shared effects were still not written to.
     assert anova_res.main_effects[0].action_recommendation == "DISABLE"
@@ -261,9 +271,10 @@ def test_both_plots_agree_on_direction_when_minimizing():
     )
 
     df = _minimize_frame()
-    anova_res = ANOVAEngine.run_anova(
-        data=df, factor_cols=["A"], target_col="err_rate", maximize=False
-    )
+    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
+        anova_res = ANOVAEngine.run_anova(
+            data=df, factor_cols=["A"], target_col="err_rate", maximize=False
+        )
     effect = anova_res.main_effects[0]
 
     # The improving factor is green in both, because both derive colour from one field.
@@ -326,37 +337,44 @@ def test_optimizer_resolves_sign_composition_paradox_with_epistasis():
             )
 
     df = pd.DataFrame(records)
-    anova_res = ANOVAEngine.run_anova(
-        data=df,
-        factor_cols=["A", "B", "C", "D", "E"],
-        target_col="accuracy",
-        block_col="sample_id",
-        include_interactions=True,
-    )
+    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
+        anova_res = ANOVAEngine.run_anova(
+            data=df,
+            factor_cols=["A", "B", "C", "D", "E"],
+            target_col="accuracy",
+            block_col="sample_id",
+            include_interactions=True,
+        )
 
     # 1. Naive additive strategy enables both A=1 and B=1, falling into the (1, 1) trap
-    opt_add = OptimalPromptFinder.find_optimal_prompt(anova_res, strategy="additive")
+    with pytest.warns(DeprecationWarning, match="OptimalPromptFinder"):
+        opt_add = OptimalPromptFinder.find_optimal_prompt(
+            anova_res, strategy="additive"
+        )
     assert opt_add.optimal_factor_levels["A"] == 1
     assert opt_add.optimal_factor_levels["B"] == 1
 
     # 2. Screen-Best strategy selects (A=1, B=0) with ~0.88 accuracy
-    opt_screen = OptimalPromptFinder.find_optimal_prompt(
-        anova_res, strategy="screen_best"
-    )
+    with pytest.warns(DeprecationWarning, match="OptimalPromptFinder"):
+        opt_screen = OptimalPromptFinder.find_optimal_prompt(
+            anova_res, strategy="screen_best"
+        )
     assert opt_screen.optimal_factor_levels["A"] == 1
     assert opt_screen.optimal_factor_levels["B"] == 0
     assert opt_screen.predicted_optimal_score > 0.85
 
     # 3. Interaction-2FI strategy models the antagonistic A:B interaction and selects (A=1, B=0)
-    opt_2fi = OptimalPromptFinder.find_optimal_prompt(
-        anova_res, strategy="interaction_2fi"
-    )
+    with pytest.warns(DeprecationWarning, match="OptimalPromptFinder"):
+        opt_2fi = OptimalPromptFinder.find_optimal_prompt(
+            anova_res, strategy="interaction_2fi"
+        )
     assert opt_2fi.optimal_factor_levels["A"] == 1
     assert opt_2fi.optimal_factor_levels["B"] == 0
     assert opt_2fi.predicted_optimal_score > 0.85
 
     # 4. Auto strategy detects strong epistasis in Res V and selects interaction_2fi
-    opt_auto = OptimalPromptFinder.find_optimal_prompt(anova_res, strategy="auto")
+    with pytest.warns(DeprecationWarning, match="OptimalPromptFinder"):
+        opt_auto = OptimalPromptFinder.find_optimal_prompt(anova_res, strategy="auto")
     assert opt_auto.strategy == "interaction_2fi"
     assert opt_auto.optimal_factor_levels["A"] == 1
     assert opt_auto.optimal_factor_levels["B"] == 0
@@ -400,7 +418,10 @@ def test_anova_lazy_statsmodels_missing_raises_actionable_import_error(
     ):
         monkeypatch.setitem(sys.modules, mod_name, None)
 
-    with pytest.raises(ImportError, match=r"prompt-prism\[legacy\]"):
+    with (
+        pytest.warns(DeprecationWarning, match="ANOVAEngine"),
+        pytest.raises(ImportError, match=r"prompt-prism\[legacy\]"),
+    ):
         ANOVAEngine.run_anova(
             data=synthetic_factorial_dataset,
             factor_cols=["A", "B"],

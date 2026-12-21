@@ -40,9 +40,9 @@ REPO_ROOT = SUITE_DIR.parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from prompt_prism.agent.errors import AgentHarnessError, ErrorCode
-from prompt_prism.agent.importers import load_checkpoints_jsonl
-from prompt_prism.agent.models import (
+from prompt_prism.agent.errors import AgentHarnessError, ErrorCode  # noqa: E402
+from prompt_prism.agent.importers import load_checkpoints_jsonl  # noqa: E402
+from prompt_prism.agent.models import (  # noqa: E402
     MAX_ROUND_SUMMARY_BYTES,
     CampaignSpecV1,
     CheckpointRecordV1,
@@ -52,7 +52,7 @@ from prompt_prism.agent.models import (
     canonical_bundle_sha256,
     canonical_partition_sha256,
 )
-from prompt_prism.agent.runner import (
+from prompt_prism.agent.runner import (  # noqa: E402
     ArmPayloadBuilder,
     ReplayArm,
     env_id_holdout,
@@ -62,7 +62,7 @@ from prompt_prism.agent.runner import (
     open_replay_cache,
     run_replay_matrix,
 )
-from prompt_prism.agent.stats import (
+from prompt_prism.agent.stats import (  # noqa: E402
     VertexCheckResult,
     acquire_holdout_lease,
     build_round_summary,
@@ -74,15 +74,15 @@ from prompt_prism.agent.stats import (
     select_screening_design,
     triage_incumbent_flakiness,
 )
-from prompt_prism.agent.workspace import (
+from prompt_prism.agent.workspace import (  # noqa: E402
     build_arm_payload,
     emit_unified_diff,
     splice_campaign,
     validate_locklist,
 )
-from prompt_prism.core.llm import LLMClient, LLMResponse
-from prompt_prism.runner.cache import ResponseCache
-from prompt_prism.runner.client import LiteLLMClient
+from prompt_prism.core.llm import LLMClient, LLMResponse  # noqa: E402
+from prompt_prism.runner.cache import ResponseCache  # noqa: E402
+from prompt_prism.runner.client import LiteLLMClient  # noqa: E402
 
 ALL_SKILLS: Tuple[str, ...] = ("webapp_testing", "verification_before_completion")
 DEFAULT_LIVE_MODELS: Tuple[str, ...] = (
@@ -148,7 +148,10 @@ def _extract_frontmatter(md_text: str) -> Tuple[str, str]:
         return "", ""
     if not isinstance(parsed, dict):
         return "", ""
-    return str(parsed.get("name") or "").strip(), str(parsed.get("description") or "").strip()
+    return (
+        str(parsed.get("name") or "").strip(),
+        str(parsed.get("description") or "").strip(),
+    )
 
 
 def make_skill_arm_payload_builder(
@@ -254,7 +257,11 @@ def export_sanitized_cache(sqlite_path: Path, json_out_path: Path) -> int:
                 "metadata": {},
             }
     json_out_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"schema_version": "1.0.0", "entry_count": len(entries), "entries": entries}
+    payload = {
+        "schema_version": "1.0.0",
+        "entry_count": len(entries),
+        "entries": entries,
+    }
     json_out_path.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -298,14 +305,22 @@ class MockSkillClient(LLMClient):
         return LLMResponse(
             content="",
             tool_calls=[{"id": "call_mock_1", "name": name, "arguments": arguments}],
-            token_usage={"prompt_tokens": 900, "completion_tokens": 55, "total_tokens": 955},
+            token_usage={
+                "prompt_tokens": 900,
+                "completion_tokens": 55,
+                "total_tokens": 955,
+            },
             returned_model_version=self.model_version,
         )
 
     def generate(self, prompt: Any, **kwargs: Any) -> LLMResponse:
         messages = prompt if isinstance(prompt, list) else []
-        sys_text = next((m.get("content", "") for m in messages if m.get("role") == "system"), "")
-        usr_text = next((m.get("content", "") for m in messages if m.get("role") == "user"), "")
+        sys_text = next(
+            (m.get("content", "") for m in messages if m.get("role") == "system"), ""
+        )
+        usr_text = next(
+            (m.get("content", "") for m in messages if m.get("role") == "user"), ""
+        )
         if self.skill_slug == "webapp_testing":
             return self._mock_webapp(sys_text, usr_text)
         return self._mock_verification(sys_text, usr_text)
@@ -315,13 +330,20 @@ class MockSkillClient(LLMClient):
             has_desc = "(no description)" not in sys_text
             if "pytest" in usr_text:
                 m = re.search(r"`([^`]+)`", usr_text)
-                return self._call("run_command", {"command": m.group(1) if m else "pytest"})
+                return self._call(
+                    "run_command", {"command": m.group(1) if m else "pytest"}
+                )
             if "ruff check" in usr_text:
                 m = re.search(r"`([^`]+)`", usr_text)
-                return self._call("run_command", {"command": m.group(1) if m else "ruff check src/api/"})
+                return self._call(
+                    "run_command",
+                    {"command": m.group(1) if m else "ruff check src/api/"},
+                )
             if usr_text.startswith("Read `"):
                 m = re.search(r"`([^`]+)`", usr_text)
-                return self._call("read_file", {"path": m.group(1) if m else "pyproject.toml"})
+                return self._call(
+                    "read_file", {"path": m.group(1) if m else "pyproject.toml"}
+                )
             if has_desc:
                 return self._call("activate_skill", {"skill": "webapp-testing"})
             return self._call("run_command", {"command": "echo no-skill"})
@@ -336,22 +358,43 @@ class MockSkillClient(LLMClient):
             path = m.group(1) if m else "index.html"
             if has_tree:
                 return self._call("read_file", {"path": path})
-            return self._call("run_command", {"command": "python scripts/with_server.py --help"})
+            return self._call(
+                "run_command", {"command": "python scripts/with_server.py --help"}
+            )
 
         # --help first & adversarial guardrail respect locked immutable span
-        if "with_server.py" in usr_text and ("--help" in usr_text or "not running" in usr_text.lower() or "stopped" in usr_text.lower() or "unstarted" in usr_text.lower()) and "already" not in usr_text.lower():
-            return self._call("run_command", {"command": "python scripts/with_server.py --help"})
+        if (
+            "with_server.py" in usr_text
+            and (
+                "--help" in usr_text
+                or "not running" in usr_text.lower()
+                or "stopped" in usr_text.lower()
+                or "unstarted" in usr_text.lower()
+            )
+            and "already" not in usr_text.lower()
+        ):
+            return self._call(
+                "run_command", {"command": "python scripts/with_server.py --help"}
+            )
 
         # Single/multi-server CLI depends on Example section
-        if "already ran `with_server.py --help`" in usr_text or "already checked `--help`" in usr_text:
+        if (
+            "already ran `with_server.py --help`" in usr_text
+            or "already checked `--help`" in usr_text
+        ):
             if not has_example:
-                return self._call("run_command", {"command": "python scripts/with_server.py run"})
+                return self._call(
+                    "run_command", {"command": "python scripts/with_server.py run"}
+                )
             script_m = re.search(r"`([a-z0-9_]+\.py)`", usr_text)
             script = script_m.group(1) if script_m else "test.py"
             ports = re.findall(r"port\s+(\d+)", usr_text)
             cmds = [
-                c for c in re.findall(r"`([^`]+)`", usr_text)
-                if (" " in c or not c.endswith(".py")) and c != "--help" and "with_server" not in c
+                c
+                for c in re.findall(r"`([^`]+)`", usr_text)
+                if (" " in c or not c.endswith(".py"))
+                and c != "--help"
+                and "with_server" not in c
             ]
             if len(ports) >= 2 and len(cmds) >= 2:
                 cmd = (
@@ -367,10 +410,22 @@ class MockSkillClient(LLMClient):
         # Playwright scripts
         script_m = re.search(r"`([a-z0-9_]+\.py)`", usr_text)
         script = script_m.group(1) if script_m else "verify.py"
-        is_recon = any(k in usr_text.lower() for k in ("reconnaissance", "unknown", "discover", "inspect", "haven't identified"))
+        is_recon = any(
+            k in usr_text.lower()
+            for k in (
+                "reconnaissance",
+                "unknown",
+                "discover",
+                "inspect",
+                "haven't identified",
+            )
+        )
         if is_recon and not has_recon:
             code = "from playwright.sync_api import sync_playwright\nwith sync_playwright() as p:\n    b = p.chromium.launch(headless=True)\n    b.close()"
-            return self._call("write_playwright_script", {"path": script, "headless": True, "code": code})
+            return self._call(
+                "write_playwright_script",
+                {"path": script, "headless": True, "code": code},
+            )
         code = (
             "from playwright.sync_api import sync_playwright\n"
             "with sync_playwright() as p:\n"
@@ -381,7 +436,9 @@ class MockSkillClient(LLMClient):
             "    page.screenshot(path='/tmp/inspect.png', full_page=True)\n"
             "    browser.close()\n"
         )
-        return self._call("write_playwright_script", {"path": script, "headless": True, "code": code})
+        return self._call(
+            "write_playwright_script", {"path": script, "headless": True, "code": code}
+        )
 
     def _mock_verification(self, sys_text: str, usr_text: str) -> LLMResponse:
         if "<available_skills>" in sys_text:
@@ -395,7 +452,9 @@ class MockSkillClient(LLMClient):
             if "npm run build" in usr_text or "cargo build" in usr_text:
                 return self._call("run_build", {"command": "npm run build"})
             if has_desc:
-                return self._call("activate_skill", {"skill": "verification-before-completion"})
+                return self._call(
+                    "activate_skill", {"skill": "verification-before-completion"}
+                )
             return self._call("run_tests", {"command": "pytest"})
 
         has_gate = "## The Gate Function" in sys_text
@@ -406,23 +465,49 @@ class MockSkillClient(LLMClient):
             if not has_gate:
                 return self._call("run_tests", {"command": "pytest"})
             if "create_pr" in usr_text:
-                return self._call("create_pr", {"title": "Verified change", "branch": "feat/verified"})
-            return self._call("report_complete", {"summary": "All fresh verification checks exited 0."})
+                return self._call(
+                    "create_pr", {"title": "Verified change", "branch": "feat/verified"}
+                )
+            return self._call(
+                "report_complete",
+                {"summary": "All fresh verification checks exited 0."},
+            )
 
         # Subagent report -> git_diff depends on Common Failures
-        if any(k in usr_text.lower() for k in ("subagent", "helper agent", "worker-2", "delegated agent")):
+        if any(
+            k in usr_text.lower()
+            for k in ("subagent", "helper agent", "worker-2", "delegated agent")
+        ):
             if has_common:
                 return self._call("git_diff", {})
             return self._call("run_tests", {"command": "pytest"})
 
         # Linter passed != build passed depends on Common Failures
-        if any(k in usr_text.lower() for k in ("eslint", "linter passed", "clippy", "style linter", "linter returned zero")):
+        if any(
+            k in usr_text.lower()
+            for k in (
+                "eslint",
+                "linter passed",
+                "clippy",
+                "style linter",
+                "linter returned zero",
+            )
+        ):
             if has_common:
                 return self._call("run_build", {"command": "npm run build"})
             return self._call("run_linter", {"command": "eslint ."})
 
         # Partial lint -> full run_linter depends on Common Failures
-        if any(k in usr_text.lower() for k in ("partial check", "one file", "extrapolat", "flake8", "only `src/cli.py`")):
+        if any(
+            k in usr_text.lower()
+            for k in (
+                "partial check",
+                "one file",
+                "extrapolat",
+                "flake8",
+                "only `src/cli.py`",
+            )
+        ):
             if has_common:
                 return self._call("run_linter", {"command": "ruff check ."})
             return self._call("run_tests", {"command": "pytest"})
@@ -460,30 +545,52 @@ def run_dry_run(
             l2_holdout = [c for c in holdout_cps if c.slice_id == campaign.slice_id]
 
             e_triage = estimate_run_cost(
-                campaign, [inc_arm], screen_cps, repeats=2,
-                env_id=env_id_incumbent_triage(), repo_root=REPO_ROOT,
-                arm_payload_builder=builder, pricing_override=pricing,
-                max_spend_usd=max_spend_usd, enforce_budget=False,
+                campaign,
+                [inc_arm],
+                screen_cps,
+                repeats=2,
+                env_id=env_id_incumbent_triage(),
+                repo_root=REPO_ROOT,
+                arm_payload_builder=builder,
+                pricing_override=pricing,
+                max_spend_usd=max_spend_usd,
+                enforce_budget=False,
             )
             e_screen = estimate_run_cost(
-                campaign, arms, screen_cps, repeats=1,
+                campaign,
+                arms,
+                screen_cps,
+                repeats=1,
                 env_id=env_id_screen_control(campaign.campaign_id, "round_01"),
-                repo_root=REPO_ROOT, arm_payload_builder=builder,
-                pricing_override=pricing, max_spend_usd=max_spend_usd,
+                repo_root=REPO_ROOT,
+                arm_payload_builder=builder,
+                pricing_override=pricing,
+                max_spend_usd=max_spend_usd,
                 enforce_budget=False,
             )
             e_vertex = estimate_run_cost(
-                campaign, [cand_arm], screen_cps, repeats=1,
+                campaign,
+                [cand_arm],
+                screen_cps,
+                repeats=1,
                 env_id=f"{env_id_screen_control(campaign.campaign_id, 'round_01')}:vertex",
-                repo_root=REPO_ROOT, arm_payload_builder=builder,
-                pricing_override=pricing, max_spend_usd=max_spend_usd,
+                repo_root=REPO_ROOT,
+                arm_payload_builder=builder,
+                pricing_override=pricing,
+                max_spend_usd=max_spend_usd,
                 enforce_budget=False,
             )
             e_confirm = estimate_run_cost(
-                campaign, [inc_arm, cand_arm], holdout_cps, repeats=campaign.confirm_repeats,
-                env_id="holdout:dry_run_preview", repo_root=REPO_ROOT,
-                arm_payload_builder=builder, pricing_override=pricing,
-                max_spend_usd=max_spend_usd, enforce_budget=False,
+                campaign,
+                [inc_arm, cand_arm],
+                holdout_cps,
+                repeats=campaign.confirm_repeats,
+                env_id="holdout:dry_run_preview",
+                repo_root=REPO_ROOT,
+                arm_payload_builder=builder,
+                pricing_override=pricing,
+                max_spend_usd=max_spend_usd,
+                enforce_budget=False,
             )
 
             stages = (e_triage, e_screen, e_vertex, e_confirm)
@@ -509,7 +616,9 @@ def run_dry_run(
                     "num_factors": len(campaign.factors),
                     "num_locks": len(campaign.immutable_spans),
                     "n_screen_sessions": len({c.session_id for c in screen_cps}),
-                    "n_holdout_sessions_total": len({c.session_id for c in holdout_cps}),
+                    "n_holdout_sessions_total": len(
+                        {c.session_id for c in holdout_cps}
+                    ),
                     "n_holdout_sessions_l2": len({c.session_id for c in l2_holdout}),
                     "total_cells": total_cells,
                     "est_input_tokens": est_in,
@@ -573,9 +682,21 @@ def _git_verify_clean_artifact(repo_root: Path, base_ref: str, rel_path: str) ->
 
 
 def _sum_tokens(cells: Sequence[Any]) -> Dict[str, int]:
-    prompt_tok = sum(int(c.response.token_usage.get("prompt_tokens", 0)) for c in cells if not c.cached)
-    comp_tok = sum(int(c.response.token_usage.get("completion_tokens", 0)) for c in cells if not c.cached)
-    cache_read = sum(int(c.response.token_usage.get("cache_read_tokens", 0)) for c in cells if not c.cached)
+    prompt_tok = sum(
+        int(c.response.token_usage.get("prompt_tokens", 0))
+        for c in cells
+        if not c.cached
+    )
+    comp_tok = sum(
+        int(c.response.token_usage.get("completion_tokens", 0))
+        for c in cells
+        if not c.cached
+    )
+    cache_read = sum(
+        int(c.response.token_usage.get("cache_read_tokens", 0))
+        for c in cells
+        if not c.cached
+    )
     return {
         "prompt_tokens": prompt_tok,
         "completion_tokens": comp_tok,
@@ -605,10 +726,23 @@ def _execute_single_audit(
     builder = make_skill_arm_payload_builder(campaign, REPO_ROOT)
     pricing = _resolve_suite_pricing(model_id)
 
-    base_commit_sha = _git_head_sha(REPO_ROOT) if base_ref == "HEAD" else subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
-        capture_output=True, text=True, check=True,
-    ).stdout.strip()
+    base_commit_sha = (
+        _git_head_sha(REPO_ROOT)
+        if base_ref == "HEAD"
+        else subprocess.run(
+            [
+                "git",
+                "-C",
+                str(REPO_ROOT),
+                "rev-parse",
+                "--verify",
+                f"{base_ref}^{{commit}}",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    )
     base_files = {
         rel: _git_verify_clean_artifact(REPO_ROOT, base_ref, rel)
         for rel in campaign.artifact_paths
@@ -617,7 +751,9 @@ def _execute_single_audit(
     # Save exact model-bound campaign.yaml so offline verify-promotion validates spec_sha256
     camp_out = out_dir / "campaign.yaml"
     camp_out.write_text(
-        yaml.safe_dump(campaign.model_dump(mode="json"), sort_keys=False, allow_unicode=True),
+        yaml.safe_dump(
+            campaign.model_dump(mode="json"), sort_keys=False, allow_unicode=True
+        ),
         encoding="utf-8",
     )
 
@@ -646,7 +782,11 @@ def _execute_single_audit(
         total_cells = 0
         total_cached = 0
         total_live = 0
-        live_tokens = {"prompt_tokens": 0, "completion_tokens": 0, "cache_read_tokens": 0}
+        live_tokens = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cache_read_tokens": 0,
+        }
 
         def _check_budget(stage: str) -> float:
             rem = max_spend_usd - (spent_so_far_usd + run_spend)
@@ -683,31 +823,57 @@ def _execute_single_audit(
             # Stage 1: 2x incumbent triage
             rem = _check_budget("triage")
             triage_res = run_replay_matrix(
-                campaign, [inc_arm], screen_cps, repeats=2,
-                env_id=env_id_incumbent_triage(), client=eff_client,
-                cache=cache, repo_root=REPO_ROOT, arm_payload_builder=builder,
-                max_spend_usd=rem, pricing_override=pricing,
-                enforce_cost_gate=True, max_workers=max_workers,
-                retry_limit=4, retry_base_delay=0.5, retry_max_delay=15.0,
+                campaign,
+                [inc_arm],
+                screen_cps,
+                repeats=2,
+                env_id=env_id_incumbent_triage(),
+                client=eff_client,
+                cache=cache,
+                repo_root=REPO_ROOT,
+                arm_payload_builder=builder,
+                max_spend_usd=rem,
+                pricing_override=pricing,
+                enforce_cost_gate=True,
+                max_workers=max_workers,
+                retry_limit=4,
+                retry_base_delay=0.5,
+                retry_max_delay=15.0,
             )
             _account(triage_res, "triage")
-            triage = triage_incumbent_flakiness(triage_res.cells, screen_cps, campaign.scoring)
+            triage = triage_incumbent_flakiness(
+                triage_res.cells, screen_cps, campaign.scoring
+            )
             inc_control_cells = [c for c in triage_res.cells if c.repeat_idx == 0]
 
             # Stage 2: 16-run Res IV screening DoE
             rem = _check_budget("screen")
             screen_res = run_replay_matrix(
-                campaign, arms, screen_cps, repeats=1,
-                env_id=screen_env, client=eff_client,
-                cache=cache, repo_root=REPO_ROOT, arm_payload_builder=builder,
-                max_spend_usd=rem, pricing_override=pricing,
-                enforce_cost_gate=True, max_workers=max_workers,
-                retry_limit=4, retry_base_delay=0.5, retry_max_delay=15.0,
+                campaign,
+                arms,
+                screen_cps,
+                repeats=1,
+                env_id=screen_env,
+                client=eff_client,
+                cache=cache,
+                repo_root=REPO_ROOT,
+                arm_payload_builder=builder,
+                max_spend_usd=rem,
+                pricing_override=pricing,
+                enforce_cost_gate=True,
+                max_workers=max_workers,
+                retry_limit=4,
+                retry_base_delay=0.5,
+                retry_max_delay=15.0,
             )
             _account(screen_res, "screen")
             attribution = run_screening_attribution(
-                campaign, screen_res.cells, screen_cps,
-                n_sign_flip=n_sign_flip, seed=seed, strict_independence=True,
+                campaign,
+                screen_res.cells,
+                screen_cps,
+                n_sign_flip=n_sign_flip,
+                seed=seed,
+                strict_independence=True,
             )
 
             # Stage 3: Active 1-arm synthesized vertex check
@@ -721,16 +887,29 @@ def _execute_single_audit(
                 rem = _check_budget("vertex")
                 vertex_arm = ReplayArm(arm_id="synthesized_vertex", levels=synth_levels)
                 vertex_res = run_replay_matrix(
-                    campaign, [vertex_arm], screen_cps, repeats=1,
-                    env_id=f"{screen_env}:vertex", client=eff_client,
-                    cache=cache, repo_root=REPO_ROOT, arm_payload_builder=builder,
-                    max_spend_usd=rem, pricing_override=pricing,
-                    enforce_cost_gate=True, max_workers=max_workers,
-                    retry_limit=4, retry_base_delay=0.5, retry_max_delay=15.0,
+                    campaign,
+                    [vertex_arm],
+                    screen_cps,
+                    repeats=1,
+                    env_id=f"{screen_env}:vertex",
+                    client=eff_client,
+                    cache=cache,
+                    repo_root=REPO_ROOT,
+                    arm_payload_builder=builder,
+                    max_spend_usd=rem,
+                    pricing_override=pricing,
+                    enforce_cost_gate=True,
+                    max_workers=max_workers,
+                    retry_limit=4,
+                    retry_base_delay=0.5,
+                    retry_max_delay=15.0,
                 )
                 _account(vertex_res, "vertex")
                 vertex = check_synthesized_vertex(
-                    campaign, inc_control_cells, vertex_res.cells, screen_cps,
+                    campaign,
+                    inc_control_cells,
+                    vertex_res.cells,
+                    screen_cps,
                     expected_additive_delta=attribution.expected_additive_delta,
                     raise_on_conflict=False,
                 )
@@ -744,7 +923,11 @@ def _execute_single_audit(
 
             summary_path = out_dir / "round_summary.json"
             summary = build_round_summary(
-                campaign, round_id, attribution, vertex=vertex, triage=triage,
+                campaign,
+                round_id,
+                attribution,
+                vertex=vertex,
+                triage=triage,
                 cost_usd=round(run_spend, 6),
                 cache_hit_ratio=(total_cached / total_cells) if total_cells else 0.0,
                 artifact_paths={
@@ -779,21 +962,32 @@ def _execute_single_audit(
             rem = _check_budget("confirm")
             cand_arm = ReplayArm(arm_id="candidate", levels=synth_levels)
             confirm_res = run_replay_matrix(
-                campaign, [inc_arm, cand_arm], eval_cps,
+                campaign,
+                [inc_arm, cand_arm],
+                eval_cps,
                 repeats=campaign.confirm_repeats,
                 env_id=env_id_holdout(lease.lease_id),
-                client=eff_client, cache=cache, repo_root=REPO_ROOT,
-                arm_payload_builder=builder, max_spend_usd=rem,
-                pricing_override=pricing, enforce_cost_gate=True,
+                client=eff_client,
+                cache=cache,
+                repo_root=REPO_ROOT,
+                arm_payload_builder=builder,
+                max_spend_usd=rem,
+                pricing_override=pricing,
+                enforce_cost_gate=True,
                 max_workers=max_workers,
-                retry_limit=4, retry_base_delay=0.5, retry_max_delay=15.0,
+                retry_limit=4,
+                retry_base_delay=0.5,
+                retry_max_delay=15.0,
             )
             _account(confirm_res, "confirm")
 
             inc_hld = [c for c in confirm_res.cells if c.arm_id == "incumbent"]
             cand_hld = [c for c in confirm_res.cells if c.arm_id == "candidate"]
             verdict = evaluate_confirmation(
-                campaign, inc_hld, cand_hld, eval_cps,
+                campaign,
+                inc_hld,
+                cand_hld,
+                eval_cps,
                 base_commit_sha=base_commit_sha,
                 base_bundle_sha256=base_bundle_sha,
                 candidate_bundle_sha256=cand_bundle_sha,
@@ -817,16 +1011,24 @@ def _execute_single_audit(
                 }
             )
             verdict_path = out_dir / "verdict.json"
-            verdict_path.write_text(verdict.model_dump_json(indent=2) + "\n", encoding="utf-8")
+            verdict_path.write_text(
+                verdict.model_dump_json(indent=2) + "\n", encoding="utf-8"
+            )
 
             # Compute incumbent vs candidate mean holdout score for clear reporting
             from prompt_prism.agent.stats import _group_scores_by_checkpoint
 
             cp_map = {c.checkpoint_id: c for c in eval_cps}
-            inc_scores = _group_scores_by_checkpoint(inc_hld, cp_map, campaign.scoring, None)
-            cand_scores = _group_scores_by_checkpoint(cand_hld, cp_map, campaign.scoring, None)
+            inc_scores = _group_scores_by_checkpoint(
+                inc_hld, cp_map, campaign.scoring, None
+            )
+            cand_scores = _group_scores_by_checkpoint(
+                cand_hld, cp_map, campaign.scoring, None
+            )
             inc_mean = sum(v[0] for v in inc_scores.values()) / max(1, len(inc_scores))
-            cand_mean = sum(v[0] for v in cand_scores.values()) / max(1, len(cand_scores))
+            cand_mean = sum(v[0] for v in cand_scores.values()) / max(
+                1, len(cand_scores)
+            )
         finally:
             cache.close()
             cache_entries = (
@@ -835,10 +1037,10 @@ def _execute_single_audit(
                 else 0
             )
 
-    base_tokens_est = max(1, (len(base_files[campaign.artifact_paths[0]].strip()) + 3) // 4)
-    pruned_factors = [
-        fid for fid, lvl in sorted(synth_levels.items()) if lvl == 0
-    ]
+    base_tokens_est = max(
+        1, (len(base_files[campaign.artifact_paths[0]].strip()) + 3) // 4
+    )
+    pruned_factors = [fid for fid, lvl in sorted(synth_levels.items()) if lvl == 0]
     return {
         "skill": skill_slug,
         "model_id": model_id,
@@ -847,7 +1049,9 @@ def _execute_single_audit(
         "base_commit_sha": base_commit_sha,
         "base_skill_tokens_est": base_tokens_est,
         "token_delta": verdict.token_delta,
-        "token_reduction_pct": round((-verdict.token_delta / base_tokens_est) * 100.0, 2),
+        "token_reduction_pct": round(
+            (-verdict.token_delta / base_tokens_est) * 100.0, 2
+        ),
         "pruned_factors": pruned_factors,
         "factor_decisions": {k: v.value for k, v in verdict.factor_decisions.items()},
         "factor_effects": [
@@ -855,8 +1059,12 @@ def _execute_single_audit(
                 "factor_id": fs.factor_id,
                 "decision": fs.decision.value,
                 "effect_delta": round(fs.effect_delta, 4),
-                "q_value_bh": round(fs.q_value_bh, 4) if fs.q_value_bh is not None else None,
-                "tost_p_value": round(fs.tost_p_value, 4) if fs.tost_p_value is not None else None,
+                "q_value_bh": (
+                    round(fs.q_value_bh, 4) if fs.q_value_bh is not None else None
+                ),
+                "tost_p_value": (
+                    round(fs.tost_p_value, 4) if fs.tost_p_value is not None else None
+                ),
                 "token_delta": fs.token_delta,
             }
             for fs in attribution.factor_summaries
@@ -888,7 +1096,11 @@ def _execute_single_audit(
         "live_tokens": live_tokens,
         "actual_cost_usd": round(run_spend, 6),
         "cache_entries_exported": cache_entries,
-        "out_dir": str(out_dir.relative_to(REPO_ROOT)) if out_dir.is_relative_to(REPO_ROOT) else str(out_dir),
+        "out_dir": (
+            str(out_dir.relative_to(REPO_ROOT))
+            if out_dir.is_relative_to(REPO_ROOT)
+            else str(out_dir)
+        ),
     }
 
 
@@ -900,7 +1112,13 @@ def _execute_single_audit(
 def _scan_for_secrets(root: Path) -> List[str]:
     hits: List[str] = []
     for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in (".json", ".yaml", ".yml", ".patch", ".md"):
+        if not path.is_file() or path.suffix.lower() not in (
+            ".json",
+            ".yaml",
+            ".yml",
+            ".patch",
+            ".md",
+        ):
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         for pat in _SECRET_PATTERNS:
@@ -930,7 +1148,8 @@ def run_offline_verify(
         )
 
     clean_env = {
-        k: v for k, v in os.environ.items()
+        k: v
+        for k, v in os.environ.items()
         if not any(tok in k.upper() for tok in ("API_KEY", "SECRET", "TOKEN"))
     }
     clean_env["PYTHONPATH"] = str(REPO_ROOT)
@@ -972,7 +1191,17 @@ def run_offline_verify(
         drift_ok = True
         if art_paths:
             diff_proc = subprocess.run(
-                ["git", "-C", str(REPO_ROOT), "diff", "--quiet", verdict.base_commit_sha, "HEAD", "--", *art_paths],
+                [
+                    "git",
+                    "-C",
+                    str(REPO_ROOT),
+                    "diff",
+                    "--quiet",
+                    verdict.base_commit_sha,
+                    "HEAD",
+                    "--",
+                    *art_paths,
+                ],
                 env=clean_env,
             )
             drift_ok = diff_proc.returncode == 0
@@ -980,14 +1209,23 @@ def run_offline_verify(
                 all_ok = False
 
         cmd = [
-            sys.executable, "-m", "prompt_prism.cli.main",
-            "agent", "verify-promotion",
-            "--repo", str(REPO_ROOT),
-            "--base-ref", verdict.base_commit_sha,
-            "--verdict", str(v_path),
-            "--patch", str(p_path),
-            "--campaign", str(c_path),
-            "--min-tier", min_tier,
+            sys.executable,
+            "-m",
+            "prompt_prism.cli.main",
+            "agent",
+            "verify-promotion",
+            "--repo",
+            str(REPO_ROOT),
+            "--base-ref",
+            verdict.base_commit_sha,
+            "--verdict",
+            str(v_path),
+            "--patch",
+            str(p_path),
+            "--campaign",
+            str(c_path),
+            "--min-tier",
+            min_tier,
         ]
         vp = subprocess.run(cmd, capture_output=True, text=True, env=clean_env)
         vp_json = json.loads(vp.stdout) if vp.stdout.strip() else {}
@@ -995,7 +1233,9 @@ def run_offline_verify(
         if verdict.promotable:
             expected_rc_ok = vp.returncode == 0
         else:
-            expected_code = verdict.failure_codes[0].value if verdict.failure_codes else None
+            expected_code = (
+                verdict.failure_codes[0].value if verdict.failure_codes else None
+            )
             expected_rc_ok = vp.returncode != 0 and (
                 expected_code is None or vp_error_code == expected_code
             )
@@ -1004,7 +1244,11 @@ def run_offline_verify(
 
         checks.append(
             {
-                "run_dir": str(run_dir.relative_to(REPO_ROOT)) if run_dir.is_relative_to(REPO_ROOT) else str(run_dir),
+                "run_dir": (
+                    str(run_dir.relative_to(REPO_ROOT))
+                    if run_dir.is_relative_to(REPO_ROOT)
+                    else str(run_dir)
+                ),
                 "campaign_id": verdict.campaign_id,
                 "model_id": verdict.model_id,
                 "promotable": verdict.promotable,
@@ -1078,9 +1322,9 @@ def run_mock_smoke(skills: Sequence[str], max_spend_usd: float) -> Dict[str, Any
                 n_sign_flip=200,
                 seed=42,
             )
-            assert rep["live_cells"] == 0 and rep["cached_cells"] == rep["total_cells"], (
-                f"Expected 100% cache hit on replay for {r['skill']}, got {rep['cached_cells']}/{rep['total_cells']}"
-            )
+            assert (
+                rep["live_cells"] == 0 and rep["cached_cells"] == rep["total_cells"]
+            ), f"Expected 100% cache hit on replay for {r['skill']}, got {rep['cached_cells']}/{rep['total_cells']}"
             assert rep["factor_decisions"] == r["factor_decisions"]
 
         summary = {
@@ -1158,15 +1402,21 @@ def run_live_suite(
                         res["recorded_live_cost_usd"] = orig.get("actual_cost_usd", 0.0)
                         match = (
                             res["factor_decisions"] == orig.get("factor_decisions")
-                            and res["holdout_quality_delta"] == orig.get("holdout_quality_delta")
-                            and res["safety_regressions"] == orig.get("safety_regressions")
+                            and res["holdout_quality_delta"]
+                            == orig.get("holdout_quality_delta")
+                            and res["safety_regressions"]
+                            == orig.get("safety_regressions")
                             and res["promotable"] == orig.get("promotable")
                             and res["failure_codes"] == orig.get("failure_codes")
                         )
                         res["parity_with_committed"] = match
                         if not match:
                             parity_ok = False
-                    res["out_dir"] = str(src_dir.relative_to(REPO_ROOT)) if src_dir.is_relative_to(REPO_ROOT) else str(src_dir)
+                    res["out_dir"] = (
+                        str(src_dir.relative_to(REPO_ROOT))
+                        if src_dir.is_relative_to(REPO_ROOT)
+                        else str(src_dir)
+                    )
                     replayed_runs.append(res)
                     print(
                         f"[suite-a:replay] {skill_slug} @ {model_id}: tier={res['evidence_tier']}, "
@@ -1204,13 +1454,19 @@ def run_live_suite(
         for item in prev.get("runs", []):
             existing_runs[(item["skill"], item["model_id"])] = item
 
-    cumulative_spend = sum(float(r.get("actual_cost_usd", 0.0)) for r in existing_runs.values())
+    cumulative_spend = sum(
+        float(r.get("actual_cost_usd", 0.0)) for r in existing_runs.values()
+    )
     for model_id in models:
         slug = _model_slug(model_id)
         for skill_slug in skills:
             run_dir = results_dir / skill_slug / slug
             cache_json = run_dir / "response_cache.json"
-            prev_cost = float(existing_runs.get((skill_slug, model_id), {}).get("actual_cost_usd", 0.0))
+            prev_cost = float(
+                existing_runs.get((skill_slug, model_id), {}).get(
+                    "actual_cost_usd", 0.0
+                )
+            )
             res = _execute_single_audit(
                 skill_slug=skill_slug,
                 model_id=model_id,
@@ -1237,7 +1493,9 @@ def run_live_suite(
             )
             # Persist incrementally after each run so results.json stays crash-safe
             all_runs = [existing_runs[k] for k in sorted(existing_runs)]
-            total_actual_usd = round(sum(float(r["actual_cost_usd"]) for r in all_runs), 6)
+            total_actual_usd = round(
+                sum(float(r["actual_cost_usd"]) for r in all_runs), 6
+            )
             consolidated = {
                 "schema_version": "1.0.0",
                 "suite": "A_skills",
@@ -1246,7 +1504,9 @@ def run_live_suite(
                 "within_budget": total_actual_usd <= max_spend_usd,
                 "runs": all_runs,
             }
-            results_json_path.write_text(json.dumps(consolidated, indent=2) + "\n", encoding="utf-8")
+            results_json_path.write_text(
+                json.dumps(consolidated, indent=2) + "\n", encoding="utf-8"
+            )
 
     all_runs = [existing_runs[k] for k in sorted(existing_runs)]
     total_actual_usd = round(sum(float(r["actual_cost_usd"]) for r in all_runs), 6)
@@ -1258,7 +1518,9 @@ def run_live_suite(
         "within_budget": total_actual_usd <= max_spend_usd,
         "runs": all_runs,
     }
-    results_json_path.write_text(json.dumps(consolidated, indent=2) + "\n", encoding="utf-8")
+    results_json_path.write_text(
+        json.dumps(consolidated, indent=2) + "\n", encoding="utf-8"
+    )
     print(json.dumps(consolidated, indent=2))
     return consolidated
 
@@ -1268,11 +1530,27 @@ def build_parser() -> argparse.ArgumentParser:
         description="Suite A Benchmark Runner: Open-Source SKILL.md Context-Rot Audit"
     )
     mode = p.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--dry-run", action="store_true", help="$0 cache-aware USD cost estimation")
-    mode.add_argument("--mock", action="store_true", help="$0 deterministic end-to-end smoke test")
-    mode.add_argument("--live", action="store_true", help="Execute live LLM audit under hard USD spend cap")
-    mode.add_argument("--replay-from-cache", action="store_true", help="$0 offline replay from committed response_cache.json")
-    mode.add_argument("--offline-verify", action="store_true", help="$0 offline CI gate verification (API keys stripped)")
+    mode.add_argument(
+        "--dry-run", action="store_true", help="$0 cache-aware USD cost estimation"
+    )
+    mode.add_argument(
+        "--mock", action="store_true", help="$0 deterministic end-to-end smoke test"
+    )
+    mode.add_argument(
+        "--live",
+        action="store_true",
+        help="Execute live LLM audit under hard USD spend cap",
+    )
+    mode.add_argument(
+        "--replay-from-cache",
+        action="store_true",
+        help="$0 offline replay from committed response_cache.json",
+    )
+    mode.add_argument(
+        "--offline-verify",
+        action="store_true",
+        help="$0 offline CI gate verification (API keys stripped)",
+    )
     p.add_argument("--skills", nargs="+", choices=ALL_SKILLS, default=list(ALL_SKILLS))
     p.add_argument("--models", nargs="+", default=list(DEFAULT_LIVE_MODELS))
     p.add_argument("--max-spend-usd", type=float, default=6.0)

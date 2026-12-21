@@ -51,13 +51,14 @@ def test_recovers_known_effect():
     df = pd.DataFrame(records)
 
     # Analyze with blocking on sample_id
-    res = ANOVAEngine.run_anova(
-        data=df,
-        factor_cols=["A", "B", "C", "D", "E"],
-        target_col="metric",
-        block_col="sample_id",
-        alpha=0.05,
-    )
+    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
+        res = ANOVAEngine.run_anova(
+            data=df,
+            factor_cols=["A", "B", "C", "D", "E"],
+            target_col="metric",
+            block_col="sample_id",
+            alpha=0.05,
+        )
 
     eff_a = next(e for e in res.main_effects if e.factor_id == "A")
     assert 0.025 < eff_a.effect_delta < 0.035
@@ -96,13 +97,14 @@ def test_null_effects_not_significant():
             )
 
     df = pd.DataFrame(records)
-    res = ANOVAEngine.run_anova(
-        data=df,
-        factor_cols=["A", "B", "C", "D", "E"],
-        target_col="metric",
-        block_col="sample_id",
-        alpha=0.05,
-    )
+    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
+        res = ANOVAEngine.run_anova(
+            data=df,
+            factor_cols=["A", "B", "C", "D", "E"],
+            target_col="metric",
+            block_col="sample_id",
+            alpha=0.05,
+        )
 
     assert len(res.significant_positive_factors) == 0
     assert len(res.significant_negative_factors) == 0
@@ -169,13 +171,14 @@ def test_main_effects_agree_with_anova_table():
             )
 
     df = pd.DataFrame(records)
-    res = ANOVAEngine.run_anova(
-        data=df,
-        factor_cols=["A", "B", "C", "D", "E"],
-        target_col="metric",
-        block_col="sample_id",
-        alpha=0.05,
-    )
+    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
+        res = ANOVAEngine.run_anova(
+            data=df,
+            factor_cols=["A", "B", "C", "D", "E"],
+            target_col="metric",
+            block_col="sample_id",
+            alpha=0.05,
+        )
 
     anova_sig_map = {
         row.source: row.is_significant

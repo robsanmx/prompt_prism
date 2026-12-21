@@ -86,7 +86,6 @@ def test_promotion_gate_status_is_experimental_opt_in_only():
 
 
 @pytest.mark.legacy
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_existing_strategies_remain_backward_compatible_and_default_to_predicted():
     exp = _build_small_experiment()
     dataset = [
@@ -100,14 +99,16 @@ def test_existing_strategies_remain_backward_compatible_and_default_to_predicted
     exp.run(dataset=dataset, client=mock_llm, max_workers=1)
 
     for strategy in ("additive", "screen_best", "interaction_2fi"):
-        rep = exp.analyze(
-            strategy=strategy,
-            include_interactions=(strategy == "interaction_2fi"),
-        )
+        with pytest.warns(DeprecationWarning):
+            rep = exp.analyze(
+                strategy=strategy,
+                include_interactions=(strategy == "interaction_2fi"),
+            )
         assert rep.optimal_recommendation is not None
         assert rep.optimal_recommendation.strategy == strategy
 
-        sel_rep = exp.selection_report(report=rep, strategy=strategy)
+        with pytest.warns(DeprecationWarning):
+            sel_rep = exp.selection_report(report=rep, strategy=strategy)
         assert sel_rep.evidence_state == PromptEvidenceState.PREDICTED
         assert sel_rep.experimental is False
         assert sel_rep.can_display_passing_stability_badge is False
@@ -116,7 +117,6 @@ def test_existing_strategies_remain_backward_compatible_and_default_to_predicted
 
 
 @pytest.mark.legacy
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_evidence_states_distinguish_predicted_confirmation_validated_and_stability_certified():
     exp = _build_small_experiment()
     dataset = [{"id": f"s{i}", "question": "Q", "target": "42"} for i in range(10)]
@@ -125,22 +125,25 @@ def test_evidence_states_distinguish_predicted_confirmation_validated_and_stabil
         client=lambda p: "42" if "Return exact answer:" in p else "0",
         max_workers=1,
     )
-    rep = exp.analyze(strategy="screen_best")
+    with pytest.warns(DeprecationWarning):
+        rep = exp.analyze(strategy="screen_best")
     assert rep.optimal_recommendation is not None
 
     env = _sample_envelope()
 
     # 1. Predicted only (no confirmation split)
-    r_pred = build_selection_report_from_recommendation(rep.optimal_recommendation)
+    with pytest.warns(DeprecationWarning):
+        r_pred = build_selection_report_from_recommendation(rep.optimal_recommendation)
     assert r_pred.evidence_state == "predicted"
     assert r_pred.can_display_passing_stability_badge is False
 
     # 2. Confirmation-validated (disjoint confirmation scores + envelope, no stability certificate)
-    r_conf = build_selection_report_from_recommendation(
-        rep.optimal_recommendation,
-        confirmation_scores=[1.0, 1.0, 0.9, 1.0],
-        confirmation_envelope=env,
-    )
+    with pytest.warns(DeprecationWarning):
+        r_conf = build_selection_report_from_recommendation(
+            rep.optimal_recommendation,
+            confirmation_scores=[1.0, 1.0, 0.9, 1.0],
+            confirmation_envelope=env,
+        )
     assert r_conf.evidence_state == "confirmation-validated"
     assert r_conf.confirmation_score == pytest.approx(0.975)
     assert r_conf.can_display_passing_stability_badge is False
@@ -165,13 +168,14 @@ def test_evidence_states_distinguish_predicted_confirmation_validated_and_stabil
     assert "Certified PASS" in cert_pass.diagnostic_note
     assert cert_pass.is_passing_within_envelope is True
 
-    r_cert = build_selection_report_from_recommendation(
-        rep.optimal_recommendation,
-        confirmation_scores=[0.90] * 40,
-        confirmation_envelope=env,
-        stability_certificate=cert_pass,
-        request_envelope=env,
-    )
+    with pytest.warns(DeprecationWarning):
+        r_cert = build_selection_report_from_recommendation(
+            rep.optimal_recommendation,
+            confirmation_scores=[0.90] * 40,
+            confirmation_envelope=env,
+            stability_certificate=cert_pass,
+            request_envelope=env,
+        )
     assert r_cert.evidence_state == "stability-certified"
     assert r_cert.can_display_passing_stability_badge is True
     assert "STABILITY-CERTIFIED WITHIN ENVELOPE" in r_cert.to_markdown()
@@ -223,7 +227,6 @@ def test_out_of_envelope_requests_refuse_validation_and_cannot_display_passing_b
         cert.validate_request(bad_req, strict=True)
 
 
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_experimental_two_stage_end_to_end_and_missing_env_fail_closed():
     exp = _build_small_experiment()
     dataset = [{"id": f"s{i}", "question": "Q", "target": "42"} for i in range(8)]
@@ -233,15 +236,19 @@ def test_experimental_two_stage_end_to_end_and_missing_env_fail_closed():
         max_workers=1,
     )
 
-    with pytest.raises(ValueError, match="experimental_opt_in=True"):
+    with (
+        pytest.warns(DeprecationWarning),
+        pytest.raises(ValueError, match="experimental_opt_in=True"),
+    ):
         exp.experimental_select_two_stage(
             validation_scores_by_env={}, experimental_opt_in=False
         )
 
     # Populate validation scores for all possible candidate run_ids (screen runs + synthetic >=1000)
-    selector = ExperimentalTwoStageSelector(
-        experimental_opt_in=True, max_candidates=4, n_bootstrap=80
-    )
+    with pytest.warns(DeprecationWarning, match="ExperimentalTwoStageSelector"):
+        selector = ExperimentalTwoStageSelector(
+            experimental_opt_in=True, max_candidates=4, n_bootstrap=80
+        )
     df = exp.last_results.to_dataframe()
     run_levels = {
         int(r.run_id): dict(r.factor_levels) for r in exp.last_results.design.runs
@@ -276,14 +283,15 @@ def test_experimental_two_stage_end_to_end_and_missing_env_fail_closed():
     assert bad_cert.status == "INVALID/OUT_OF_ENVELOPE"
     assert bad_cert.is_passing_within_envelope is False
 
-    rep = exp.experimental_select_two_stage(
-        validation_scores_by_env=val_scores,
-        experimental_opt_in=True,
-        confirmation_scores=[0.94] * 20,
-        confirmation_envelope=env,
-        stability_certificate=bad_cert,
-        request_envelope=env,
-    )
+    with pytest.warns(DeprecationWarning):
+        rep = exp.experimental_select_two_stage(
+            validation_scores_by_env=val_scores,
+            experimental_opt_in=True,
+            confirmation_scores=[0.94] * 20,
+            confirmation_envelope=env,
+            stability_certificate=bad_cert,
+            request_envelope=env,
+        )
     assert rep.experimental is True
     assert rep.selected_factor_levels["B"] == 1
     assert rep.can_display_passing_stability_badge is False
@@ -880,7 +888,8 @@ def test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix():
         client=lambda p: "42" if "Return exact answer:" in p else "0",
         max_workers=1,
     )
-    rec = exp.analyze(strategy="screen_best").optimal_recommendation
+    with pytest.warns(DeprecationWarning):
+        rec = exp.analyze(strategy="screen_best").optimal_recommendation
     assert rec is not None
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", DeprecationWarning)
@@ -889,7 +898,6 @@ def test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix():
 
 
 @pytest.mark.legacy
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_validate_request_blocks_genuine_drop_downgrade_and_preserves_valid_fallbacks():
     """Genuine perturbation drops (d_est >= epsilon) never downgrade to CONFIRMATION_VALIDATED,
     while precision-limited (d_est < epsilon) and absent perturbation data preserve v2.1.0 behavior.
@@ -957,15 +965,17 @@ def test_validate_request_blocks_genuine_drop_downgrade_and_preserves_valid_fall
         client=lambda p: "42" if "Return exact answer:" in p else "0",
         max_workers=1,
     )
-    rec = exp.analyze(strategy="screen_best").optimal_recommendation
+    with pytest.warns(DeprecationWarning):
+        rec = exp.analyze(strategy="screen_best").optimal_recommendation
     assert rec is not None
-    rep_genuine = build_selection_report_from_recommendation(
-        rec,
-        confirmation_scores=[1.0] * 40,
-        confirmation_envelope=env,
-        stability_certificate=cert_genuine,
-        request_envelope=env,
-    )
+    with pytest.warns(DeprecationWarning):
+        rep_genuine = build_selection_report_from_recommendation(
+            rec,
+            confirmation_scores=[1.0] * 40,
+            confirmation_envelope=env,
+            stability_certificate=cert_genuine,
+            request_envelope=env,
+        )
     assert rep_genuine.evidence_state == PromptEvidenceState.PREDICTED
     assert rep_genuine.can_display_passing_stability_badge is False
 

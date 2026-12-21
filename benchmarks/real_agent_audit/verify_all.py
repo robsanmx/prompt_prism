@@ -95,8 +95,19 @@ def _verify_skills_eval_exports() -> List[Dict[str, Any]]:
         winner_skill = export_dir / "winner" / "SKILL.md"
         target_skill = AUDIT_DIR / "skills" / "targets" / slug / "SKILL.md"
 
-        if not all(p.is_file() for p in (cases_path, patch_path, baseline_skill, winner_skill, target_skill)):
-            checks.append({"bundle": slug, "ok": False, "error": "missing required export files"})
+        if not all(
+            p.is_file()
+            for p in (
+                cases_path,
+                patch_path,
+                baseline_skill,
+                winner_skill,
+                target_skill,
+            )
+        ):
+            checks.append(
+                {"bundle": slug, "ok": False, "error": "missing required export files"}
+            )
             continue
 
         manifest = json.loads(cases_path.read_text(encoding="utf-8"))
@@ -139,7 +150,17 @@ def _verify_skills_eval_exports() -> List[Dict[str, Any]]:
                 and (work / "SKILL.md").read_bytes() == winner_skill.read_bytes()
             )
 
-        ok = all([sha_ok, skill_ok, case_count_ok, base_matches_target, lock_ok, shorter_ok, reapply_parity])
+        ok = all(
+            [
+                sha_ok,
+                skill_ok,
+                case_count_ok,
+                base_matches_target,
+                lock_ok,
+                shorter_ok,
+                reapply_parity,
+            ]
+        )
         checks.append(
             {
                 "bundle": slug,
@@ -155,9 +176,17 @@ def _verify_skills_eval_exports() -> List[Dict[str, Any]]:
 
 
 def _verify_spend_and_firewall() -> Dict[str, Any]:
-    suite_a = json.loads((AUDIT_DIR / "skills" / "results" / "results.json").read_text(encoding="utf-8"))
-    suite_b = json.loads((AUDIT_DIR / "instructions" / "results.json").read_text(encoding="utf-8"))
-    suite_c = json.loads((AUDIT_DIR / "mcp_tools" / "results" / "results.json").read_text(encoding="utf-8"))
+    suite_a = json.loads(
+        (AUDIT_DIR / "skills" / "results" / "results.json").read_text(encoding="utf-8")
+    )
+    suite_b = json.loads(
+        (AUDIT_DIR / "instructions" / "results.json").read_text(encoding="utf-8")
+    )
+    suite_c = json.loads(
+        (AUDIT_DIR / "mcp_tools" / "results" / "results.json").read_text(
+            encoding="utf-8"
+        )
+    )
 
     usd_a = float(suite_a["total_actual_cost_usd"])
     usd_b = float(suite_b["total_actual_cost_usd"])
@@ -200,7 +229,8 @@ def _verify_spend_and_firewall() -> Dict[str, Any]:
         "within_20_usd_cap": total_usd <= GLOBAL_USD_CAP,
         "round_summary_count": len(summary_files),
         "max_round_summary_bytes": max_bytes,
-        "within_4kb_firewall": len(summary_files) == 15 and max_bytes <= MAX_ROUND_SUMMARY_BYTES,
+        "within_4kb_firewall": len(summary_files) == 15
+        and max_bytes <= MAX_ROUND_SUMMARY_BYTES,
         "verdict_count": len(verdict_files),
         "promotable_runs": promotable_runs,
         "blocked_runs": blocked_runs,

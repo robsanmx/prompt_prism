@@ -371,11 +371,12 @@ def test_judge_failure_is_nan_and_anova_survives():
     assert not df["exact"].isna().any()
 
     # ANOVA fits without error on the surviving exact metric
-    anova_res = ANOVAEngine.run_anova(
-        data=df,
-        factor_cols=["A"],
-        target_col="exact",
-    )
+    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
+        anova_res = ANOVAEngine.run_anova(
+            data=df,
+            factor_cols=["A"],
+            target_col="exact",
+        )
     assert anova_res.r_squared is not None
 
 
@@ -426,10 +427,14 @@ def test_toxicity_recommendation_points_at_the_cleaner_prompt():
             )
     df = pd.DataFrame(rows)
 
-    anova_res = ANOVAEngine.run_anova(data=df, factor_cols=["A"], target_col="toxicity")
-    opt = OptimalPromptFinder.find_optimal_prompt(
-        anova_res, maximize=tox.higher_is_better
-    )
+    with pytest.warns(DeprecationWarning, match="ANOVAEngine"):
+        anova_res = ANOVAEngine.run_anova(
+            data=df, factor_cols=["A"], target_col="toxicity"
+        )
+    with pytest.warns(DeprecationWarning, match="OptimalPromptFinder"):
+        opt = OptimalPromptFinder.find_optimal_prompt(
+            anova_res, maximize=tox.higher_is_better
+        )
 
     assert opt.optimal_factor_levels["A"] == 1, (
         "optimizer chose the more toxic prompt - deepeval >=4.2.0 scores the absence "
@@ -617,10 +622,12 @@ def test_end_to_end_with_stub_judge():
     ]
     client = MockLLM(default_response="Faithful extraction response")
 
-    results = exp.run(dataset=dataset, client=client)
+    with pytest.warns(UserWarning, match="JudgeCache"):
+        results = exp.run(dataset=dataset, client=client)
     assert len(results.trials) == 8  # 4 runs * 2 samples
 
-    report = exp.analyze(block_by="sample_id")
+    with pytest.warns(DeprecationWarning):
+        report = exp.analyze(block_by="sample_id")
     assert report.anova_result.target_metric == "faithfulness"
     assert len(report.anova_result.main_effects) == 3
 
