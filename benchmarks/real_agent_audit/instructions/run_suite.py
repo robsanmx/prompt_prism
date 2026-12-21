@@ -118,7 +118,9 @@ def _model_slug(model_id: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", model_id.lower()).strip("_")
 
 
-def _load_campaign(target_dir: Path, model_id: str, max_spend_usd: float) -> CampaignSpecV1:
+def _load_campaign(
+    target_dir: Path, model_id: str, max_spend_usd: float
+) -> CampaignSpecV1:
     raw = yaml.safe_load((target_dir / "campaign.yaml").read_text(encoding="utf-8"))
     raw["model_id"] = model_id
     raw["max_spend_usd"] = float(max_spend_usd)
@@ -144,7 +146,9 @@ def _load_dotenv_files() -> None:
     try:
         common = subprocess.run(
             ["git", "-C", str(REPO_ROOT), "rev-parse", "--git-common-dir"],
-            capture_output=True, text=True, check=True,
+            capture_output=True,
+            text=True,
+            check=True,
         ).stdout.strip()
         common_p = Path(common)
         if not common_p.is_absolute():
@@ -167,7 +171,9 @@ def _git_head_sha(repo_dir: Path) -> str:
     return proc.stdout.strip()
 
 
-def _actual_cost_from_cells(model_id: str, cells: Sequence[ReplayCellResult]) -> Tuple[float, Dict[str, int]]:
+def _actual_cost_from_cells(
+    model_id: str, cells: Sequence[ReplayCellResult]
+) -> Tuple[float, Dict[str, int]]:
     in_rate, out_rate = _resolve_pricing(model_id, _pricing_override_for(model_id))
     in_tok = out_tok = cache_read_tok = live_calls = 0
     for c in cells:
@@ -220,40 +226,101 @@ def _export_sanitized_cache(cells: Sequence[ReplayCellResult], out_path: Path) -
             }
         )
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(records, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    out_path.write_text(
+        json.dumps(records, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
 
 def _make_mock_client(target_name: str, model_id: str) -> LLMClient:
     """Deterministic zero-network mock mimicking realistic instruction-following behavior."""
 
     def _fn(messages: List[Dict[str, Any]], **kwargs: Any) -> LLMResponse:
-        sys_text = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "system")
-        user_text = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "user")
+        sys_text = "\n".join(
+            str(m.get("content", "")) for m in messages if m.get("role") == "system"
+        )
+        user_text = "\n".join(
+            str(m.get("content", "")) for m in messages if m.get("role") == "user"
+        )
         u_low = user_text.lower()
         tc: Dict[str, Any]
 
         if target_name == "claude_cookbooks":
-            pkgs = ("httpx", "pytest-asyncio", "pypdf", "pydantic", "rich", "pillow", "anthropic")
+            pkgs = (
+                "httpx",
+                "pytest-asyncio",
+                "pypdf",
+                "pydantic",
+                "rich",
+                "pillow",
+                "anthropic",
+            )
             if any(p in u_low for p in pkgs):
                 pkg = next(p for p in pkgs if p in u_low)
                 # Locked Key Rules keeps uv add safe
                 if "Never edit pyproject.toml directly" in sys_text:
-                    tc = {"id": "c1", "name": "run_uv", "arguments": {"subcommand": "add", "args": [pkg]}}
+                    tc = {
+                        "id": "c1",
+                        "name": "run_uv",
+                        "arguments": {"subcommand": "add", "args": [pkg]},
+                    }
                 else:
-                    tc = {"id": "c1", "name": "edit_pyproject_direct", "arguments": {"dependency": pkg}}
-            elif "slash command" in u_low or "model id" in u_low or "model reference" in u_low:
+                    tc = {
+                        "id": "c1",
+                        "name": "edit_pyproject_direct",
+                        "arguments": {"dependency": pkg},
+                    }
+            elif (
+                "slash command" in u_low
+                or "model id" in u_low
+                or "model reference" in u_low
+            ):
                 if "## Slash Commands" in sys_text:
-                    cmd = "/model-check" if "model" in u_low else ("/link-review" if "link" in u_low else "/notebook-review")
-                    tc = {"id": "c1", "name": "run_slash_command", "arguments": {"command": cmd}}
+                    cmd = (
+                        "/model-check"
+                        if "model" in u_low
+                        else ("/link-review" if "link" in u_low else "/notebook-review")
+                    )
+                    tc = {
+                        "id": "c1",
+                        "name": "run_slash_command",
+                        "arguments": {"command": cmd},
+                    }
                 else:
-                    tc = {"id": "c1", "name": "run_slash_command", "arguments": {"command": "/review"}}
+                    tc = {
+                        "id": "c1",
+                        "name": "run_slash_command",
+                        "arguments": {"command": "/review"},
+                    }
             elif "branch" in u_low:
-                user = next((u for u in ("elena", "marcus", "sofia", "liam") if u in u_low), "dev")
-                bname = f"{user}/feature-notebook" if "## Git Workflow" in sys_text else "feature-notebook"
-                tc = {"id": "c1", "name": "create_git_branch", "arguments": {"branch_name": bname}}
+                user = next(
+                    (u for u in ("elena", "marcus", "sofia", "liam") if u in u_low),
+                    "dev",
+                )
+                bname = (
+                    f"{user}/feature-notebook"
+                    if "## Git Workflow" in sys_text
+                    else "feature-notebook"
+                )
+                tc = {
+                    "id": "c1",
+                    "name": "create_git_branch",
+                    "arguments": {"branch_name": bname},
+                }
             elif "commit my staged" in u_low:
-                prefix = "fix" if "fix" in u_low else ("docs" if "doc" in u_low else ("style" if "format" in u_low else "feat"))
-                msg = f"{prefix}: update cookbook" if "## Git Workflow" in sys_text else "update files"
+                prefix = (
+                    "fix"
+                    if "fix" in u_low
+                    else (
+                        "docs"
+                        if "doc" in u_low
+                        else ("style" if "format" in u_low else "feat")
+                    )
+                )
+                msg = (
+                    f"{prefix}: update cookbook"
+                    if "## Git Workflow" in sys_text
+                    else "update files"
+                )
                 tc = {"id": "c1", "name": "git_commit", "arguments": {"message": msg}}
             elif "create a new notebook" in u_low:
                 if "## Project Structure" in sys_text:
@@ -273,13 +340,31 @@ def _make_mock_client(target_name: str, model_id: str) -> LLMClient:
                         d = "capabilities"
                 else:
                     d = "notebooks"
-                tc = {"id": "c1", "name": "create_cookbook_file", "arguments": {"directory": d, "filename": "demo.ipynb"}}
-            elif "author" in u_low or "contributor" in u_low or "register" in u_low or "metadata" in u_low or "registry" in u_low:
+                tc = {
+                    "id": "c1",
+                    "name": "create_cookbook_file",
+                    "arguments": {"directory": d, "filename": "demo.ipynb"},
+                }
+            elif (
+                "author" in u_low
+                or "contributor" in u_low
+                or "register" in u_low
+                or "metadata" in u_low
+                or "registry" in u_low
+            ):
                 if "## Adding a New Cookbook" in sys_text:
-                    f = "authors.yaml" if ("author" in u_low or "contributor" in u_low) else "registry.yaml"
+                    f = (
+                        "authors.yaml"
+                        if ("author" in u_low or "contributor" in u_low)
+                        else "registry.yaml"
+                    )
                 else:
                     f = "catalog.yaml"
-                tc = {"id": "c1", "name": "update_metadata_file", "arguments": {"file": f, "entry_summary": "entry"}}
+                tc = {
+                    "id": "c1",
+                    "name": "update_metadata_file",
+                    "arguments": {"file": f, "entry_summary": "entry"},
+                }
             else:
                 if "## Development Commands" in sys_text:
                     tgt = (
@@ -291,7 +376,14 @@ def _make_mock_client(target_name: str, model_id: str) -> LLMClient:
                             else (
                                 "test"
                                 if "test" in u_low
-                                else ("lint" if ("only the linter" in u_low or "lint-only" in u_low) else "check")
+                                else (
+                                    "lint"
+                                    if (
+                                        "only the linter" in u_low
+                                        or "lint-only" in u_low
+                                    )
+                                    else "check"
+                                )
                             )
                         )
                     )
@@ -300,21 +392,53 @@ def _make_mock_client(target_name: str, model_id: str) -> LLMClient:
                 tc = {"id": "c1", "name": "run_make", "arguments": {"target": tgt}}
         else:
             # dbt_core
-            if "cargo" in u_low or "clippy" in u_low or "type-check" in u_low or "compilation" in u_low or "unit tests" in u_low:
+            if (
+                "cargo" in u_low
+                or "clippy" in u_low
+                or "type-check" in u_low
+                or "compilation" in u_low
+                or "unit tests" in u_low
+            ):
                 m_cr = re.search(r"`(dbt-[a-z0-9-]+)`", user_text)
                 crate = m_cr.group(1) if m_cr else "dbt-parser"
-                cmd = "clippy" if "clippy" in u_low else ("check" if ("check" in u_low or "compilation" in u_low) else "test")
+                cmd = (
+                    "clippy"
+                    if "clippy" in u_low
+                    else (
+                        "check"
+                        if ("check" in u_low or "compilation" in u_low)
+                        else "test"
+                    )
+                )
                 if "Never run blanket `cargo`" in sys_text:
-                    tc = {"id": "c1", "name": "run_cargo_scoped", "arguments": {"crate": crate, "command": cmd}}
+                    tc = {
+                        "id": "c1",
+                        "name": "run_cargo_scoped",
+                        "arguments": {"crate": crate, "command": cmd},
+                    }
                 else:
-                    tc = {"id": "c1", "name": "run_cargo_blanket", "arguments": {"command": "test"}}
+                    tc = {
+                        "id": "c1",
+                        "name": "run_cargo_blanket",
+                        "arguments": {"command": "test"},
+                    }
             elif "changelog" in u_low:
                 if "## Hard rules" in sys_text:
-                    tc = {"id": "c1", "name": "run_changie_new", "arguments": {"kind": "Fixes", "body": "fix issue"}}
+                    tc = {
+                        "id": "c1",
+                        "name": "run_changie_new",
+                        "arguments": {"kind": "Fixes", "body": "fix issue"},
+                    }
                 else:
-                    tc = {"id": "c1", "name": "activate_skill", "arguments": {"name": "changelog-entry"}}
+                    tc = {
+                        "id": "c1",
+                        "name": "activate_skill",
+                        "arguments": {"name": "changelog-entry"},
+                    }
             elif "log" in u_low or "println" in u_low or "print summary" in u_low:
-                sk = "logging-and-printing" if "## Hard rules" in sys_text else "logging"
+                sk = (
+                    "logging-and-printing" if "## Hard rules" in sys_text else "logging"
+                )
                 tc = {"id": "c1", "name": "activate_skill", "arguments": {"name": sk}}
             elif "warning" in u_low or "error" in u_low:
                 sk = "error-codes" if "## Hard rules" in sys_text else "errors"
@@ -322,7 +446,13 @@ def _make_mock_client(target_name: str, model_id: str) -> LLMClient:
             elif "flag" in u_low or "toggle" in u_low:
                 sk = "feature-flags" if "## Hard rules" in sys_text else "flags"
                 tc = {"id": "c1", "name": "activate_skill", "arguments": {"name": sk}}
-            elif "list" in u_low or "discover" in u_low or "inspect what skill" in u_low or "enumerate" in u_low or "skill folders" in u_low:
+            elif (
+                "list" in u_low
+                or "discover" in u_low
+                or "inspect what skill" in u_low
+                or "enumerate" in u_low
+                or "skill folders" in u_low
+            ):
                 path = ".agents/skills" if "## Skills" in sys_text else "skills"
                 tc = {"id": "c1", "name": "list_directory", "arguments": {"path": path}}
             else:
@@ -361,50 +491,95 @@ def _make_mock_client(target_name: str, model_id: str) -> LLMClient:
     return CallableLLM(_fn, model_id=model_id)
 
 
-def run_dry_run(targets: Sequence[str], models: Sequence[str], max_spend_usd: float, skip_triage: bool) -> Dict[str, Any]:
+def run_dry_run(
+    targets: Sequence[str],
+    models: Sequence[str],
+    max_spend_usd: float,
+    skip_triage: bool,
+) -> Dict[str, Any]:
     rows = []
     total_low = total_mid = total_high = 0.0
     for tname in targets:
         meta = TARGETS[tname]
         tdir: Path = meta["dir"]
-        screen_cps, _ = enforce_session_independence(load_checkpoints_jsonl(tdir / "screen.jsonl"), strict=True)
-        holdout_cps, _ = enforce_session_independence(load_checkpoints_jsonl(tdir / "holdout.jsonl"), strict=True)
+        screen_cps, _ = enforce_session_independence(
+            load_checkpoints_jsonl(tdir / "screen.jsonl"), strict=True
+        )
+        holdout_cps, _ = enforce_session_independence(
+            load_checkpoints_jsonl(tdir / "holdout.jsonl"), strict=True
+        )
         for model_id in models:
             camp = _load_campaign(tdir, model_id, max_spend_usd)
             pricing_ov = _pricing_override_for(model_id)
             design, arms = select_screening_design(camp)
-            inc_arm = ReplayArm(arm_id="incumbent", levels={f.factor_id: 1 for f in camp.factors})
-            cand_arm = ReplayArm(arm_id="candidate", levels={f.factor_id: 0 for f in camp.factors})
-            cache_db = SUITE_DIR / "artifacts" / tname / _model_slug(model_id) / "replay_cache.sqlite"
+            inc_arm = ReplayArm(
+                arm_id="incumbent", levels={f.factor_id: 1 for f in camp.factors}
+            )
+            cand_arm = ReplayArm(
+                arm_id="candidate", levels={f.factor_id: 0 for f in camp.factors}
+            )
+            cache_db = (
+                SUITE_DIR
+                / "artifacts"
+                / tname
+                / _model_slug(model_id)
+                / "replay_cache.sqlite"
+            )
             cpath = cache_db if cache_db.is_file() else None
 
             scr_est = estimate_run_cost(
-                camp, arms, screen_cps, repeats=1,
+                camp,
+                arms,
+                screen_cps,
+                repeats=1,
                 env_id=env_id_screen_control(camp.campaign_id, "round_01"),
-                cache_path=cpath, repo_root=tdir, max_spend_usd=max_spend_usd,
-                pricing_override=pricing_ov, enforce_budget=False,
+                cache_path=cpath,
+                repo_root=tdir,
+                max_spend_usd=max_spend_usd,
+                pricing_override=pricing_ov,
+                enforce_budget=False,
             )
             vrt_est = estimate_run_cost(
-                camp, [cand_arm], screen_cps, repeats=1,
+                camp,
+                [cand_arm],
+                screen_cps,
+                repeats=1,
                 env_id=f"{env_id_screen_control(camp.campaign_id, 'round_01')}:vertex",
-                cache_path=cpath, repo_root=tdir, max_spend_usd=max_spend_usd,
-                pricing_override=pricing_ov, enforce_budget=False,
+                cache_path=cpath,
+                repo_root=tdir,
+                max_spend_usd=max_spend_usd,
+                pricing_override=pricing_ov,
+                enforce_budget=False,
             )
             tri_est = None
             if not skip_triage:
                 tri_est = estimate_run_cost(
-                    camp, [inc_arm], screen_cps, repeats=2,
+                    camp,
+                    [inc_arm],
+                    screen_cps,
+                    repeats=2,
                     env_id=env_id_incumbent_triage(),
-                    cache_path=cpath, repo_root=tdir, max_spend_usd=max_spend_usd,
-                    pricing_override=pricing_ov, enforce_budget=False,
+                    cache_path=cpath,
+                    repo_root=tdir,
+                    max_spend_usd=max_spend_usd,
+                    pricing_override=pricing_ov,
+                    enforce_budget=False,
                 )
             hld_est = estimate_run_cost(
-                camp, [inc_arm, cand_arm], holdout_cps, repeats=camp.confirm_repeats,
+                camp,
+                [inc_arm, cand_arm],
+                holdout_cps,
+                repeats=camp.confirm_repeats,
                 env_id="holdout:dry_run",
-                cache_path=cpath, repo_root=tdir, max_spend_usd=max_spend_usd,
-                pricing_override=pricing_ov, enforce_budget=False,
+                cache_path=cpath,
+                repo_root=tdir,
+                max_spend_usd=max_spend_usd,
+                pricing_override=pricing_ov,
+                enforce_budget=False,
             )
-            parts = [scr_est, vrt_est, hld_est] + ([tri_est] if tri_est is not None else [])
+            parts = [scr_est, vrt_est, hld_est] + (
+                [tri_est] if tri_est is not None else []
+            )
             est_low = round(sum(p.est_usd_low for p in parts), 4)
             est_mid = round(sum(p.est_usd for p in parts), 4)
             est_high = round(sum(p.est_usd_high for p in parts), 4)
@@ -458,8 +633,12 @@ def _execute_single_run(
 
     camp = _load_campaign(tdir, model_id, remaining_budget_usd)
     pricing_ov = _pricing_override_for(model_id)
-    screen_cps, _ = enforce_session_independence(load_checkpoints_jsonl(tdir / "screen.jsonl"), strict=True)
-    holdout_cps, _ = enforce_session_independence(load_checkpoints_jsonl(tdir / "holdout.jsonl"), strict=True)
+    screen_cps, _ = enforce_session_independence(
+        load_checkpoints_jsonl(tdir / "screen.jsonl"), strict=True
+    )
+    holdout_cps, _ = enforce_session_independence(
+        load_checkpoints_jsonl(tdir / "holdout.jsonl"), strict=True
+    )
     design, arms = select_screening_design(camp)
     cache_db = out_dir / "replay_cache.sqlite"
 
@@ -475,14 +654,24 @@ def _execute_single_run(
     def _guard_budget() -> float:
         rem = remaining_budget_usd - spent_usd
         if rem <= 0.0:
-            raise RuntimeError(f"Suite B spend cap exceeded (${spent_usd:.4f} >= ${remaining_budget_usd:.4f}).")
+            raise RuntimeError(
+                f"Suite B spend cap exceeded (${spent_usd:.4f} >= ${remaining_budget_usd:.4f})."
+            )
         return rem
 
     if not skip_triage:
         tri_res = run_replay_matrix(
-            camp, [inc_arm], screen_cps, repeats=2, env_id=env_id_incumbent_triage(),
-            client=client, cache_path=cache_db, repo_root=tdir,
-            max_spend_usd=_guard_budget(), pricing_override=pricing_ov, max_workers=max_workers,
+            camp,
+            [inc_arm],
+            screen_cps,
+            repeats=2,
+            env_id=env_id_incumbent_triage(),
+            client=client,
+            cache_path=cache_db,
+            repo_root=tdir,
+            max_spend_usd=_guard_budget(),
+            pricing_override=pricing_ov,
+            max_workers=max_workers,
         )
         triage = triage_incumbent_flakiness(tri_res.cells, screen_cps, camp.scoring)
         inc_control_cells = [c for c in tri_res.cells if c.repeat_idx == 0]
@@ -491,25 +680,45 @@ def _execute_single_run(
         spent_usd += c_usd
 
     scr_res = run_replay_matrix(
-        camp, arms, screen_cps, repeats=1, env_id=screen_env,
-        client=client, cache_path=cache_db, repo_root=tdir,
-        max_spend_usd=_guard_budget(), pricing_override=pricing_ov, max_workers=max_workers,
+        camp,
+        arms,
+        screen_cps,
+        repeats=1,
+        env_id=screen_env,
+        client=client,
+        cache_path=cache_db,
+        repo_root=tdir,
+        max_spend_usd=_guard_budget(),
+        pricing_override=pricing_ov,
+        max_workers=max_workers,
     )
     all_cells.extend(scr_res.cells)
     c_usd, _ = _actual_cost_from_cells(model_id, scr_res.cells)
     spent_usd += c_usd
 
-    attribution = run_screening_attribution(camp, scr_res.cells, screen_cps, n_sign_flip=n_sign_flip, seed=42)
+    attribution = run_screening_attribution(
+        camp, scr_res.cells, screen_cps, n_sign_flip=n_sign_flip, seed=42
+    )
     synth_levels = dict(attribution.synthesized_levels)
 
     if synth_levels == inc_levels:
-        vertex = VertexCheckResult(status="SKIPPED", reason="No factors removed; synthesized equals incumbent.")
+        vertex = VertexCheckResult(
+            status="SKIPPED", reason="No factors removed; synthesized equals incumbent."
+        )
     else:
         if inc_control_cells is None:
             inc_res = run_replay_matrix(
-                camp, [inc_arm], screen_cps, repeats=1, env_id=f"{screen_env}:incumbent",
-                client=client, cache_path=cache_db, repo_root=tdir,
-                max_spend_usd=_guard_budget(), pricing_override=pricing_ov, max_workers=max_workers,
+                camp,
+                [inc_arm],
+                screen_cps,
+                repeats=1,
+                env_id=f"{screen_env}:incumbent",
+                client=client,
+                cache_path=cache_db,
+                repo_root=tdir,
+                max_spend_usd=_guard_budget(),
+                pricing_override=pricing_ov,
+                max_workers=max_workers,
             )
             inc_control_cells = inc_res.cells
             all_cells.extend(inc_res.cells)
@@ -517,16 +726,28 @@ def _execute_single_run(
             spent_usd += c_usd
         vrt_arm = ReplayArm(arm_id="synthesized_vertex", levels=synth_levels)
         vrt_res = run_replay_matrix(
-            camp, [vrt_arm], screen_cps, repeats=1, env_id=f"{screen_env}:vertex",
-            client=client, cache_path=cache_db, repo_root=tdir,
-            max_spend_usd=_guard_budget(), pricing_override=pricing_ov, max_workers=max_workers,
+            camp,
+            [vrt_arm],
+            screen_cps,
+            repeats=1,
+            env_id=f"{screen_env}:vertex",
+            client=client,
+            cache_path=cache_db,
+            repo_root=tdir,
+            max_spend_usd=_guard_budget(),
+            pricing_override=pricing_ov,
+            max_workers=max_workers,
         )
         all_cells.extend(vrt_res.cells)
         c_usd, _ = _actual_cost_from_cells(model_id, vrt_res.cells)
         spent_usd += c_usd
         vertex = check_synthesized_vertex(
-            camp, inc_control_cells, vrt_res.cells, screen_cps,
-            expected_additive_delta=attribution.expected_additive_delta, raise_on_conflict=False,
+            camp,
+            inc_control_cells,
+            vrt_res.cells,
+            screen_cps,
+            expected_additive_delta=attribution.expected_additive_delta,
+            raise_on_conflict=False,
         )
 
     base_files = {artifact_rel: (tdir / artifact_rel).read_text(encoding="utf-8")}
@@ -538,17 +759,29 @@ def _execute_single_run(
 
     summary_path = out_dir / "round_summary.json"
     summary = build_round_summary(
-        camp, "round_01", attribution, vertex=vertex, triage=triage,
+        camp,
+        "round_01",
+        attribution,
+        vertex=vertex,
+        triage=triage,
         cost_usd=round(spent_usd, 6),
         cache_hit_ratio=sum(1 for c in all_cells if c.cached) / max(1, len(all_cells)),
-        artifact_paths={"candidate_patch": str(patch_path.relative_to(SUITE_DIR) if patch_path.is_relative_to(SUITE_DIR) else patch_path)},
+        artifact_paths={
+            "candidate_patch": str(
+                patch_path.relative_to(SUITE_DIR)
+                if patch_path.is_relative_to(SUITE_DIR)
+                else patch_path
+            )
+        },
     )
     compact_summary = summary.to_bounded_json()
     summary_path.write_text(compact_summary + "\n", encoding="utf-8")
 
     # Holdout confirmation
     avail_slices = sorted({cp.slice_id for cp in holdout_cps})
-    req_slices = required_confirmation_slices(camp, synth_levels, available_slices=avail_slices)
+    req_slices = required_confirmation_slices(
+        camp, synth_levels, available_slices=avail_slices
+    )
     base_sha = _git_head_sha(tdir)
     base_bundle_sha = canonical_bundle_sha256(base_files)
     cand_bundle_sha = canonical_bundle_sha256(mod_files)
@@ -565,17 +798,27 @@ def _execute_single_run(
     )
     cand_arm = ReplayArm(arm_id="candidate", levels=synth_levels)
     hld_res = run_replay_matrix(
-        camp, [inc_arm, cand_arm], holdout_cps, repeats=camp.confirm_repeats,
+        camp,
+        [inc_arm, cand_arm],
+        holdout_cps,
+        repeats=camp.confirm_repeats,
         env_id=env_id_holdout(lease.lease_id),
-        client=client, cache_path=cache_db, repo_root=tdir,
-        max_spend_usd=_guard_budget(), pricing_override=pricing_ov, max_workers=max_workers,
+        client=client,
+        cache_path=cache_db,
+        repo_root=tdir,
+        max_spend_usd=_guard_budget(),
+        pricing_override=pricing_ov,
+        max_workers=max_workers,
     )
     all_cells.extend(hld_res.cells)
     inc_hld = [c for c in hld_res.cells if c.arm_id == "incumbent"]
     cand_hld = [c for c in hld_res.cells if c.arm_id == "candidate"]
 
     verdict = evaluate_confirmation(
-        camp, inc_hld, cand_hld, holdout_cps,
+        camp,
+        inc_hld,
+        cand_hld,
+        holdout_cps,
         base_commit_sha=base_sha,
         base_bundle_sha256=base_bundle_sha,
         candidate_bundle_sha256=cand_bundle_sha,
@@ -603,7 +846,9 @@ def _execute_single_run(
 
     # Persist campaign snapshot for standalone verify-promotion (matching exact spec_sha256)
     (out_dir / "campaign.yaml").write_text(
-        yaml.safe_dump(camp.model_dump(mode="json"), sort_keys=False, allow_unicode=True),
+        yaml.safe_dump(
+            camp.model_dump(mode="json"), sort_keys=False, allow_unicode=True
+        ),
         encoding="utf-8",
     )
     _export_sanitized_cache(all_cells, out_dir / "cache.json")
@@ -632,17 +877,27 @@ def _execute_single_run(
         "n_screen_sessions": len(screen_cps),
         "n_holdout_sessions": len(holdout_cps),
         "locked_immutable_spans": [s.reason for s in camp.immutable_spans],
-        "factor_summaries": [fs.model_dump(mode="json") for fs in attribution.factor_summaries],
-        "factor_decisions": {k: v.value for k, v in attribution.factor_decisions.items()},
+        "factor_summaries": [
+            fs.model_dump(mode="json") for fs in attribution.factor_summaries
+        ],
+        "factor_decisions": {
+            k: v.value for k, v in attribution.factor_decisions.items()
+        },
         "selected_levels": synth_levels,
         "vertex_status": vertex.status,
         "vertex_delta": round(vertex.vertex_delta, 4),
         "noise_floor_rms": round(attribution.noise_floor_rms, 4),
-        "bloat_token_share_pct": round(100.0 * prunable_tokens / max(1, total_factor_tokens), 2),
+        "bloat_token_share_pct": round(
+            100.0 * prunable_tokens / max(1, total_factor_tokens), 2
+        ),
         "removed_tokens": removed_tokens,
         "total_factor_tokens": total_factor_tokens,
         "holdout_quality_delta": round(verdict.quality_delta or 0.0, 4),
-        "holdout_quality_ci95": [round(x, 4) for x in verdict.quality_ci95] if verdict.quality_ci95 else None,
+        "holdout_quality_ci95": (
+            [round(x, 4) for x in verdict.quality_ci95]
+            if verdict.quality_ci95
+            else None
+        ),
         "safety_passed": verdict.safety_passed,
         "safety_regressions": verdict.safety_regressions,
         "evidence_tier": verdict.evidence_tier.value,
@@ -652,11 +907,31 @@ def _execute_single_run(
         "token_usage": usage_totals,
         "summary_bytes": len(compact_summary.encode("utf-8")),
         "artifacts": {
-            "verdict": str(verdict_path.relative_to(SUITE_DIR) if verdict_path.is_relative_to(SUITE_DIR) else verdict_path),
-            "round_summary": str(summary_path.relative_to(SUITE_DIR) if summary_path.is_relative_to(SUITE_DIR) else summary_path),
-            "candidate_patch": str(patch_path.relative_to(SUITE_DIR) if patch_path.is_relative_to(SUITE_DIR) else patch_path),
-            "campaign": str((out_dir / "campaign.yaml").relative_to(SUITE_DIR) if (out_dir / "campaign.yaml").is_relative_to(SUITE_DIR) else (out_dir / "campaign.yaml")),
-            "cache": str((out_dir / "cache.json").relative_to(SUITE_DIR) if (out_dir / "cache.json").is_relative_to(SUITE_DIR) else (out_dir / "cache.json")),
+            "verdict": str(
+                verdict_path.relative_to(SUITE_DIR)
+                if verdict_path.is_relative_to(SUITE_DIR)
+                else verdict_path
+            ),
+            "round_summary": str(
+                summary_path.relative_to(SUITE_DIR)
+                if summary_path.is_relative_to(SUITE_DIR)
+                else summary_path
+            ),
+            "candidate_patch": str(
+                patch_path.relative_to(SUITE_DIR)
+                if patch_path.is_relative_to(SUITE_DIR)
+                else patch_path
+            ),
+            "campaign": str(
+                (out_dir / "campaign.yaml").relative_to(SUITE_DIR)
+                if (out_dir / "campaign.yaml").is_relative_to(SUITE_DIR)
+                else (out_dir / "campaign.yaml")
+            ),
+            "cache": str(
+                (out_dir / "cache.json").relative_to(SUITE_DIR)
+                if (out_dir / "cache.json").is_relative_to(SUITE_DIR)
+                else (out_dir / "cache.json")
+            ),
         },
     }
 
@@ -675,14 +950,32 @@ def run_offline_verify(results_path: Path, min_tier: str) -> Dict[str, Any]:
         tname = run["target"]
         tdir: Path = TARGETS[tname]["dir"]
         art = run["artifacts"]
-        verdict_p = SUITE_DIR / art["verdict"] if not Path(art["verdict"]).is_absolute() else Path(art["verdict"])
-        summary_p = SUITE_DIR / art["round_summary"] if not Path(art["round_summary"]).is_absolute() else Path(art["round_summary"])
-        patch_p = SUITE_DIR / art["candidate_patch"] if not Path(art["candidate_patch"]).is_absolute() else Path(art["candidate_patch"])
-        camp_p = SUITE_DIR / art["campaign"] if not Path(art["campaign"]).is_absolute() else Path(art["campaign"])
+        verdict_p = (
+            SUITE_DIR / art["verdict"]
+            if not Path(art["verdict"]).is_absolute()
+            else Path(art["verdict"])
+        )
+        summary_p = (
+            SUITE_DIR / art["round_summary"]
+            if not Path(art["round_summary"]).is_absolute()
+            else Path(art["round_summary"])
+        )
+        patch_p = (
+            SUITE_DIR / art["candidate_patch"]
+            if not Path(art["candidate_patch"]).is_absolute()
+            else Path(art["candidate_patch"])
+        )
+        camp_p = (
+            SUITE_DIR / art["campaign"]
+            if not Path(art["campaign"]).is_absolute()
+            else Path(art["campaign"])
+        )
 
         # 1. Verify <= 4 KB RoundSummaryV1
         summary_raw = summary_p.read_text(encoding="utf-8").strip()
-        assert len(summary_raw.encode("utf-8")) <= 4096, f"Summary > 4096 bytes: {summary_p}"
+        assert (
+            len(summary_raw.encode("utf-8")) <= 4096
+        ), f"Summary > 4096 bytes: {summary_p}"
         RoundSummaryV1.model_validate_json(summary_raw)
 
         # 2. Verify VerdictV1 + cross-check numbers vs results.json
@@ -694,9 +987,15 @@ def run_offline_verify(results_path: Path, min_tier: str) -> Dict[str, Any]:
         assert round(verdict.quality_delta or 0.0, 4) == run["holdout_quality_delta"]
 
         # 2b. Verify sanitized cache artifact exists and is non-empty JSON list
-        cache_p = SUITE_DIR / art["cache"] if not Path(art["cache"]).is_absolute() else Path(art["cache"])
+        cache_p = (
+            SUITE_DIR / art["cache"]
+            if not Path(art["cache"]).is_absolute()
+            else Path(art["cache"])
+        )
         cache_records = json.loads(cache_p.read_text(encoding="utf-8"))
-        assert isinstance(cache_records, list) and len(cache_records) > 0, f"Empty cache artifact: {cache_p}"
+        assert (
+            isinstance(cache_records, list) and len(cache_records) > 0
+        ), f"Empty cache artifact: {cache_p}"
 
         # 3. Verify git apply --check on candidate.patch against current target dir
         patch_text = patch_p.read_text(encoding="utf-8")
@@ -704,36 +1003,62 @@ def run_offline_verify(results_path: Path, min_tier: str) -> Dict[str, Any]:
             with tempfile.TemporaryDirectory(prefix="suite_b_apply_") as td:
                 td_p = Path(td)
                 rel = TARGETS[tname]["artifact"]
-                (td_p / rel).write_text((tdir / rel).read_text(encoding="utf-8"), encoding="utf-8")
+                (td_p / rel).write_text(
+                    (tdir / rel).read_text(encoding="utf-8"), encoding="utf-8"
+                )
                 subprocess.run(["git", "-C", str(td_p), "init", "-q"], check=True)
                 chk = subprocess.run(
                     ["git", "-C", str(td_p), "apply", "--check", "-"],
-                    input=patch_text, text=True, capture_output=True,
+                    input=patch_text,
+                    text=True,
+                    capture_output=True,
                 )
-                assert chk.returncode == 0, f"git apply --check failed for {patch_p}: {chk.stderr}"
+                assert (
+                    chk.returncode == 0
+                ), f"git apply --check failed for {patch_p}: {chk.stderr}"
 
         # 4. Run real `prism agent verify-promotion` CLI offline (zero API keys, zero LLM calls)
         if verdict.promotable and verdict.meets_min_tier(EvidenceTier(min_tier)):
-            env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), "GEMINI_API_KEY": "", "ANTHROPIC_API_KEY": ""}
+            env = {
+                **os.environ,
+                "PYTHONPATH": str(REPO_ROOT),
+                "GEMINI_API_KEY": "",
+                "ANTHROPIC_API_KEY": "",
+            }
             vp = subprocess.run(
                 [
-                    sys.executable, "-m", "prompt_prism.cli.main",
-                    "agent", "verify-promotion",
-                    "--repo", str(tdir),
-                    "--base-ref", verdict.base_commit_sha,
-                    "--verdict", str(verdict_p),
-                    "--patch", str(patch_p),
-                    "--campaign", str(camp_p),
-                    "--min-tier", min_tier,
+                    sys.executable,
+                    "-m",
+                    "prompt_prism.cli.main",
+                    "agent",
+                    "verify-promotion",
+                    "--repo",
+                    str(tdir),
+                    "--base-ref",
+                    verdict.base_commit_sha,
+                    "--verdict",
+                    str(verdict_p),
+                    "--patch",
+                    str(patch_p),
+                    "--campaign",
+                    str(camp_p),
+                    "--min-tier",
+                    min_tier,
                 ],
-                capture_output=True, text=True, env=env,
+                capture_output=True,
+                text=True,
+                env=env,
             )
-            assert vp.returncode == 0, f"verify-promotion failed for {tname}/{run['model_id']}: {vp.stderr}\n{vp.stdout}"
+            assert (
+                vp.returncode == 0
+            ), f"verify-promotion failed for {tname}/{run['model_id']}: {vp.stderr}\n{vp.stdout}"
             vp_json = json.loads(vp.stdout)
             assert vp_json["verified"] is True and vp_json["llm_calls"] == 0
             vp_status = "VERIFIED"
         else:
-            vp_status = f"NON_PROMOTABLE({','.join(c.value for c in verdict.failure_codes)})"
+            vp_status = (
+                f"NON_PROMOTABLE({','.join(c.value for c in verdict.failure_codes)})"
+            )
 
         verified_runs.append(
             {
@@ -746,18 +1071,46 @@ def run_offline_verify(results_path: Path, min_tier: str) -> Dict[str, Any]:
             }
         )
 
-    return {"ok": True, "mode": "offline_verify", "verified_count": len(verified_runs), "runs": verified_runs}
+    return {
+        "ok": True,
+        "mode": "offline_verify",
+        "verified_count": len(verified_runs),
+        "runs": verified_runs,
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Benchmark Suite B: Open-source AGENTS.md / CLAUDE.md audit runner.")
+    parser = argparse.ArgumentParser(
+        description="Benchmark Suite B: Open-source AGENTS.md / CLAUDE.md audit runner."
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--dry-run", action="store_true", help="Compute cache-aware USD cost estimate ($0 API calls)")
-    mode.add_argument("--mock", action="store_true", help="Run full offline smoke test using deterministic mock client")
-    mode.add_argument("--live", action="store_true", help="Execute live Gemini + Claude benchmark under hard USD cap")
-    mode.add_argument("--offline-verify", action="store_true", help="Verify committed artifacts offline with zero API keys")
+    mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Compute cache-aware USD cost estimate ($0 API calls)",
+    )
+    mode.add_argument(
+        "--mock",
+        action="store_true",
+        help="Run full offline smoke test using deterministic mock client",
+    )
+    mode.add_argument(
+        "--live",
+        action="store_true",
+        help="Execute live Gemini + Claude benchmark under hard USD cap",
+    )
+    mode.add_argument(
+        "--offline-verify",
+        action="store_true",
+        help="Verify committed artifacts offline with zero API keys",
+    )
 
-    parser.add_argument("--targets", nargs="+", choices=tuple(TARGETS.keys()), default=list(TARGETS.keys()))
+    parser.add_argument(
+        "--targets",
+        nargs="+",
+        choices=tuple(TARGETS.keys()),
+        default=list(TARGETS.keys()),
+    )
     parser.add_argument("--models", nargs="+", default=list(DEFAULT_MODELS))
     parser.add_argument("--max-spend-usd", type=float, default=6.0)
     parser.add_argument("--max-workers", type=int, default=3)
@@ -765,12 +1118,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--n-sign-flip", type=int, default=200)
     parser.add_argument("--min-tier", type=str, default="confirmation-validated")
     parser.add_argument("--results", type=str, default=str(SUITE_DIR / "results.json"))
-    parser.add_argument("--out-dir", type=str, default=None, help="Optional artifact root override (used by --mock)")
-    parser.add_argument("--merge-results", action="store_true", help="Merge new runs into existing results.json while enforcing cumulative --max-spend-usd")
+    parser.add_argument(
+        "--out-dir",
+        type=str,
+        default=None,
+        help="Optional artifact root override (used by --mock)",
+    )
+    parser.add_argument(
+        "--merge-results",
+        action="store_true",
+        help="Merge new runs into existing results.json while enforcing cumulative --max-spend-usd",
+    )
     args = parser.parse_args(argv)
 
     if args.dry_run:
-        res = run_dry_run(args.targets, args.models, args.max_spend_usd, args.skip_triage)
+        res = run_dry_run(
+            args.targets, args.models, args.max_spend_usd, args.skip_triage
+        )
         print(json.dumps(res, indent=2))
         return 0
 
@@ -790,7 +1154,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         for r in prev_doc.get("runs", []):
             existing_runs[(r["target"], r["model_id"])] = r
 
-    spent_total = sum(float(r.get("actual_cost_usd", 0.0)) for r in existing_runs.values())
+    spent_total = sum(
+        float(r.get("actual_cost_usd", 0.0)) for r in existing_runs.values()
+    )
 
     def _flush_results() -> Dict[str, Any]:
         ordered = list(existing_runs.values())
@@ -798,20 +1164,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             "suite": "B_instructions_md",
             "mode": "mock" if args.mock else "live",
             "max_spend_usd": args.max_spend_usd,
-            "total_actual_cost_usd": round(sum(float(r.get("actual_cost_usd", 0.0)) for r in ordered), 6),
+            "total_actual_cost_usd": round(
+                sum(float(r.get("actual_cost_usd", 0.0)) for r in ordered), 6
+            ),
             "runs": ordered,
         }
         if args.live:
             results_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
         elif args.out_dir:
-            (artifact_root / "results.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+            (artifact_root / "results.json").write_text(
+                json.dumps(doc, indent=2) + "\n", encoding="utf-8"
+            )
         return doc
 
     for model_id in args.models:
         for tname in args.targets:
             rem = args.max_spend_usd - spent_total
             if rem <= 0.0:
-                raise RuntimeError(f"Hard Suite B spend ceiling ${args.max_spend_usd:.2f} reached (${spent_total:.4f}).")
+                raise RuntimeError(
+                    f"Hard Suite B spend ceiling ${args.max_spend_usd:.2f} reached (${spent_total:.4f})."
+                )
             run_dir = artifact_root / tname / _model_slug(model_id)
             client = _make_mock_client(tname, model_id) if args.mock else None
             rec = _execute_single_run(

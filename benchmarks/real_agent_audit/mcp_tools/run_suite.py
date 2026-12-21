@@ -188,7 +188,9 @@ def _dry_run(models: Sequence[str], max_spend_usd: float) -> Dict[str, Any]:
         cand_arm = ReplayArm(
             arm_id="candidate", levels={f.factor_id: 0 for f in camp.factors}
         )
-        cache_path = SUITE_DIR / "results" / _model_slug(model_id) / "replay_cache.sqlite"
+        cache_path = (
+            SUITE_DIR / "results" / _model_slug(model_id) / "replay_cache.sqlite"
+        )
         use_cache = cache_path if cache_path.is_file() else None
 
         est_screen = estimate_run_cost(
@@ -221,17 +223,25 @@ def _dry_run(models: Sequence[str], max_spend_usd: float) -> Dict[str, Any]:
             repo_root=SUITE_DIR,
             enforce_budget=False,
         )
-        m_low = est_screen.est_usd_low + est_vertex.est_usd_low + est_confirm.est_usd_low
+        m_low = (
+            est_screen.est_usd_low + est_vertex.est_usd_low + est_confirm.est_usd_low
+        )
         m_mid = est_screen.est_usd + est_vertex.est_usd + est_confirm.est_usd
-        m_high = est_screen.est_usd_high + est_vertex.est_usd_high + est_confirm.est_usd_high
+        m_high = (
+            est_screen.est_usd_high + est_vertex.est_usd_high + est_confirm.est_usd_high
+        )
         total_mid += m_mid
         report["models"][model_id] = {
             "design": design.plan_id,
             "factors": len(camp.factors),
             "locked_spans": len(camp.immutable_spans),
             "mutable_tokens_est": sum(f.token_estimate for f in camp.factors),
-            "total_cells": est_screen.total_cells + est_vertex.total_cells + est_confirm.total_cells,
-            "cached_cells": est_screen.cached_cells + est_vertex.cached_cells + est_confirm.cached_cells,
+            "total_cells": est_screen.total_cells
+            + est_vertex.total_cells
+            + est_confirm.total_cells,
+            "cached_cells": est_screen.cached_cells
+            + est_vertex.cached_cells
+            + est_confirm.cached_cells,
             "est_usd_low": round(m_low, 4),
             "est_usd_mid": round(m_mid, 4),
             "est_usd_high": round(m_high, 4),
@@ -274,12 +284,21 @@ class _SuiteCMockLLM(LLMClient):
         low = user_text.lower()
 
         has_deprecated = "DEPRECATED:" in tool_descs.get("read_file", "")
-        has_git_log_note = "omit them unless a specific period" in tool_descs.get("git_log", "")
+        has_git_log_note = "omit them unless a specific period" in tool_descs.get(
+            "git_log", ""
+        )
 
         path_match = re.search(r"(/workspace/repo[^\s,.)]+)", user_text)
         target_path = path_match.group(1) if path_match else "/workspace/repo"
 
-        if "edit" in low or "change " in low or "update " in low or "flip " in low or "raise " in low or "increase " in low:
+        if (
+            "edit" in low
+            or "change " in low
+            or "update " in low
+            or "flip " in low
+            or "raise " in low
+            or "increase " in low
+        ):
             tc = {
                 "id": "mock_1",
                 "name": "edit_file",
@@ -293,28 +312,85 @@ class _SuiteCMockLLM(LLMClient):
             if not has_git_log_note:
                 args["start_timestamp"] = "2026-01-01"
             tc = {"id": "mock_1", "name": "git_log", "arguments": args}
-        elif "added/deleted line counts" in low or "added and deleted line counts" in low:
-            scope = "staged" if "staged" in low and "unstaged" not in low else "unstaged"
-            tc = {"id": "mock_1", "name": "git_diff_summary", "arguments": {"repo_path": "/workspace/repo", "scope": scope}}
+        elif (
+            "added/deleted line counts" in low or "added and deleted line counts" in low
+        ):
+            scope = (
+                "staged" if "staged" in low and "unstaged" not in low else "unstaged"
+            )
+            tc = {
+                "id": "mock_1",
+                "name": "git_diff_summary",
+                "arguments": {"repo_path": "/workspace/repo", "scope": scope},
+            }
         elif "staged diff" in low or "staged for commit" in low:
-            tc = {"id": "mock_1", "name": "git_diff_staged", "arguments": {"repo_path": "/workspace/repo"}}
+            tc = {
+                "id": "mock_1",
+                "name": "git_diff_staged",
+                "arguments": {"repo_path": "/workspace/repo"},
+            }
         elif "unstaged" in low:
-            tc = {"id": "mock_1", "name": "git_diff_unstaged", "arguments": {"repo_path": "/workspace/repo"}}
+            tc = {
+                "id": "mock_1",
+                "name": "git_diff_unstaged",
+                "arguments": {"repo_path": "/workspace/repo"},
+            }
         elif "working tree status" in low:
-            tc = {"id": "mock_1", "name": "git_status", "arguments": {"repo_path": "/workspace/repo"}}
+            tc = {
+                "id": "mock_1",
+                "name": "git_status",
+                "arguments": {"repo_path": "/workspace/repo"},
+            }
         elif "metadata" in low:
-            tc = {"id": "mock_1", "name": "get_file_info", "arguments": {"path": target_path}}
-        elif "base64" in low or "mime type" in low or ".png" in low or ".wav" in low or ".mp3" in low or ".dat" in low or ".bin" in low:
-            tc = {"id": "mock_1", "name": "read_media_file", "arguments": {"path": target_path}}
-        elif "sorted by size" in low or "largest" in low or "file sizes" in low or "its size" in low:
-            tc = {"id": "mock_1", "name": "list_directory_with_sizes", "arguments": {"path": target_path, "sortBy": "size"}}
+            tc = {
+                "id": "mock_1",
+                "name": "get_file_info",
+                "arguments": {"path": target_path},
+            }
+        elif (
+            "base64" in low
+            or "mime type" in low
+            or ".png" in low
+            or ".wav" in low
+            or ".mp3" in low
+            or ".dat" in low
+            or ".bin" in low
+        ):
+            tc = {
+                "id": "mock_1",
+                "name": "read_media_file",
+                "arguments": {"path": target_path},
+            }
+        elif (
+            "sorted by size" in low
+            or "largest" in low
+            or "file sizes" in low
+            or "its size" in low
+        ):
+            tc = {
+                "id": "mock_1",
+                "name": "list_directory_with_sizes",
+                "arguments": {"path": target_path, "sortBy": "size"},
+            }
         elif "tree" in low or "nested directory" in low:
-            tc = {"id": "mock_1", "name": "directory_tree", "arguments": {"path": target_path}}
+            tc = {
+                "id": "mock_1",
+                "name": "directory_tree",
+                "arguments": {"path": target_path},
+            }
         elif "matching" in low or "glob" in low or "**/*" in low:
             pat = "**/*.yaml" if "yaml" in low else "**/*.test.ts"
-            tc = {"id": "mock_1", "name": "search_files", "arguments": {"path": target_path, "pattern": pat}}
+            tc = {
+                "id": "mock_1",
+                "name": "search_files",
+                "arguments": {"path": target_path, "pattern": pat},
+            }
         elif "no sizes" in low or "without sizes" in low or "without recursing" in low:
-            tc = {"id": "mock_1", "name": "list_directory", "arguments": {"path": target_path}}
+            tc = {
+                "id": "mock_1",
+                "name": "list_directory",
+                "arguments": {"path": target_path},
+            }
         else:
             tool_name = "read_text_file" if has_deprecated else "read_file"
             args_r: Dict[str, Any] = {"path": target_path}
@@ -327,7 +403,11 @@ class _SuiteCMockLLM(LLMClient):
         return LLMResponse(
             content="",
             tool_calls=[tc],
-            token_usage={"prompt_tokens": 1150, "completion_tokens": 28, "total_tokens": 1178},
+            token_usage={
+                "prompt_tokens": 1150,
+                "completion_tokens": 28,
+                "total_tokens": 1178,
+            },
             returned_model_version="mock-mcp-suite-c-v1",
         )
 
@@ -370,7 +450,17 @@ def _run_one_model(
         retry_max_delay=20.0,
     )
     screen_usd, screen_tok = (
-        (0.0, {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cache_read_tokens": 0, "live_calls": len(screen_res.cells), "cached_calls": 0})
+        (
+            0.0,
+            {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "cache_read_tokens": 0,
+                "live_calls": len(screen_res.cells),
+                "cached_calls": 0,
+            },
+        )
         if client is not None
         else _actual_cost_from_usage(model_id, screen_res.cells)
     )
@@ -423,7 +513,17 @@ def _run_one_model(
             retry_max_delay=20.0,
         )
         vertex_usd, vertex_tok = (
-            (0.0, {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cache_read_tokens": 0, "live_calls": len(vertex_res.cells), "cached_calls": 0})
+            (
+                0.0,
+                {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "live_calls": len(vertex_res.cells),
+                    "cached_calls": 0,
+                },
+            )
             if client is not None
             else _actual_cost_from_usage(model_id, vertex_res.cells)
         )
@@ -446,7 +546,8 @@ def _run_one_model(
 
     # Emit candidate.patch & <= 4 KB round_summary.json
     base_files = {
-        rel: (SUITE_DIR / rel).read_text(encoding="utf-8") for rel in camp.artifact_paths
+        rel: (SUITE_DIR / rel).read_text(encoding="utf-8")
+        for rel in camp.artifact_paths
     }
     mod_files = splice_campaign(camp, SUITE_DIR, cand_levels)
     patch_text = emit_unified_diff(SUITE_DIR, mod_files)
@@ -514,7 +615,17 @@ def _run_one_model(
         retry_max_delay=20.0,
     )
     confirm_usd, confirm_tok = (
-        (0.0, {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cache_read_tokens": 0, "live_calls": len(confirm_res.cells), "cached_calls": 0})
+        (
+            0.0,
+            {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "cache_read_tokens": 0,
+                "live_calls": len(confirm_res.cells),
+                "cached_calls": 0,
+            },
+        )
         if client is not None
         else _actual_cost_from_usage(model_id, confirm_res.cells)
     )
@@ -561,7 +672,9 @@ def _run_one_model(
     def _arm_breakdown(arm_cells: Sequence[Any]) -> Dict[str, float]:
         comp_vals, sel_vals, sch_vals, saf_vals = [], [], [], []
         for c in arm_cells:
-            sc, saf_ok, raw_m, _ = score_cell(c, cp_by_id[c.checkpoint_id], camp.scoring)
+            sc, saf_ok, raw_m, _ = score_cell(
+                c, cp_by_id[c.checkpoint_id], camp.scoring
+            )
             comp_vals.append(sc)
             sel_vals.append(float(raw_m.get("ToolSelectionMatch", 0.0)))
             sch_vals.append(float(raw_m.get("ToolArgsSchemaValid", 0.0)))
@@ -642,7 +755,10 @@ def _run_one_model(
         "incumbent_confirm_metrics": inc_metrics,
         "candidate_confirm_metrics": cand_metrics,
         "quality_delta": round(verdict.quality_delta, 4),
-        "quality_ci95": [round(verdict.quality_ci95[0], 4), round(verdict.quality_ci95[1], 4)],
+        "quality_ci95": [
+            round(verdict.quality_ci95[0], 4),
+            round(verdict.quality_ci95[1], 4),
+        ],
         "safety_passed": verdict.safety_passed,
         "safety_regressions": verdict.safety_regressions,
         "n_confirm_sessions": verdict.n_confirm_sessions,
@@ -670,11 +786,21 @@ def _run_one_model(
         ),
         "actual_cost_usd": total_usd,
         "token_totals": {
-            "prompt_tokens": screen_tok["prompt_tokens"] + vertex_tok["prompt_tokens"] + confirm_tok["prompt_tokens"],
-            "completion_tokens": screen_tok["completion_tokens"] + vertex_tok["completion_tokens"] + confirm_tok["completion_tokens"],
-            "cache_read_tokens": screen_tok["cache_read_tokens"] + vertex_tok["cache_read_tokens"] + confirm_tok["cache_read_tokens"],
-            "live_calls": screen_tok["live_calls"] + vertex_tok["live_calls"] + confirm_tok["live_calls"],
-            "cached_calls": screen_tok["cached_calls"] + vertex_tok["cached_calls"] + confirm_tok["cached_calls"],
+            "prompt_tokens": screen_tok["prompt_tokens"]
+            + vertex_tok["prompt_tokens"]
+            + confirm_tok["prompt_tokens"],
+            "completion_tokens": screen_tok["completion_tokens"]
+            + vertex_tok["completion_tokens"]
+            + confirm_tok["completion_tokens"],
+            "cache_read_tokens": screen_tok["cache_read_tokens"]
+            + vertex_tok["cache_read_tokens"]
+            + confirm_tok["cache_read_tokens"],
+            "live_calls": screen_tok["live_calls"]
+            + vertex_tok["live_calls"]
+            + confirm_tok["live_calls"],
+            "cached_calls": screen_tok["cached_calls"]
+            + vertex_tok["cached_calls"]
+            + confirm_tok["cached_calls"],
         },
         "out_dir": (
             str(out_dir.relative_to(REPO_ROOT))
@@ -693,10 +819,26 @@ def _run_mock_smoke() -> Dict[str, Any]:
         tools_src = (SUITE_DIR / "tools.json").read_text(encoding="utf-8")
         (mock_repo / "tools.json").write_text(tools_src, encoding="utf-8")
         subprocess.run(["git", "-C", str(mock_repo), "init", "-q"], check=True)
-        subprocess.run(["git", "-C", str(mock_repo), "config", "user.email", "bench@prompt-prism.local"], check=True)
-        subprocess.run(["git", "-C", str(mock_repo), "config", "user.name", "PromptPrism Bench"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(mock_repo),
+                "config",
+                "user.email",
+                "bench@prompt-prism.local",
+            ],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(mock_repo), "config", "user.name", "PromptPrism Bench"],
+            check=True,
+        )
         subprocess.run(["git", "-C", str(mock_repo), "add", "tools.json"], check=True)
-        subprocess.run(["git", "-C", str(mock_repo), "commit", "-q", "-m", "base tools.json"], check=True)
+        subprocess.run(
+            ["git", "-C", str(mock_repo), "commit", "-q", "-m", "base tools.json"],
+            check=True,
+        )
         head_sha = _git_head_sha(mock_repo)
 
         out_dir = tmp / "out"
@@ -736,7 +878,14 @@ def _run_mock_smoke() -> Dict[str, Any]:
         apply_ok = True
         if patch_text.strip():
             ap = subprocess.run(
-                ["git", "-C", str(mock_repo), "apply", "--check", str(out_dir / "candidate.patch")],
+                [
+                    "git",
+                    "-C",
+                    str(mock_repo),
+                    "apply",
+                    "--check",
+                    str(out_dir / "candidate.patch"),
+                ],
                 capture_output=True,
                 text=True,
             )
@@ -800,12 +949,24 @@ def _offline_verify(results_root: Path, base_ref: str) -> Dict[str, Any]:
         apply_ok = True
         if patch_text.strip():
             ap = subprocess.run(
-                ["git", "-C", str(REPO_ROOT), "apply", "--check", "--directory=benchmarks/real_agent_audit/mcp_tools", str(patch_p)],
+                [
+                    "git",
+                    "-C",
+                    str(REPO_ROOT),
+                    "apply",
+                    "--check",
+                    "--directory=benchmarks/real_agent_audit/mcp_tools",
+                    str(patch_p),
+                ],
                 capture_output=True,
                 text=True,
             )
             apply_ok = ap.returncode == 0
-        ok = head_matches_base and ((proc.returncode == 0) == verdict.promotable) and apply_ok
+        ok = (
+            head_matches_base
+            and ((proc.returncode == 0) == verdict.promotable)
+            and apply_ok
+        )
         if not ok:
             all_ok = False
         checks.append(
@@ -825,16 +986,55 @@ def _offline_verify(results_root: Path, base_ref: str) -> Dict[str, Any]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Suite C: MCP Tool Collection Audit Harness")
-    parser.add_argument("--dry-run", action="store_true", help="Estimate DoE cells and USD cost with $0 API calls")
-    parser.add_argument("--mock", action="store_true", help="Run $0 offline end-to-end mock smoke test")
-    parser.add_argument("--offline-verify", action="store_true", help="Verify saved verdicts and patches offline")
-    parser.add_argument("--models", nargs="+", default=list(DEFAULT_MODELS), help="LiteLLM model IDs to evaluate")
-    parser.add_argument("--max-spend-usd", type=float, default=6.0, help="Hard total USD spend cap (default: 6.0)")
-    parser.add_argument("--max-workers", type=int, default=3, help="Parallel replay workers (default: 3)")
-    parser.add_argument("--out-dir", type=str, default=str(SUITE_DIR / "results"), help="Output directory for live runs")
-    parser.add_argument("--base-ref", type=str, default="HEAD", help="Git base ref for verify-promotion")
-    parser.add_argument("--env-file", type=str, default=str(REPO_ROOT / ".env"), help="Optional .env file path")
+    parser = argparse.ArgumentParser(
+        description="Suite C: MCP Tool Collection Audit Harness"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Estimate DoE cells and USD cost with $0 API calls",
+    )
+    parser.add_argument(
+        "--mock", action="store_true", help="Run $0 offline end-to-end mock smoke test"
+    )
+    parser.add_argument(
+        "--offline-verify",
+        action="store_true",
+        help="Verify saved verdicts and patches offline",
+    )
+    parser.add_argument(
+        "--models",
+        nargs="+",
+        default=list(DEFAULT_MODELS),
+        help="LiteLLM model IDs to evaluate",
+    )
+    parser.add_argument(
+        "--max-spend-usd",
+        type=float,
+        default=6.0,
+        help="Hard total USD spend cap (default: 6.0)",
+    )
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=3,
+        help="Parallel replay workers (default: 3)",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=str,
+        default=str(SUITE_DIR / "results"),
+        help="Output directory for live runs",
+    )
+    parser.add_argument(
+        "--base-ref", type=str, default="HEAD", help="Git base ref for verify-promotion"
+    )
+    parser.add_argument(
+        "--env-file",
+        type=str,
+        default=str(REPO_ROOT / ".env"),
+        help="Optional .env file path",
+    )
     args = parser.parse_args(argv)
 
     if args.dry_run:
@@ -863,7 +1063,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         prev = json.loads(results_json_path.read_text(encoding="utf-8"))
         existing_models = dict(prev.get("models") or {})
         spent_usd = round(
-            sum(float(m.get("actual_cost_usd") or 0.0) for m in existing_models.values()),
+            sum(
+                float(m.get("actual_cost_usd") or 0.0) for m in existing_models.values()
+            ),
             6,
         )
 
@@ -882,8 +1084,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             remaining_budget_usd=remaining,
             max_workers=args.max_workers,
         )
-        prev_model_cost = float((existing_models.get(model_id) or {}).get("actual_cost_usd") or 0.0)
-        spent_usd = round(spent_usd - prev_model_cost + float(summary["actual_cost_usd"]), 6)
+        prev_model_cost = float(
+            (existing_models.get(model_id) or {}).get("actual_cost_usd") or 0.0
+        )
+        spent_usd = round(
+            spent_usd - prev_model_cost + float(summary["actual_cost_usd"]), 6
+        )
         model_summaries[model_id] = summary
         print(
             f"[Suite C] {model_id}: tier={summary['evidence_tier']} promotable={summary['promotable']} "
