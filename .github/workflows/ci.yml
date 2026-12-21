@@ -254,6 +254,17 @@ jobs:
               return ver
           PY
           mypy --strict --ignore-missing-imports /tmp/prompt_prism_consumer_smoke.py
+          cat > /tmp/prompt_prism_consumer_negative.py <<'PY'
+          from prompt_prism import ANOVAEngine, TotallyFakeSymbol
+
+          _ = (ANOVAEngine, TotallyFakeSymbol)
+          PY
+          if mypy --strict --ignore-missing-imports /tmp/prompt_prism_consumer_negative.py > /tmp/mypy_neg.out 2>&1; then
+            echo "ERROR: negative consumer mypy --strict unexpectedly passed"
+            cat /tmp/mypy_neg.out
+            exit 1
+          fi
+          grep -q "attr-defined" /tmp/mypy_neg.out && grep -q "ANOVAEngine" /tmp/mypy_neg.out && grep -q "TotallyFakeSymbol" /tmp/mypy_neg.out
 
   security:
     name: Security Scan (bandit & pip-audit)

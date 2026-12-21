@@ -73,6 +73,7 @@ python examples/deepeval_golden_dataset_optimization.py
 prompt-prism agent demo --out-dir /tmp/prism_demo
 prompt-prism agent init --repo /tmp/prism_demo --artifacts SKILL.md \
   --screen /tmp/prism_demo/screen.jsonl --holdout /tmp/prism_demo/holdout.jsonl \
+  --equivalence-margin 0.10 --allow-uncovered-pruning \
   --out /tmp/prism_demo/audit/campaign.yaml
 prompt-prism agent screen --campaign /tmp/prism_demo/audit/campaign.yaml \
   --repo /tmp/prism_demo --out-dir /tmp/prism_demo/audit --mock

@@ -42,14 +42,16 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
 }
 
 
-def __getattr__(name: str) -> Any:
-    if name in _LAZY_EXPORTS:
-        module_name, attr_name = _LAZY_EXPORTS[name]
-        module = importlib.import_module(module_name, __name__)
-        value = getattr(module, attr_name)
-        globals()[name] = value
-        return value
-    raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
+if not TYPE_CHECKING:
+
+    def __getattr__(name: str) -> Any:
+        if name in _LAZY_EXPORTS:
+            module_name, attr_name = _LAZY_EXPORTS[name]
+            module = importlib.import_module(module_name, __name__)
+            value = getattr(module, attr_name)
+            globals()[name] = value
+            return value
+        raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
 
 
 def __dir__() -> List[str]:

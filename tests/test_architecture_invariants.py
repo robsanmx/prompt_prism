@@ -257,6 +257,23 @@ def _matches_prefix(module_name: str, prefix: str) -> bool:
     return module_name == prefix or module_name.startswith(f"{prefix}.")
 
 
+def _find_retired_path_violations(target: Path) -> List[str]:
+    """Return any live non-cache files at a retired repo path (tolerates stale ``__pycache__``)."""
+    if not target.exists() and not target.is_symlink():
+        return []
+    if not target.is_dir() or target.is_symlink():
+        return [target.as_posix()]
+    violations: List[str] = []
+    for entry in sorted(target.rglob("*")):
+        if entry.is_dir() and not entry.is_symlink():
+            continue
+        rel_parts = entry.relative_to(target).parts
+        if "__pycache__" in rel_parts and entry.suffix in {".pyc", ".pyo"}:
+            continue
+        violations.append(entry.as_posix())
+    return violations
+
+
 def test_subpackage_import_graph_is_strictly_acyclic() -> None:
     """Every subpackage under ``prompt_prism/`` must form a cycle-free DAG."""
     scan = _scan_package_ast(PROMPT_PRISM_ROOT)
@@ -398,9 +415,10 @@ def test_zero_statsmodels_or_retired_gen1_imports() -> None:
     ), f"Found forbidden statsmodels or retired Gen-1 imports in prompt_prism/: {violations}"
 
     for rel_path in RETIRED_REPO_PATHS:
-        assert not (
-            REPO_ROOT / rel_path
-        ).exists(), f"Retired Gen-1 artifact must not exist: {rel_path}"
+        violations = _find_retired_path_violations(REPO_ROOT / rel_path)
+        assert (
+            not violations
+        ), f"Retired Gen-1 artifact must not contain non-cache files: {rel_path} -> {violations}"
 
 
 def test_zero_duplicate_is_retryable_functions_outside_core_retry() -> None:
@@ -484,3 +502,37 @@ def test_ast_invariant_detectors_catch_synthetic_violations() -> None:
     base_b, cands_b = _resolve_import_from(nested_file, PROMPT_PRISM_ROOT, imp_anova)
     assert base_b == "prompt_prism.analysis"
     assert "prompt_prism.analysis.anova" in cands_b
+
+
+def test_retired_path_guard_tolerates_stale_pycache_and_rejects_live_files(
+    tmp_path: Path,
+) -> None:
+    """Stale local ``__pycache__/*.pyc`` under retired dirs must pass while live files fail."""
+    missing_dir = tmp_path / "reporting_missing"
+    assert _find_retired_path_violations(missing_dir) == []
+
+    stale_dir = tmp_path / "reporting"
+    pycache = stale_dir / "__pycache__"
+    pycache.mkdir(parents=True)
+    assert _find_retired_path_violations(stale_dir) == []
+
+    (pycache / "report.cpython-312.pyc").write_bytes(b"\x00\x00")
+    assert _find_retired_path_violations(stale_dir) == []
+
+    live_py = stale_dir / "report.py"
+    live_py.write_text("# retired\n", encoding="utf-8")
+    assert _find_retired_path_violations(stale_dir) == [live_py.as_posix()]
+    live_py.unlink()
+
+    sneaky_py = pycache / "sneaky.py"
+    sneaky_py.write_text("# retired\n", encoding="utf-8")
+    assert _find_retired_path_violations(stale_dir) == [sneaky_py.as_posix()]
+    sneaky_py.unlink()
+
+    non_cache = stale_dir / "README.txt"
+    non_cache.write_text("leftover\n", encoding="utf-8")
+    assert _find_retired_path_violations(stale_dir) == [non_cache.as_posix()]
+
+    retired_file = tmp_path / "anova.py"
+    retired_file.write_text("# retired\n", encoding="utf-8")
+    assert _find_retired_path_violations(retired_file) == [retired_file.as_posix()]

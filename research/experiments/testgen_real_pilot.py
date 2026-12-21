@@ -1049,6 +1049,7 @@ def run_pilot_task(
         judge_scored_fraction=ts.judge_scored_fraction("discovery"),
         generator_model_id=str(ts.manifest.generator.get("model_id", "")),
         model_id=sut_c.model_id,
+        overlap_policy="warn",
         n_sign_flip=500,
         seed=seed,
     )

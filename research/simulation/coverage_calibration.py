@@ -273,6 +273,7 @@ def run_false_prune_comparison(
                         min_targeted_items=min(min_targeted_items, n_targeted),
                         targeted_margin=targeted_margin,
                         bounded_unit_interval=bounded_flag,
+                        overlap_policy="warn",
                         n_sign_flip=0,
                     )
                     c_gated = next(d for d in audit_gated.factors if d.factor_id == "C")
@@ -390,6 +391,7 @@ def run_dead_clause_power_grid(
                         min_targeted_items=eff_min_t,
                         targeted_margin=m_t,
                         bounded_unit_interval=bounded_flag,
+                        overlap_policy="warn",
                         n_sign_flip=0,
                     )
                     by_f = {d.factor_id: d for d in audit.factors}

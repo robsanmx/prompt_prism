@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import os
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
+
+import pytest
 
 import prompt_prism
 import prompt_prism.agent as agent_pkg
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+PKG_ROOT = Path(prompt_prism.__file__).resolve().parent
 
 
 def _extract_type_checking_names(module_path: Path) -> set[str]:
@@ -183,3 +189,209 @@ def test_subpackage_lazy_getattr_and_dir_contracts():
     assert callable(cli_pkg.__getattr__("main"))
     with pytest.raises(AttributeError):
         _ = getattr(cli_pkg, "_missing_cli_attr_")
+
+
+def _is_not_type_checking_guard(node: ast.AST) -> bool:
+    """Return True if ``node`` is ``if not TYPE_CHECKING:``."""
+    return (
+        isinstance(node, ast.If)
+        and isinstance(node.test, ast.UnaryOp)
+        and isinstance(node.test.op, ast.Not)
+        and isinstance(node.test.operand, ast.Name)
+        and node.test.operand.id == "TYPE_CHECKING"
+    )
+
+
+def _extract_static_bound_names(module_path: Path) -> set[str]:
+    """Return names bound at module top level or inside ``if TYPE_CHECKING:``."""
+    tree = ast.parse(module_path.read_text(encoding="utf-8"))
+    names: set[str] = set()
+
+    def _collect(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.ImportFrom):
+                for alias in stmt.names:
+                    names.add(alias.asname or alias.name)
+            elif isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    names.add(alias.asname or alias.name.split(".", 1)[0])
+            elif isinstance(
+                stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                names.add(stmt.name)
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        names.add(target.id)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                names.add(stmt.target.id)
+
+    _collect(tree.body)
+    for node in tree.body:
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "TYPE_CHECKING"
+        ):
+            _collect(node.body)
+    return names
+
+
+def test_pep562_getattr_is_guarded_by_not_type_checking_and_exports_typed():
+    """Every module-level PEP 562 ``__getattr__`` must sit inside ``if not TYPE_CHECKING:``.
+
+    An unguarded ``def __getattr__(name: str) -> Any:`` causes ``mypy --strict``
+    to treat arbitrary missing or retired imports (e.g. ``ANOVAEngine``) as ``Any``.
+    """
+    unguarded: list[tuple[str, int]] = []
+    guarded_modules: list[str] = []
+
+    for py_file in sorted(PKG_ROOT.rglob("*.py")):
+        rel = py_file.relative_to(PKG_ROOT.parent).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name == "__getattr__":
+                    unguarded.append((rel, node.lineno))
+            elif _is_not_type_checking_guard(node):
+                if any(
+                    isinstance(stmt, ast.FunctionDef) and stmt.name == "__getattr__"
+                    for stmt in node.body
+                ):
+                    guarded_modules.append(rel)
+            elif isinstance(node, ast.If):
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.FunctionDef) and sub.name == "__getattr__":
+                        unguarded.append((rel, sub.lineno))
+
+    assert not unguarded, (
+        "Found unguarded PEP 562 module __getattr__ outside `if not TYPE_CHECKING:` "
+        f"(would silently bypass downstream mypy --strict): {unguarded}"
+    )
+
+    expected_lazy_inits = {
+        "prompt_prism/__init__.py",
+        "prompt_prism/agent/__init__.py",
+        "prompt_prism/analysis/__init__.py",
+        "prompt_prism/cli/__init__.py",
+        "prompt_prism/evaluation/__init__.py",
+    }
+    assert expected_lazy_inits.issubset(set(guarded_modules))
+
+    import prompt_prism.analysis as analysis_pkg
+    import prompt_prism.cli as cli_pkg
+    import prompt_prism.evaluation as eval_pkg
+
+    for pkg, rel_path in (
+        (prompt_prism, "prompt_prism/__init__.py"),
+        (agent_pkg, "prompt_prism/agent/__init__.py"),
+        (analysis_pkg, "prompt_prism/analysis/__init__.py"),
+        (cli_pkg, "prompt_prism/cli/__init__.py"),
+        (eval_pkg, "prompt_prism/evaluation/__init__.py"),
+    ):
+        bound = _extract_static_bound_names(PKG_ROOT.parent / rel_path)
+        missing = set(pkg.__all__) - bound
+        assert not missing, (
+            f"{rel_path} exports symbols in __all__ missing from static/TYPE_CHECKING "
+            f"imports: {sorted(missing)}"
+        )
+
+
+def test_consumer_mypy_strict_accepts_public_exports_and_rejects_retired_symbols(
+    tmp_path: Path,
+):
+    """Downstream ``mypy --strict`` must accept every public export and reject missing/retired ones."""
+    if importlib.util.find_spec("mypy") is None:
+        pytest.skip("mypy is not installed in this environment")
+
+    import prompt_prism.analysis as analysis_pkg
+    import prompt_prism.cli as cli_pkg
+    import prompt_prism.evaluation as eval_pkg
+
+    consumer_ini = tmp_path / "consumer_mypy.ini"
+    consumer_ini.write_text("[mypy]\n", encoding="utf-8")
+    cache_dir = tmp_path / ".mypy_cache"
+    env = {**os.environ, "MYPYPATH": str(PKG_ROOT.parent)}
+
+    def _run_mypy(target: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "mypy",
+                "--strict",
+                "--ignore-missing-imports",
+                "--config-file",
+                str(consumer_ini),
+                "--cache-dir",
+                str(cache_dir),
+                str(target),
+            ],
+            cwd=str(tmp_path),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    pos_lines = ["from __future__ import annotations", ""]
+    for mod_name, all_names in (
+        ("prompt_prism", list(prompt_prism.__all__)),
+        ("prompt_prism.agent", list(agent_pkg.__all__)),
+        ("prompt_prism.analysis", list(analysis_pkg.__all__)),
+        ("prompt_prism.cli", list(cli_pkg.__all__)),
+        ("prompt_prism.evaluation", list(eval_pkg.__all__)),
+    ):
+        imports = ", ".join(
+            f"{name} as _{mod_name.replace('.', '_')}_{name}" for name in all_names
+        )
+        pos_lines.append(f"from {mod_name} import {imports}")
+
+    pos_file = tmp_path / "consumer_positive.py"
+    pos_file.write_text("\n".join(pos_lines) + "\n", encoding="utf-8")
+    pos_proc = _run_mypy(pos_file)
+    assert (
+        pos_proc.returncode == 0
+    ), f"Positive consumer mypy --strict failed:\n{pos_proc.stdout}\n{pos_proc.stderr}"
+
+    neg_file = tmp_path / "consumer_negative.py"
+    neg_file.write_text(
+        "\n".join(
+            [
+                "from prompt_prism import ANOVAEngine, TotallyFakeSymbol",
+                "from prompt_prism.agent import NonExistentAgentSymbol",
+                "from prompt_prism.analysis import NonExistentAnalysisSymbol",
+                "from prompt_prism.cli import NonExistentCliSymbol",
+                "from prompt_prism.evaluation import NonExistentEvalSymbol",
+                "",
+                "_ = (",
+                "    ANOVAEngine,",
+                "    TotallyFakeSymbol,",
+                "    NonExistentAgentSymbol,",
+                "    NonExistentAnalysisSymbol,",
+                "    NonExistentCliSymbol,",
+                "    NonExistentEvalSymbol,",
+                ")",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    neg_proc = _run_mypy(neg_file)
+    combined = neg_proc.stdout + "\n" + neg_proc.stderr
+    assert neg_proc.returncode != 0, (
+        "Negative consumer mypy --strict unexpectedly succeeded (PEP 562 __getattr__ bypass?):\n"
+        f"{combined}"
+    )
+    for symbol in (
+        "ANOVAEngine",
+        "TotallyFakeSymbol",
+        "NonExistentAgentSymbol",
+        "NonExistentAnalysisSymbol",
+        "NonExistentCliSymbol",
+        "NonExistentEvalSymbol",
+    ):
+        assert (
+            symbol in combined
+        ), f"Expected mypy error for {symbol!r}, got:\n{combined}"
+    assert "attr-defined" in combined, f"Expected attr-defined error, got:\n{combined}"

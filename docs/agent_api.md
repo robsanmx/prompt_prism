@@ -15,13 +15,15 @@ from prompt_prism.agent import scaffold_demo_workspace
 
 repo = scaffold_demo_workspace(Path("./prism_demo"))
 screen, holdout = repo / "screen.jsonl", repo / "holdout.jsonl"
-audit = AgentAudit.from_artifacts(repo, ["SKILL.md"], equivalence_margin=0.10)
+audit = AgentAudit.from_artifacts(repo, ["SKILL.md"], equivalence_margin=0.10, allow_uncovered_pruning=True)
 plan = audit.plan(screen, holdout=holdout)
 scr = audit.screen(screen, mock=True)
 verdict = audit.confirm(holdout, patch=scr.patch, mock=True, screen=screen)
 verified = audit.verify_promotion(verdict, scr.patch)
-print(plan.design_plan_id, verdict.promotable, verified.verified, verified.evidence_tier.value)
+print(plan.design_plan_id, verdict.token_delta, verdict.promotable, verified.verified, verified.evidence_tier.value)
 ```
+
+> **Why `allow_uncovered_pruning=True` in the demo:** v3.0.0 defaults to fail-closed `allow_uncovered_pruning=False`, which holds uncovered neutral clauses (such as `f_conversational_tone` in the demo fixture) as `UNTESTED`. Passing `allow_uncovered_pruning=True` enables incumbent-fidelity bloat pruning so both `f_aggressive_auto_export` (`REMOVE_HARMFUL`) and `f_conversational_tone` (`SAFE_TO_PRUNE`) are pruned (`token_delta=-92`, `promotable=True`, `verified=True`).
 
 ## Live LLM Audit
 
@@ -55,8 +57,8 @@ verified = audit.verify_promotion(verdict, scr.patch, base_ref="HEAD")
 
 ### Constructors
 
-- **`AgentAudit.from_artifacts(repo_root, artifacts, *, surface=None, model_id="gemini/gemini-2.5-flash", equivalence_margin=0.05, extra_lock_patterns=None, mcp_granularity="tail", campaign_id=None) -> AgentAudit`**
-  Auto-slices Markdown (`SKILL.md`, `CLAUDE.md`/`AGENTS.md`) and MCP `tools.json` artifacts via `auto_slice_campaign()`. Locks `SKILL.md` frontmatter `name:`, safety/destructive clauses, and any `extra_lock_patterns` into `immutable_spans`. Defaults to `mcp_granularity="tail"` so MCP tool registries stay bounded (`<= 8` factors, Resolution IV screening) while preserving lead descriptions.
+- **`AgentAudit.from_artifacts(repo_root, artifacts, *, surface=None, model_id="gemini/gemini-2.5-flash", equivalence_margin=0.05, extra_lock_patterns=None, mcp_granularity="tail", campaign_id=None, allow_uncovered_pruning=False) -> AgentAudit`**
+  Auto-slices Markdown (`SKILL.md`, `CLAUDE.md`/`AGENTS.md`) and MCP `tools.json` artifacts via `auto_slice_campaign()`. Locks `SKILL.md` frontmatter `name:`, safety/destructive clauses, and any `extra_lock_patterns` into `immutable_spans`. Defaults to `mcp_granularity="tail"` so MCP tool registries stay bounded (`<= 8` factors, Resolution IV screening) while preserving lead descriptions, and defaults to fail-closed `allow_uncovered_pruning=False` (pass `allow_uncovered_pruning=True` for incumbent-fidelity bloat pruning when checkpoints lack per-clause `surface_tags`/`target_tags` coverage).
 - **`AgentAudit.from_campaign(repo_root, campaign) -> AgentAudit`**
   Loads an existing `CampaignSpecV1` instance or a `Path` to `campaign.yaml`.
 

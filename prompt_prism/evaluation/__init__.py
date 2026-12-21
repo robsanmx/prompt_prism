@@ -2,7 +2,9 @@
 Evaluation metrics and LLM judge modules.
 """
 
-from typing import Any
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 
 from .check_suite import CheckSuiteMetric
 from .checks import RESERVED_TEST_CASE_KEYS, CheckKind, CheckSpec
@@ -21,6 +23,11 @@ from .metrics import (
     ToolArgsSchemaValid,
     ToolSelectionMatch,
 )
+
+if TYPE_CHECKING:
+    from .deepeval_metrics import DeepEvalMetric as DeepEvalMetric
+    from .deepeval_metrics import deepeval_metric as deepeval_metric
+    from .judge_cache import JudgeCache as JudgeCache
 
 __all__ = [
     "RESERVED_TEST_CASE_KEYS",
@@ -46,15 +53,17 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str) -> Any:
-    if name in {"DeepEvalMetric", "deepeval_metric"}:
-        from .deepeval_metrics import DeepEvalMetric, deepeval_metric
+if not TYPE_CHECKING:
 
-        if name == "DeepEvalMetric":
-            return DeepEvalMetric
-        return deepeval_metric
-    if name == "JudgeCache":
-        from .judge_cache import JudgeCache
+    def __getattr__(name: str) -> Any:
+        if name in {"DeepEvalMetric", "deepeval_metric"}:
+            from .deepeval_metrics import DeepEvalMetric, deepeval_metric
 
-        return JudgeCache
-    raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
+            if name == "DeepEvalMetric":
+                return DeepEvalMetric
+            return deepeval_metric
+        if name == "JudgeCache":
+            from .judge_cache import JudgeCache
+
+            return JudgeCache
+        raise AttributeError(f"module '{__name__}' has no attribute '{name}'")

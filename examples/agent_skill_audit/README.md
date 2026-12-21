@@ -55,7 +55,7 @@ export GEMINI_API_KEY="your-key"  # or OPENAI_API_KEY / ANTHROPIC_API_KEY + --mo
 prompt-prism agent init --repo examples/agent_skill_audit --artifacts SKILL.md \
   --screen examples/agent_skill_audit/screen.jsonl \
   --holdout examples/agent_skill_audit/holdout.jsonl \
-  --equivalence-margin 0.10 \
+  --equivalence-margin 0.10 --allow-uncovered-pruning \
   --out /tmp/warehouse_audit/campaign.yaml
 
 prompt-prism agent plan --campaign /tmp/warehouse_audit/campaign.yaml \
