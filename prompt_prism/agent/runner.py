@@ -589,16 +589,18 @@ def _estimate_from_specs(
     )
     cached = uncached = est_in = 0
     for _, _, cp, _, msgs, tools, params in specs:
-        if (
-            cache is not None
-            and _cache_io(
-                "read",
-                lambda m=msgs, p=params, t=tools, tc=cp.tool_choice: cache.get(
-                    m, params=p, prompt_format="chat", tools=t, tool_choice=tc
-                ),
-            )
-            is not None
-        ):
+
+        def _probe_cache(
+            m: list[dict[str, Any]] = msgs,
+            p: dict[str, Any] = params,
+            t: list[dict[str, Any]] | None = tools,
+            tc: Any = cp.tool_choice,
+        ) -> Any:
+            if cache is None:
+                return None
+            return cache.get(m, params=p, prompt_format="chat", tools=t, tool_choice=tc)
+
+        if cache is not None and _cache_io("read", _probe_cache) is not None:
             cached += 1
         else:
             uncached += 1
@@ -862,7 +864,11 @@ def run_replay_matrix(
             else:
                 if eff_tracker is not None and eff_tracker.cancel_event.is_set():
                     eff_tracker.check_remaining(0.0)
-                assert eff_client is not None
+                if eff_client is None:
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.PROVIDER_ERROR,
+                        "No LLM client configured for uncached replay cell.",
+                    )
                 resp = _invoke_cell(
                     eff_client,
                     msgs,

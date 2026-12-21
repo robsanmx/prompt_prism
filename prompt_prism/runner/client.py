@@ -238,7 +238,7 @@ class LiteLLMClient(LLMClient):
         else:
             timeout_val = None
         try:
-            import litellm  # type: ignore[import-not-found]
+            import litellm
         except ImportError as exc:
             raise ImportError(
                 "Using --model requires the optional 'cloud' dependency (litellm). "
@@ -275,7 +275,7 @@ class LiteLLMClient(LLMClient):
             if isinstance(prompt, list)
             else [{"role": "user", "content": str(prompt)}]
         )
-        if _is_gemini_model(self.model_id):
+        if self.model_id and _is_gemini_model(self.model_id):
             messages = _prepare_gemini_messages(messages)
 
         call_kwargs: Dict[str, Any] = {
@@ -578,12 +578,13 @@ class LiteLLMClient(LLMClient):
 
         out: Dict[str, int] = {}
         # Core token counts (with Anthropic native input_tokens/output_tokens fallbacks)
-        for dst, keys in (
+        core_token_fields: tuple[tuple[str, tuple[str, ...]], ...] = (
             ("prompt_tokens", ("prompt_tokens", "input_tokens")),
             ("completion_tokens", ("completion_tokens", "output_tokens")),
             ("total_tokens", ("total_tokens",)),
-        ):
-            for src in keys:
+        )
+        for dst, core_keys in core_token_fields:
+            for src in core_keys:
                 v = _as_non_bool_int(_get_field(usage, src))
                 if v is not None:
                     out[dst] = v

@@ -12,8 +12,8 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from ..core.regex_safety import (
     DEFAULT_MAX_REGEX_INPUT_LENGTH,
     DEFAULT_MAX_REGEX_LENGTH,
-    is_safe_regex,
 )
+from ..core.regex_safety import is_safe_regex as is_safe_regex
 from ..evaluation.check_suite import CheckSuiteMetric
 from ..evaluation.checks import RESERVED_TEST_CASE_KEYS, CheckSpec
 from .models import TestCase

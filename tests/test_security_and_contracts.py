@@ -566,3 +566,90 @@ def test_top_level_exports_all_type_checking_and_module_entrypoint():
         check=False,
     )
     assert proc_pure.returncode == 0, proc_pure.stderr
+
+
+def test_regex_safety_ast_branches_categories_case_folding_and_re2_fallback(
+    monkeypatch,
+):
+    """Exercise ReDoS AST analysis across categories, negated classes, case folding, atomic groups, lookarounds, and optional re2."""
+    import re
+
+    import prompt_prism.core.regex_safety as rs
+
+    # Case-folded multi-char overlapping alternation inside repeat is caught
+    # (note: single-char (a|A)+ is optimized by re._parser into safe char class [aA]+)
+    ok_ic, reason_ic = rs.is_safe_regex(r"(ab|Ab)+", flags=re.IGNORECASE)
+    assert ok_ic is False and "overlapping" in reason_ic
+    ok_inline_ic, _ = rs.is_safe_regex(r"((?i)ab|Ab)+")
+    assert ok_inline_ic is False
+
+    # Character categories (\d, \D, \w, \W, \s, \S), negated sets, ranges, and non-ASCII
+    # (Unicode categories conservatively include _NON_ASCII so two category branches overlap;
+    # pure ASCII ranges are disjoint and accepted.)
+    assert rs.is_safe_regex(r"(?:[0-9]x|[a-z]y)+")[0] is True
+    assert rs.is_safe_regex(r"(?:[\d]x|[\s]y)+")[0] is False
+    assert rs.is_safe_regex(r"(?:[\D]x|[\w]y)+")[0] is False
+    assert rs.is_safe_regex(r"(?:[\W]x|[\S]y)+")[0] is False
+    assert rs.is_safe_regex(r"(?:[^a-z]x|by)+")[0] is True
+    assert rs.is_safe_regex(r"(?:[^a]x|[^b]y)+")[0] is False
+    assert rs.is_safe_regex(r"(?:[^\u00e9]x|xy)+")[0] is False
+    assert rs.is_safe_regex(r"(?:\u00e9x|\u00e8y)+")[0] is False
+    assert rs.is_safe_regex(r"(?:[a-\u00ff]x|zy)+")[0] is False
+    assert rs.is_safe_regex(r"(?:.x|ay)+")[0] is False
+
+    # Lookarounds outside repeat are safe; lookaround inside repeat or with unsafe inner rejected
+    assert rs.is_safe_regex(r"(?=foo)foo")[0] is True
+    assert rs.is_safe_regex(r"(?=(a+)+)a")[0] is False
+    assert rs.is_safe_regex(r"(?:(?=a)a)+")[0] is False
+
+    # Atomic groups (Python 3.11+)
+    assert rs.is_safe_regex(r"(?>abc)+")[0] is True
+    assert rs.is_safe_regex(r"(?:(?>ax)|ay)+")[0] is False
+    assert rs.is_safe_regex(r"(?>(a+)+)")[0] is False
+    assert rs.is_safe_regex(r"(?:(?>a?))+")[0] is False
+
+    # Nested branches & optional prefixes inside repeated alternation
+    assert rs.is_safe_regex(r"(?:(?:ax|bx)|(?:cx|dx))+")[0] is True
+    assert rs.is_safe_regex(r"(?:a?bx|by)+")[0] is False
+    assert rs.is_safe_regex(r"(?:(?:ax|bx)|by)+")[0] is False
+    assert rs.is_safe_regex(r"(?:^ax|ay)+")[0] is False
+    assert rs.is_safe_regex(r"(?:ax|)+")[0] is False
+
+    # Repeat bounds & non-string input validation
+    assert rs.is_safe_regex(r"a{5,10}", max_repeat=3)[0] is False
+    assert rs.is_safe_regex(r"a{1,10}", max_repeat=3)[0] is False
+    assert rs.is_safe_regex(r"(?:a{4}){4}", max_repeat=10)[0] is False
+    assert (
+        rs.is_safe_regex(r"abc", sample_input="x" * 20, max_input_length=10)[0] is False
+    )
+    with pytest.raises(ValueError, match="non-empty string"):
+        rs.compile_safe_regex(123)  # type: ignore[arg-type]
+
+    # Mock optional re2 backend (success + fallback on exception)
+    class _FakeOptions:
+        case_sensitive = True
+        dot_nl = False
+        one_line = True
+
+    class _FakeRE2:
+        Options = _FakeOptions
+
+        @staticmethod
+        def compile(pat: str, options: object = None) -> object:
+            if pat == "boom":
+                raise RuntimeError("re2 unsupported")
+            return ("re2_compiled", pat, options)
+
+    monkeypatch.setattr(rs, "_re2", _FakeRE2)
+    res_plain = rs._compile_with_optional_re2("hello", 0)
+    assert res_plain == ("re2_compiled", "hello", None)
+    res_flags = rs._compile_with_optional_re2(
+        "hello", re.IGNORECASE | re.DOTALL | re.MULTILINE
+    )
+    assert res_flags[0] == "re2_compiled"
+    assert res_flags[2].case_sensitive is False
+    assert res_flags[2].dot_nl is True
+    assert res_flags[2].one_line is False
+    # Exception in re2 falls back cleanly to stdlib re.compile
+    fallback_pat = rs._compile_with_optional_re2("boom", 0)
+    assert isinstance(fallback_pat, re.Pattern)

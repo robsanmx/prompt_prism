@@ -96,7 +96,7 @@ class Evaluator:
         target: Any = None,
         input_data: Optional[Dict[str, Any]] = None,
         context: Optional[Dict[str, Any]] = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> Dict[str, float]:
         """
         Compute all configured metrics for a single prediction.

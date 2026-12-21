@@ -283,7 +283,7 @@ def call_with_retry(
     base_delay: float = 1.0,
     max_delay: float = 60.0,
     jitter: bool = True,
-    retry_if_result: Optional[Callable[[T], bool]] = None,
+    retry_if_result: Optional[Callable[[Any], bool]] = None,
     non_retryable_exceptions: Tuple[
         Type[BaseException], ...
     ] = DEFAULT_NON_RETRYABLE_EXCEPTIONS,

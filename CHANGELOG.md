@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.0] - 2026-12-21
+
+### Added
+- **Genuine Holdout Non-Inferiority & `smoke-no-regression` Tier (`prompt_prism/agent/{models,errors,stats}.py`, `cmd_agent.py`):**
+  - Added `EvidenceTier.SMOKE_NO_REGRESSION` (`smoke-no-regression`, rank `1`, floor `15`) and `ErrorCode.NONINFERIORITY_NOT_PROVEN` (exit `2`), with `--min-tier` and `--target-tier` derived dynamically from `EvidenceTier`.
+  - Upgraded `evaluate_confirmation()` to enforce exact finite-sample Gaffke holdout non-inferiority (`gaffke_p_upper(-diffs, equivalence_margin, upper=1.0)`) for `confirmation-validated`+ tiers, routing small-`N` no-regression passes honestly to `smoke-no-regression` and separating `confirmation_se` from screening `noise_floor_rms`.
+- **Agent L1/L2 Coverage Gating & SE-Aware Synthesized-Vertex Check (`prompt_prism/agent/stats.py`):**
+  - Added `build_agent_coverage_map()`, automatic `L1_routing` (frontmatter) vs. `L2_execution` (body) per-slice scoping with unified cross-slice BH FDR adjustment, and `FactorDecision.UNTESTED`.
+  - Upgraded `check_synthesized_vertex()` to session-clustered SE/CI inference (`vertex_se`, `vertex_ci95`, `discrepancy_se`, `vertex_p_value`, `expected_additive_se`) with a winner's-curse guard (`vertex_delta < 0` required before interaction-collapse abort).
+- **Cumulative Multi-Phase `SpendTracker` & Core Reliability (`prompt_prism/agent/runner.py`, `core/retry.py`, `core/sqlite_kv.py`, `core/tool_registry.py`, `runner/loader.py`, `experiment.py`):**
+  - Added thread-safe `SpendTracker` shared across all `agent screen` replay phases (with live post-cell charging, `COST_LIMIT_EXCEEDED` cancellation, `budget_bound` `"mid"|"high"`, updated 3-provider pricing, `litellm.model_cost` lookup, and conservative `($10, $40)` fallback warning).
+  - Added `RateLimitCoordinator`, `ExitStack`-managed `ResponseCache` in `Experiment.run()`, bounded in-memory LRU fallback + read-only `SELECT` guard in `SQLiteKVCache`, shared `core/tool_registry.py`, `runner/loader.py`, bounded metric caches, and AST guard in `_materialize_static_template()`.
+- **Core Statistical Hardening & `k=12..16` Res IV / Fold-Over PB (`analysis/diagnostics.py`, `analysis/selection.py`, `design/{catalog,generators,recommender}.py`):**
+  - Added `F`/`T` `overlap_policy`, Gram-matrix orthogonality & condition-number checks, automatic `AliasStructure` wiring from `Experiment.diagnose()`, small-`N` (`< 100`) sign-flip FDR gating, paired `joint_pruning_upper_bound` + optional `max_cumulative_pruning_loss` greedy budget, auto-inferred boundedness warnings, 5 exact 32-run Res IV plans (`k=12..16`), and `PlackettBurmanGenerator.create_foldover()` (`k=17..23`).
+- **Python `AgentAudit` Facade, `--rules`, OTel GenAI, Promptfoo & JSON Schema CLI (`agent/audit.py`, `agent/rubric_rules.py`, `agent/importers.py`, `cli/cmd_agent.py`, `docs/agent_api.md`, `docs/integrations.md`):**
+  - Added ergonomic lazy-pure `AgentAudit` (`from_artifacts`, `from_campaign`, `plan`, `screen`, `confirm`, `verify_promotion`) lazily exported from `prompt_prism` and `prompt_prism.agent`.
+  - Added deterministic `--rules <yaml|json>` checkpoint enricher (supporting `Bash`/`Edit` JSON-Schema arg grading), `--from-otel <path>` OTel GenAI importer (flat + OTLP `resourceSpans` + events), unified `prism agent export --format {promptfoo,skills-eval}` (preserving `export-skills-eval` alias), and `prism agent schema <campaign|checkpoint|round_summary|verdict>` emitting Draft 2020-12 JSON Schema.
+- **Static Analysis, Security, Release Verification & Multi-Provider Harness (`pyproject.toml`, `.github/workflows/{ci,publish}.yml`, `.github/dependabot.yml`, `scripts/release_check.py`, `benchmarks/real_agent_audit/multi_provider/`, `research/analysis/regenerate_paper2_tables.py`):**
+  - Configured phased `mypy` (`strict = true` on `prompt_prism.agent.*` and `prompt_prism.core.*`, zero errors repo-wide + downstream `mypy --strict` consumer check), `bandit`, `pip-audit`, SHA-pinned GitHub Actions, `benchmarks-verify` CI job, `scripts/release_check.py` pre-publish gate, offline `$0` Paper 2 table verifier, 3-provider benchmark scaffold, and 90% coverage gate with zero-warning non-research pytest baseline.
+
+### Changed
+- Bumped package and plugin manifests to `2.3.0` (`pyproject.toml`, `prompt_prism/_version.py`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`).
+- Flipped `agent init --mcp-granularity` default from `"tool"` to `"tail"` and bumped `agent screen --sign-flip` / `--n-sign-flip` default from `200` to `2000`.
+- Hardened `build_arm_payload()` to fail closed with `SPAN_NOT_FOUND` on drifted Markdown/MCP targets instead of duplicating content.
+- Refactored `tests/test_cli.py` to in-process execution, added `filterwarnings = ["error::RuntimeWarning"]`, and achieved a 0-warning, >=90% coverage non-research suite.
+
+---
+
 ## [2.2.1] - 2026-12-20
 
 ### Security & Breaking Fixes

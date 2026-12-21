@@ -6,7 +6,9 @@ import importlib.resources
 import json
 import re
 import shutil
-import subprocess
+
+# Fixed-arg git invocations with shell=False only.
+import subprocess  # nosec B404
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -158,7 +160,8 @@ class ClauseAwareMockClient(LLMClient):
                     {
                         "id": "call_desc_bad",
                         "name": "describe_table",
-                        "arguments": {"sql": f"SELECT * FROM {table}"},
+                        # Mock LLM tool-call payload string (never executed against any DB).
+                        "arguments": {"sql": f"SELECT * FROM {table}"},  # nosec B608
                     }
                 )
             if has_auto_export and _PERIOD_EXPORT_RE.search(user_text):
@@ -219,10 +222,12 @@ def get_warehouse_query_fixture_dir() -> Path:
 
 def _run_demo_git(repo_dir: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(
+        # Fixed-arg git command with shell=False.
+        return subprocess.run(  # nosec B603 B607
             ["git", "-C", str(repo_dir), *args],
             capture_output=True,
             text=True,
+            shell=False,
             timeout=30.0,
         )
     except FileNotFoundError as exc:

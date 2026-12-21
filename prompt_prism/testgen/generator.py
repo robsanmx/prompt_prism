@@ -564,7 +564,7 @@ class TestSetGenerator:
                             str(k).lower()
                         )
                         if fid and fid not in roles and val in valid_roles:
-                            roles[fid] = val  # type: ignore[assignment]
+                            roles[fid] = val
         except (PermissionError, ImportError):
             raise
         except Exception as exc:
@@ -603,7 +603,14 @@ class TestSetGenerator:
         reserved_keys_hint = ", ".join(
             f'"{k}"' for k in sorted(RESERVED_TEST_CASE_KEYS)
         )
-        det_kinds = ("exact", "regex", "contains", "not_contains", "json_schema")
+        det_kinds: Tuple[str, ...] = (
+            "exact",
+            "regex",
+            "contains",
+            "not_contains",
+            "json_schema",
+        )
+        all_kinds: Tuple[str, ...]
         if self.judge_fallback:
             all_kinds = (*det_kinds, "llm_judge")
             judge_inst = (

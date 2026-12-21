@@ -992,7 +992,9 @@ def test_cli_agent_error_exit_codes_cost_gate_and_subprocess_smoke(tmp_path, cap
         "confirm",
         "verify-promotion",
         "import",
+        "export",
         "export-skills-eval",
+        "schema",
     ):
         assert cmd_name in sub.stdout
 
@@ -1316,3 +1318,535 @@ def test_build_parser_all_actions_have_non_empty_help_and_sign_flip_aliases():
         ["agent", "screen", "--campaign", "c.yaml", "--sign-flip", "77"]
     )
     assert screen_args.n_sign_flip == 77
+
+    # Verify v2.3.0 defaults: --n-sign-flip == 2000 on screen, --mcp-granularity == "tail" on init
+    screen_default = parser.parse_args(["agent", "screen", "--campaign", "c.yaml"])
+    assert screen_default.n_sign_flip == 2000
+    init_default = parser.parse_args(["agent", "init", "--artifacts", "tools.json"])
+    assert init_default.mcp_granularity == "tail"
+    assert init_default.target_tier == "confirmation-validated"
+    init_smoke = parser.parse_args(
+        [
+            "agent",
+            "init",
+            "--artifacts",
+            "SKILL.md",
+            "--target-tier",
+            "smoke-no-regression",
+        ]
+    )
+    assert init_smoke.target_tier == "smoke-no-regression"
+    verify_smoke = parser.parse_args(
+        ["agent", "verify-promotion", "--min-tier", "smoke-no-regression"]
+    )
+    assert verify_smoke.min_tier == "smoke-no-regression"
+
+
+def expensive_mock_warehouse_client(
+    messages: Any,
+    tools: Any = None,
+    tool_choice: Any = None,
+    **kwargs: Any,
+) -> LLMResponse:
+    """Deterministic client charging high token usage to test cumulative SpendTracker caps."""
+    resp = mock_warehouse_agent_client(
+        messages, tools=tools, tool_choice=tool_choice, **kwargs
+    )
+    return resp.model_copy(
+        update={
+            "token_usage": {
+                "prompt_tokens": 1_000_000,
+                "completion_tokens": 0,
+                "total_tokens": 1_000_000,
+            }
+        }
+    )
+
+
+def test_cli_agent_v230_import_rules_otel_export_promptfoo_and_schema(tmp_path, capsys):
+    """CLI E2E for --rules, --from-otel, agent export --format promptfoo/skills-eval, and agent schema."""
+    import yaml
+
+    # 1. Deterministic rubric rules file grading Bash commands
+    rules_path = tmp_path / "eval_rules.yaml"
+    rules_path.write_text(
+        yaml.safe_dump(
+            {
+                "rules": [
+                    {
+                        "rule_id": "pytest_rule",
+                        "prompt_regex": "run unit tests",
+                        "expected_tools": ["Bash"],
+                        "forbidden_tools": ["delete_database"],
+                        "expected_tool_arg_schemas": {
+                            "Bash": {
+                                "type": "object",
+                                "properties": {
+                                    "command": {"type": "string", "pattern": "pytest"}
+                                },
+                                "required": ["command"],
+                            }
+                        },
+                    }
+                ]
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 2. JSONL import with --rules
+    jsonl_dir = tmp_path / "sessions_jsonl"
+    jsonl_dir.mkdir()
+    for idx in range(4):
+        (jsonl_dir / f"s{idx}.jsonl").write_text(
+            json.dumps(
+                {
+                    "session_id": f"sess_{idx}",
+                    "role": "user",
+                    "content": f"Please run unit tests batch {idx}",
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "session_id": f"sess_{idx}",
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": f"call_{idx}",
+                            "name": "Bash",
+                            "arguments": {"command": "pytest -q"},
+                        }
+                    ],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    rc_imp, out_imp, err_imp = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "import",
+            "--from-jsonl",
+            str(jsonl_dir),
+            "--rules",
+            str(rules_path),
+            "--out-dir",
+            str(tmp_path / "splits_jsonl"),
+        ],
+    )
+    assert rc_imp == 0, err_imp
+    imp_data = json.loads(out_imp)
+    assert imp_data["ok"] is True
+    assert imp_data["import_mode"] == "annotated"
+    assert imp_data["rules_matched_checkpoints"] == 4
+    first_cp = CheckpointRecordV1.model_validate_json(
+        Path(imp_data["screen_path"]).read_text(encoding="utf-8").splitlines()[0]
+    )
+    assert "Bash" in first_cp.expected_tools
+    assert "delete_database" in first_cp.forbidden_tools
+    assert "Bash" in first_cp.expected_tool_arg_schemas
+
+    # 3. OTel GenAI import (--from-otel) with --rules
+    otel_path = tmp_path / "otel_spans.jsonl"
+    otel_spans = []
+    for idx in range(4):
+        otel_spans.append(
+            json.dumps(
+                {
+                    "trace_id": f"trace_{idx:02d}",
+                    "span_id": f"span_{idx:02d}",
+                    "attributes": {
+                        "gen_ai.system": "openai",
+                        "gen_ai.request.model": "gpt-4o-mini",
+                        "gen_ai.input.messages": [
+                            {
+                                "role": "user",
+                                "content": f"Please run unit tests for module {idx}",
+                            }
+                        ],
+                        "gen_ai.output.messages": [
+                            {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": f"tc_{idx}",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "Bash",
+                                            "arguments": json.dumps(
+                                                {"command": "pytest tests/"}
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                }
+            )
+        )
+    otel_path.write_text("\n".join(otel_spans) + "\n", encoding="utf-8")
+
+    rc_otel, out_otel, err_otel = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "import",
+            "--from-otel",
+            str(otel_path),
+            "--rules",
+            str(rules_path),
+            "--out-dir",
+            str(tmp_path / "splits_otel"),
+        ],
+    )
+    assert rc_otel == 0, err_otel
+    otel_data = json.loads(out_otel)
+    assert otel_data["ok"] is True
+    assert otel_data["source_format"] == "otel_genai"
+    assert otel_data["rules_matched_checkpoints"] == 4
+    assert otel_data["screen_count"] + otel_data["holdout_count"] == 4
+
+    # Invalid multiple import sources -> INVALID_SCHEMA (exit 2)
+    rc_bad_src, out_bad_src, _ = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "import",
+            "--from-jsonl",
+            str(jsonl_dir),
+            "--from-otel",
+            str(otel_path),
+            "--out-dir",
+            str(tmp_path / "splits_bad"),
+        ],
+    )
+    assert rc_bad_src == int(ExitCode.GATE_FAIL)
+    assert json.loads(out_bad_src)["error"]["code"] == ErrorCode.INVALID_SCHEMA.value
+
+    # 4. agent export --format promptfoo AND --format skills-eval
+    demo_dir = tmp_path / "demo_export"
+    audit_dir = demo_dir / "audit"
+    camp_path = audit_dir / "campaign.yaml"
+    assert (
+        _run_cli_inproc(capsys, ["agent", "demo", "--out-dir", str(demo_dir)])[0] == 0
+    )
+    assert (
+        _run_cli_inproc(
+            capsys,
+            [
+                "agent",
+                "init",
+                "--repo",
+                str(demo_dir),
+                "--artifacts",
+                "SKILL.md",
+                "--screen",
+                str(demo_dir / "screen.jsonl"),
+                "--holdout",
+                str(demo_dir / "holdout.jsonl"),
+                "--equivalence-margin",
+                "0.10",
+                "--out",
+                str(camp_path),
+            ],
+        )[0]
+        == 0
+    )
+    assert (
+        _run_cli_inproc(
+            capsys,
+            [
+                "agent",
+                "screen",
+                "--campaign",
+                str(camp_path),
+                "--repo",
+                str(demo_dir),
+                "--out-dir",
+                str(audit_dir),
+                "--mock",
+                "--n-sign-flip",
+                "50",
+                "--max-workers",
+                "1",
+            ],
+        )[0]
+        == 0
+    )
+
+    pf_dir = tmp_path / "promptfoo_out"
+    rc_pf, out_pf, err_pf = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "export",
+            "--format",
+            "promptfoo",
+            "--repo",
+            str(demo_dir),
+            "--patch",
+            str(audit_dir / "candidate.patch"),
+            "--checkpoints",
+            str(demo_dir / "holdout.jsonl"),
+            "--out-dir",
+            str(pf_dir),
+            "--model",
+            "openai/gpt-4o-mini",
+        ],
+    )
+    assert rc_pf == 0, err_pf
+    pf_json = json.loads(out_pf)
+    assert pf_json["ok"] is True
+    assert pf_json["command"] == "export"
+    assert pf_json["format"] == "promptfoo"
+    assert pf_json["model_id"] == "openai:gpt-4o-mini"
+    pf_cfg = yaml.safe_load(
+        (pf_dir / "promptfooconfig.yaml").read_text(encoding="utf-8")
+    )
+    assert len(pf_cfg["prompts"]) == 2
+    assert len(pf_cfg["tests"]) == 30
+    assert (pf_dir / "baseline" / "SKILL.md").is_file()
+    assert (pf_dir / "winner" / "SKILL.md").is_file()
+
+    se_dir = tmp_path / "skills_eval_out"
+    rc_se, out_se, err_se = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "export",
+            "--format",
+            "skills-eval",
+            "--repo",
+            str(demo_dir),
+            "--patch",
+            str(audit_dir / "candidate.patch"),
+            "--checkpoints",
+            str(demo_dir / "holdout.jsonl"),
+            "--out-dir",
+            str(se_dir),
+            "--skill-name",
+            "warehouse-query",
+        ],
+    )
+    assert rc_se == 0, err_se
+    se_json = json.loads(out_se)
+    assert se_json["format"] == "skills-eval"
+    assert (se_dir / "cases.json").is_file()
+
+    # 5. agent schema <campaign|checkpoint|round_summary|verdict>
+    expected_titles = {
+        "campaign": "CampaignSpecV1",
+        "checkpoint": "CheckpointRecordV1",
+        "round_summary": "RoundSummaryV1",
+        "verdict": "VerdictV1",
+    }
+    for model_key, expected_title in expected_titles.items():
+        rc_s, out_s, err_s = _run_cli_inproc(capsys, ["agent", "schema", model_key])
+        assert rc_s == 0, err_s
+        schema_doc = json.loads(out_s)
+        assert schema_doc["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+        assert schema_doc["title"] == expected_title
+        assert (
+            isinstance(schema_doc.get("properties"), dict) and schema_doc["properties"]
+        )
+
+
+def test_cli_agent_v230_cumulative_spend_tracker_and_smoke_tier_gate(tmp_path, capsys):
+    """Cumulative SpendTracker aborts across screen phases (exit 5); smoke-no-regression vs confirmation-validated."""
+    demo_dir = tmp_path / "demo_tiers"
+    assert (
+        _run_cli_inproc(capsys, ["agent", "demo", "--out-dir", str(demo_dir)])[0] == 0
+    )
+
+    # 1. Cumulative multi-phase SpendTracker in `agent screen`
+    # Slice 4 checkpoints -> Phase 1 triage (2 repeats * 4 = 8 live calls * $0.30 = $2.40) fits <= $2.50,
+    # leaving $0.10 for Phase 2 screening DoE -> must trip COST_LIMIT_EXCEEDED (exit 5)!
+    small_screen = tmp_path / "small_screen.jsonl"
+    all_screen_lines = (
+        (demo_dir / "screen.jsonl").read_text(encoding="utf-8").splitlines()
+    )
+    small_screen.write_text("\n".join(all_screen_lines[:4]) + "\n", encoding="utf-8")
+
+    spend_camp = tmp_path / "spend_campaign.yaml"
+    assert (
+        _run_cli_inproc(
+            capsys,
+            [
+                "agent",
+                "init",
+                "--repo",
+                str(demo_dir),
+                "--artifacts",
+                "SKILL.md",
+                "--model",
+                "gemini/gemini-2.5-flash",
+                "--screen",
+                str(small_screen),
+                "--out",
+                str(spend_camp),
+            ],
+        )[0]
+        == 0
+    )
+    rc_spend, out_spend, _ = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "screen",
+            "--campaign",
+            str(spend_camp),
+            "--repo",
+            str(demo_dir),
+            "--out-dir",
+            str(tmp_path / "spend_out"),
+            "--max-spend-usd",
+            "2.50",
+            "--max-workers",
+            "1",
+            "--client",
+            f"{__name__}:expensive_mock_warehouse_client",
+        ],
+    )
+    assert rc_spend == int(ExitCode.BUDGET_OR_POWER_BLOCKED)
+    assert json.loads(out_spend)["error"]["code"] == ErrorCode.COST_LIMIT_EXCEEDED.value
+
+    # 2. --target-tier smoke-no-regression & --min-tier smoke-no-regression vs confirmation-validated
+    # 16 holdout sessions at margin=0.05 (< Gaffke NI floor 59) -> achieves smoke-no-regression only.
+    small_holdout = tmp_path / "holdout_16.jsonl"
+    all_holdout_lines = (
+        (demo_dir / "holdout.jsonl").read_text(encoding="utf-8").splitlines()
+    )
+    small_holdout.write_text("\n".join(all_holdout_lines[:16]) + "\n", encoding="utf-8")
+
+    smoke_audit = tmp_path / "smoke_audit"
+    smoke_camp = smoke_audit / "campaign.yaml"
+    rc_init, _, err_init = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(demo_dir),
+            "--artifacts",
+            "SKILL.md",
+            "--screen",
+            str(demo_dir / "screen.jsonl"),
+            "--holdout",
+            str(small_holdout),
+            "--target-tier",
+            "smoke-no-regression",
+            "--equivalence-margin",
+            "0.05",
+            "--out",
+            str(smoke_camp),
+        ],
+    )
+    assert rc_init == 0, err_init
+
+    rc_scr, out_scr, err_scr = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "screen",
+            "--campaign",
+            str(smoke_camp),
+            "--repo",
+            str(demo_dir),
+            "--out-dir",
+            str(smoke_audit),
+            "--mock",
+            "--n-sign-flip",
+            "50",
+            "--max-workers",
+            "1",
+        ],
+    )
+    assert rc_scr == 0, err_scr
+    scr_summary = json.loads(out_scr)
+
+    # Prune only the neutral dead-bloat clause so holdout diffs are 0.0 across 16 sessions:
+    # Gaffke NI p = (1 - 0.05)^16 = 0.440 >= 0.05 -> routes honestly to smoke-no-regression.
+    neutral_only_levels = json.dumps(
+        {
+            "f_fm_description": 1,
+            "f_schema_inspection_workflow": 1,
+            "f_aggressive_auto_export": 1,
+            "f_conversational_tone": 0,
+        }
+    )
+    rc_conf, out_conf, err_conf = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "confirm",
+            "--campaign",
+            str(smoke_camp),
+            "--repo",
+            str(demo_dir),
+            "--out-dir",
+            str(smoke_audit),
+            "--levels-json",
+            neutral_only_levels,
+            "--mock",
+            "--max-workers",
+            "1",
+        ],
+    )
+    assert rc_conf == 0, err_conf
+    conf_data = json.loads(out_conf)
+    assert conf_data["ok"] is True
+    assert conf_data["verdict"]["evidence_tier"] == "smoke-no-regression"
+    assert conf_data["verdict"]["noninferiority_passed"] is False
+    assert (
+        abs(conf_data["verdict"]["noise_floor_rms"] - scr_summary["noise_floor_rms"])
+        < 1e-9
+    )
+
+    # verify-promotion passes at --min-tier smoke-no-regression
+    rc_v_ok, out_v_ok, err_v_ok = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "verify-promotion",
+            "--repo",
+            str(demo_dir),
+            "--base-ref",
+            "HEAD",
+            "--verdict",
+            str(smoke_audit / "verdict.json"),
+            "--campaign",
+            str(smoke_camp),
+            "--min-tier",
+            "smoke-no-regression",
+        ],
+    )
+    assert rc_v_ok == 0, err_v_ok
+    assert json.loads(out_v_ok)["evidence_tier"] == "smoke-no-regression"
+
+    # verify-promotion fails closed at --min-tier confirmation-validated (exit 2)
+    rc_v_fail, out_v_fail, _ = _run_cli_inproc(
+        capsys,
+        [
+            "agent",
+            "verify-promotion",
+            "--repo",
+            str(demo_dir),
+            "--base-ref",
+            "HEAD",
+            "--verdict",
+            str(smoke_audit / "verdict.json"),
+            "--campaign",
+            str(smoke_camp),
+            "--min-tier",
+            "confirmation-validated",
+        ],
+    )
+    assert rc_v_fail == int(ExitCode.GATE_FAIL)
+    assert json.loads(out_v_fail)["error"]["code"] == ErrorCode.TIER_BELOW_MINIMUM.value

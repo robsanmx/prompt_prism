@@ -1,4 +1,4 @@
-# PromptPrism Classic Single-Turn Diagnostics, Coverage-Gated Pruning & Release Gating (v2.2.1)
+# PromptPrism Classic Single-Turn Diagnostics, Coverage-Gated Pruning & Release Gating (v2.3.0)
 
 Progressive-disclosure reference for classic single-turn PromptPrism workflows (`Experiment`, `TestSetGenerator`, 7-verdict `diagnose`, `certify`, `verify-cert`, and DeepEval `>= 4.2.0,<5`), linked from the canonical [`SKILL.md`](../SKILL.md).
 
@@ -260,7 +260,7 @@ print(validation.valid, validation.evidence_state, validation.badge_label)
 
 ```bash
 prompt-prism --version
-# prompt-prism 2.2.1
+# prompt-prism 2.3.0
 
 # 1. Design discovery, aliasing, matrix export & metric names
 prompt-prism list-designs --factors 6 --min-resolution 4

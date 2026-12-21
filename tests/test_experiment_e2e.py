@@ -425,8 +425,9 @@ def test_legacy_get_optimal_prompt_template_warns_non_mutation_and_demo_expansio
     dataset = [{"id": f"s{i}", "q": f"q{i}", "target": "yes"} for i in range(8)]
     exp.run(dataset=dataset, client=client, max_workers=1)
 
-    with pytest.warns(DeprecationWarning, match="get_optimal_prompt_template"):
+    with pytest.warns(DeprecationWarning) as caught:
         opt_tmpl = exp.get_optimal_prompt_template()
+    assert any("get_optimal_prompt_template" in str(w.message) for w in caught)
 
     # Original template untouched; static template has factor_id=None and expanded multi-turn demo
     assert [sec.model_dump() for sec in exp.template.sections] == orig_snapshot

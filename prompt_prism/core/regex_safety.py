@@ -6,13 +6,21 @@ import functools
 import re
 from typing import Any, FrozenSet, Optional, Set, Tuple, Union
 
+_re_parser: Any
 try:
-    import re._parser as _re_parser  # type: ignore[import-not-found]
-except ImportError:  # pragma: no cover - Python < 3.11 fallback
-    import sre_parse as _re_parser  # type: ignore[no-redef]
+    import re._parser as _re_parser_mod
 
+    _re_parser = _re_parser_mod
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    import sre_parse as _sre_parse_mod
+
+    _re_parser = _sre_parse_mod
+
+_re2: Any
 try:
-    import re2 as _re2  # type: ignore[import-not-found]
+    import re2 as _re2_mod
+
+    _re2 = _re2_mod
 except ImportError:
     _re2 = None
 
@@ -114,9 +122,8 @@ def _in_chars(items: Any, ignorecase: bool) -> FirstCharSet:
                 chars.add(_NON_ASCII)
         elif op == _re_parser.CATEGORY:
             cat_set = _category_chars(av)
-            if cat_set == _ANY_CHAR:
+            if not isinstance(cat_set, set):
                 return _ANY_CHAR
-            assert isinstance(cat_set, set)
             chars.update(cat_set)
         else:
             return _ANY_CHAR
@@ -157,16 +164,14 @@ def _is_nullable(subpattern: Any) -> bool:
 
 
 def _union_first(a: FirstCharSet, b: FirstCharSet) -> FirstCharSet:
-    if a == _ANY_CHAR or b == _ANY_CHAR:
+    if not isinstance(a, set) or not isinstance(b, set):
         return _ANY_CHAR
-    assert isinstance(a, set) and isinstance(b, set)
     return a | b
 
 
 def _sets_overlap(a: FirstCharSet, b: FirstCharSet) -> bool:
-    if a == _ANY_CHAR or b == _ANY_CHAR:
+    if not isinstance(a, set) or not isinstance(b, set):
         return True
-    assert isinstance(a, set) and isinstance(b, set)
     return bool(a & b)
 
 

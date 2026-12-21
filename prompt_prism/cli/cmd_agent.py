@@ -598,6 +598,7 @@ def _handle_screen(args: argparse.Namespace) -> Tuple[str, int]:
     from ..agent.importers import load_checkpoints_jsonl
     from ..agent.runner import (
         ReplayArm,
+        SpendTracker,
         env_id_incumbent_triage,
         env_id_screen_control,
         run_replay_matrix,
@@ -642,6 +643,10 @@ def _handle_screen(args: argparse.Namespace) -> Tuple[str, int]:
     total_cached = 0
     triage = None
     inc_control_cells = None
+    effective_budget = float(
+        campaign.max_spend_usd if args.max_spend_usd is None else args.max_spend_usd
+    )
+    spend_tracker = SpendTracker(budget_usd=effective_budget)
 
     if not args.skip_triage:
         _log(
@@ -658,6 +663,7 @@ def _handle_screen(args: argparse.Namespace) -> Tuple[str, int]:
             repo_root=repo_root,
             max_spend_usd=args.max_spend_usd,
             max_workers=args.max_workers,
+            spend_tracker=spend_tracker,
         )
         triage = triage_incumbent_flakiness(
             triage_run.cells, screen_cps, campaign.scoring
@@ -682,6 +688,7 @@ def _handle_screen(args: argparse.Namespace) -> Tuple[str, int]:
         repo_root=repo_root,
         max_spend_usd=args.max_spend_usd,
         max_workers=args.max_workers,
+        spend_tracker=spend_tracker,
     )
     total_cost += screen_run.actual_cost_usd
     total_cells += len(screen_run.cells)
@@ -714,6 +721,7 @@ def _handle_screen(args: argparse.Namespace) -> Tuple[str, int]:
                 repo_root=repo_root,
                 max_spend_usd=args.max_spend_usd,
                 max_workers=args.max_workers,
+                spend_tracker=spend_tracker,
             )
             inc_control_cells = inc_run.cells
             total_cost += inc_run.actual_cost_usd
@@ -733,6 +741,7 @@ def _handle_screen(args: argparse.Namespace) -> Tuple[str, int]:
             repo_root=repo_root,
             max_spend_usd=args.max_spend_usd,
             max_workers=args.max_workers,
+            spend_tracker=spend_tracker,
         )
         total_cost += vertex_run.actual_cost_usd
         total_cells += len(vertex_run.cells)
@@ -743,6 +752,7 @@ def _handle_screen(args: argparse.Namespace) -> Tuple[str, int]:
             vertex_run.cells,
             screen_cps,
             expected_additive_delta=attribution.expected_additive_delta,
+            expected_additive_se=attribution.expected_additive_se,
             raise_on_conflict=False,
         )
 
@@ -968,6 +978,9 @@ def _handle_confirm(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         holdout_lease=lease,
         vertex_result=vertex_result,
         required_slices=req_slices,
+        screening_noise_floor_rms=(
+            summary.noise_floor_rms if summary is not None else None
+        ),
     )
     verdict = verdict.model_copy(
         update={
@@ -1316,18 +1329,25 @@ def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     from ..agent.errors import AgentHarnessError, ErrorCode
     from ..agent.importers import (
         import_agent_traces,
+        import_otel_genai,
         import_sessions,
         split_screen_holdout,
     )
 
-    if bool(args.from_agent_trace) == bool(args.from_jsonl):
+    sources = [
+        bool(args.from_agent_trace),
+        bool(args.from_jsonl),
+        bool(args.from_otel),
+    ]
+    if sum(sources) != 1:
         raise AgentHarnessError.from_code(
             ErrorCode.INVALID_SCHEMA,
-            "Specify exactly one of --from-agent-trace <dir> or --from-jsonl <path>.",
+            "Specify exactly one of --from-agent-trace <dir>, --from-jsonl <path>, or --from-otel <path>.",
         )
 
     dedupe = not bool(args.no_deduplicate)
     tools_path = Path(args.tools) if args.tools else None
+    rules_path = Path(args.rules) if args.rules else None
     if args.from_agent_trace:
         _log(f"Importing agent-trace v1 sessions from {args.from_agent_trace}...")
         report = import_agent_traces(
@@ -1335,6 +1355,16 @@ def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             default_slice_id=args.slice_id,
             deduplicate=dedupe,
             tools_path=tools_path,
+            rules_path=rules_path,
+        )
+    elif args.from_otel:
+        _log(f"Importing OTel GenAI spans from {args.from_otel}...")
+        report = import_otel_genai(
+            Path(args.from_otel),
+            default_slice_id=args.slice_id,
+            deduplicate=dedupe,
+            tools_path=tools_path,
+            rules_path=rules_path,
         )
     else:
         _log(f"Importing JSONL session transcripts from {args.from_jsonl}...")
@@ -1343,6 +1373,7 @@ def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             default_slice_id=args.slice_id,
             deduplicate=dedupe,
             tools_path=tools_path,
+            rules_path=rules_path,
         )
 
     for warning in report.warnings:
@@ -1366,6 +1397,7 @@ def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             "command": "import",
             "source_format": report.source_format,
             "import_mode": report.import_mode,
+            "rules_matched_checkpoints": report.rules_matched_checkpoints,
             "warnings": list(report.warnings),
             "sessions_imported": report.sessions_imported,
             "deduplicated_count": report.deduplicated_count,
@@ -1381,6 +1413,46 @@ def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         },
         0,
     )
+
+
+def _handle_export(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+    from ..agent.importers import (
+        export_promptfoo,
+        export_skills_eval,
+        load_checkpoints_jsonl,
+    )
+
+    checkpoints = load_checkpoints_jsonl(Path(args.checkpoints))
+    if args.format == "promptfoo":
+        _log(
+            f"Exporting 2-arm Promptfoo bundle ({len(checkpoints)} cases) to {args.out_dir}..."
+        )
+        exported = export_promptfoo(
+            repo_root=Path(args.repo),
+            patch_path=Path(args.patch),
+            checkpoints_path=checkpoints,
+            out_dir=Path(args.out_dir),
+            model_id=args.model,
+            surface_type=args.surface,
+        )
+        _log(
+            f"Exported promptfooconfig.yaml ({exported['case_count']} cases), baseline/, and winner/."
+        )
+    else:
+        _log(
+            f"Exporting 2-arm skills eval bundle ({len(checkpoints)} cases) to {args.out_dir}..."
+        )
+        exported = export_skills_eval(
+            repo_root=Path(args.repo),
+            candidate_patch=Path(args.patch),
+            checkpoints=checkpoints,
+            out_dir=Path(args.out_dir),
+            skill_name=args.skill_name,
+        )
+        _log(
+            f"Exported cases.json ({exported['case_count']} cases), baseline/, and winner/."
+        )
+    return ({"ok": True, "command": "export", "format": args.format, **exported}, 0)
 
 
 def _handle_export_skills_eval(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
@@ -1403,8 +1475,35 @@ def _handle_export_skills_eval(args: argparse.Namespace) -> Tuple[Dict[str, Any]
     return ({"ok": True, "command": "export-skills-eval", **exported}, 0)
 
 
+def _handle_schema(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+    from ..agent.models import (
+        CampaignSpecV1,
+        CheckpointRecordV1,
+        RoundSummaryV1,
+        VerdictV1,
+    )
+
+    model_map: Dict[str, Any] = {
+        "campaign": CampaignSpecV1,
+        "checkpoint": CheckpointRecordV1,
+        "round_summary": RoundSummaryV1,
+        "verdict": VerdictV1,
+    }
+    model_cls = model_map[args.model]
+    raw_schema: Dict[str, Any] = model_cls.model_json_schema()
+    schema: Dict[str, Any] = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        **raw_schema,
+    }
+    return (schema, 0)
+
+
 def register_subcommands(subparsers: Any) -> None:
-    """Register ``prism agent {demo, init, plan, screen, confirm, verify-promotion, import, export-skills-eval}``."""
+    """Register ``prism agent {demo, init, plan, screen, confirm, verify-promotion, import, export, export-skills-eval, schema}``."""
+    from ..agent.models import EvidenceTier
+
+    tier_choices = [t.value for t in EvidenceTier]
+
     agent_parser = subparsers.add_parser(
         "agent",
         help="Audit and prune coding-agent SKILL.md, CLAUDE.md/AGENTS.md, and MCP tool definitions",
@@ -1472,8 +1571,8 @@ def register_subcommands(subparsers: Any) -> None:
     p_init.add_argument(
         "--target-tier",
         type=str,
-        choices=("contract-verified", "confirmation-validated", "stability-certified"),
-        default="confirmation-validated",
+        choices=tier_choices,
+        default=EvidenceTier.CONFIRMATION_VALIDATED.value,
         help="Target evidence tier (default: confirmation-validated)",
     )
     p_init.add_argument(
@@ -1493,8 +1592,8 @@ def register_subcommands(subparsers: Any) -> None:
         "--mcp-granularity",
         type=str,
         choices=("tool", "tail", "sentence"),
-        default="tool",
-        help="MCP tool description slicing granularity: tool, tail, or sentence (default: tool)",
+        default="tail",
+        help="MCP tool description slicing granularity: tool, tail, or sentence (default: tail)",
     )
     p_init.add_argument(
         "--equivalence-margin",
@@ -1620,8 +1719,8 @@ def register_subcommands(subparsers: Any) -> None:
         "--sign-flip",
         dest="n_sign_flip",
         type=int,
-        default=200,
-        help="Rademacher sign-flip randomization draws (default: 200)",
+        default=2000,
+        help="Rademacher sign-flip randomization draws (default: 2000)",
     )
     p_screen.add_argument(
         "--seed",
@@ -1773,8 +1872,8 @@ def register_subcommands(subparsers: Any) -> None:
     p_verify.add_argument(
         "--min-tier",
         type=str,
-        choices=("contract-verified", "confirmation-validated", "stability-certified"),
-        default="confirmation-validated",
+        choices=tier_choices,
+        default=EvidenceTier.CONFIRMATION_VALIDATED.value,
         help="Minimum required evidence tier (default: confirmation-validated)",
     )
     p_verify.set_defaults(_handler=lambda a: _run_handler(_handle_verify_promotion, a))
@@ -1782,25 +1881,37 @@ def register_subcommands(subparsers: Any) -> None:
     # agent import
     p_imp = agent_sub.add_parser(
         "import",
-        help="Import .agent-traces/ v1 sessions or JSONL transcripts into session-stratified splits",
+        help="Import .agent-traces/ v1 sessions, JSONL transcripts, or OTel GenAI spans into session-stratified splits",
     )
     p_imp.add_argument(
         "--from-agent-trace",
         type=str,
         default=None,
-        help="Path to .agent-traces/ session or parent directory",
+        help="Path to .agent-traces/ session or parent directory (default: none)",
     )
     p_imp.add_argument(
         "--from-jsonl",
         type=str,
         default=None,
-        help="Path to Claude Code / Codex JSONL transcript file or directory",
+        help="Path to Claude Code / Codex JSONL transcript file or directory (default: none)",
+    )
+    p_imp.add_argument(
+        "--from-otel",
+        type=str,
+        default=None,
+        help="Path to OpenTelemetry GenAI semantic convention JSONL/JSON span file or directory (default: none)",
     )
     p_imp.add_argument(
         "--tools",
         type=str,
         default=None,
         help="Optional OpenAI, MCP, or Anthropic tools JSON file to attach normalized tools[] and arg schemas (default: none)",
+    )
+    p_imp.add_argument(
+        "--rules",
+        type=str,
+        default=None,
+        help="Optional YAML/JSON deterministic rubric rules file enriching checkpoints with expected/forbidden tools and arg schemas (default: none)",
     )
     p_imp.add_argument(
         "--out-dir",
@@ -1833,7 +1944,58 @@ def register_subcommands(subparsers: Any) -> None:
     )
     p_imp.set_defaults(_handler=lambda a: _run_handler(_handle_import, a))
 
-    # agent export-skills-eval
+    # agent export (unified exporter: promptfoo or skills-eval)
+    p_export = agent_sub.add_parser(
+        "export",
+        help="Export 2-arm (baseline vs winner) eval bundles in Promptfoo or skills-eval format",
+    )
+    p_export.add_argument(
+        "--format",
+        type=str,
+        choices=("promptfoo", "skills-eval"),
+        required=True,
+        help="Target 2-arm export format: promptfoo or skills-eval",
+    )
+    p_export.add_argument(
+        "--repo",
+        type=str,
+        default=".",
+        help="Target repository root containing baseline artifacts (default: .)",
+    )
+    p_export.add_argument(
+        "--patch", type=str, required=True, help="Path to candidate.patch"
+    )
+    p_export.add_argument(
+        "--checkpoints", type=str, required=True, help="Path to checkpoints JSONL"
+    )
+    p_export.add_argument(
+        "--out-dir",
+        type=str,
+        required=True,
+        help="Output directory for baseline/, winner/, and eval config",
+    )
+    p_export.add_argument(
+        "--model",
+        type=str,
+        default="openai:gpt-4o-mini",
+        help="Provider/model identifier for promptfoo export (default: openai:gpt-4o-mini)",
+    )
+    p_export.add_argument(
+        "--skill-name",
+        type=str,
+        default=None,
+        help="Optional default skill_name metadata for skills-eval export (default: inferred per checkpoint)",
+    )
+    p_export.add_argument(
+        "--surface",
+        type=str,
+        choices=("skill_md", "instructions_md", "mcp_tools"),
+        default=None,
+        help="Optional explicit surface type for promptfoo export (default: auto-detected)",
+    )
+    p_export.set_defaults(_handler=lambda a: _run_handler(_handle_export, a))
+
+    # agent export-skills-eval (backward-compatible alias)
     p_exp = agent_sub.add_parser(
         "export-skills-eval",
         help="Export 2-arm (baseline vs winner) cases.json and fixtures for agent-strace skills eval",
@@ -1863,6 +2025,19 @@ def register_subcommands(subparsers: Any) -> None:
         help="Optional default skill_name metadata written into cases.json (default: inferred per checkpoint)",
     )
     p_exp.set_defaults(_handler=lambda a: _run_handler(_handle_export_skills_eval, a))
+
+    # agent schema
+    p_schema = agent_sub.add_parser(
+        "schema",
+        help="Emit Draft 2020-12 Pydantic JSON Schema for an agent contract model to stdout",
+    )
+    p_schema.add_argument(
+        "model",
+        type=str,
+        choices=("campaign", "checkpoint", "round_summary", "verdict"),
+        help="Agent contract model name to emit JSON Schema for (choices: campaign, checkpoint, round_summary, verdict)",
+    )
+    p_schema.set_defaults(_handler=lambda a: _run_handler(_handle_schema, a))
 
 
 __all__ = ["register_subcommands"]

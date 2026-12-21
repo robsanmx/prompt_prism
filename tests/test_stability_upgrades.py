@@ -203,6 +203,7 @@ def test_certificate_distinguishes_precision_limited_vs_genuine_drop():
         epsilon_stability=0.02,
         n_bootstrap=200,
         seed=1,
+        bounded_unit_interval=True,
     )
     assert cert_bad.status == "FAIL"
     assert cert_bad.worst_env_id == "fmt_delimiter"
@@ -229,6 +230,7 @@ def test_certificate_distinguishes_precision_limited_vs_genuine_drop():
         epsilon_stability=0.02,
         n_bootstrap=300,
         seed=2,
+        bounded_unit_interval=True,
     )
     assert cert_prec.status == "FAIL"
     assert cert_prec.d_stability_estimate is not None

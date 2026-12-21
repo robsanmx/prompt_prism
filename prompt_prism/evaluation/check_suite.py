@@ -322,11 +322,18 @@ class CheckSuiteMetric(Metric):
             if metric is not None:
                 self._deepeval_cache.move_to_end(cache_key)
                 return metric
+            _EvalParams: Any
             try:
                 try:
-                    from deepeval.test_case import SingleTurnParams as _EvalParams
+                    from deepeval.test_case import SingleTurnParams as _SingleTurnParams
+
+                    _EvalParams = _SingleTurnParams
                 except ImportError:
-                    from deepeval.test_case import LLMTestCaseParams as _EvalParams
+                    from deepeval.test_case import (
+                        LLMTestCaseParams as _LLMTestCaseParams,
+                    )
+
+                    _EvalParams = _LLMTestCaseParams
             except ImportError as exc:
                 raise ImportError(
                     "LLM judge checks without a `judge_client` require the 'deepeval' extra (>=4.2.0).\n"

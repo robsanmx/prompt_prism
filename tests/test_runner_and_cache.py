@@ -293,11 +293,12 @@ def test_to_dataframe_surfaces_metadata():
     assert df["combination"].iloc[0] == "comb_1"
 
     # ANOVA should still fit cleanly on the resulting frame even with string metadata columns present
-    anova_res = ANOVAEngine.run_anova(
-        data=df,
-        factor_cols=design.factor_ids,
-        target_col="exact_match",
-    )
+    with pytest.warns(DeprecationWarning, match="ANOVAEngine.run_anova"):
+        anova_res = ANOVAEngine.run_anova(
+            data=df,
+            factor_cols=design.factor_ids,
+            target_col="exact_match",
+        )
     assert anova_res.r_squared > 0.9
 
 

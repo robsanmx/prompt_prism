@@ -297,6 +297,7 @@ class DeepEvalMetric(Metric):
         act_out = "" if prediction is None else str(prediction)
 
         # 3. Expected output resolution
+        exp_out: Optional[str]
         if target is not None:
             exp_out = str(target)
         else:
@@ -448,7 +449,7 @@ def deepeval_metric(
     cache: Optional[JudgeCache] = None,
     higher_is_better: Optional[bool] = None,
     capture_reason: bool = True,
-    **kwargs,
+    **kwargs: Any,
 ) -> DeepEvalMetric:
     """
     Factory function constructing a configured DeepEvalMetric instance.
@@ -541,8 +542,7 @@ def deepeval_metric(
                 raise ValueError(
                     "deepeval_metric('g_eval') requires a non-empty 'criteria' string."
                 )
-        if has_steps:
-            assert evaluation_steps is not None
+        if has_steps and evaluation_steps is not None:
             g_eval_steps = [str(s) for s in evaluation_steps]
             if not g_eval_steps or any(not s.strip() for s in g_eval_steps):
                 raise ValueError(
@@ -606,7 +606,7 @@ def deepeval_metric(
         config_metadata["evaluation_steps"] = g_eval_steps
         config_metadata["evaluation_params"] = g_eval_param_names
 
-    def factory():
+    def factory() -> Any:
         _ensure_supported_deepeval_version(require_installed=True)
         try:
             import deepeval.metrics as dm
@@ -633,10 +633,15 @@ def deepeval_metric(
             m_kwargs["model"] = model
 
         if kind_lower == "g_eval":
+            _EvalParams: Any
             try:
-                from deepeval.test_case import SingleTurnParams as _EvalParams
+                from deepeval.test_case import SingleTurnParams as _SingleTurnParams
+
+                _EvalParams = _SingleTurnParams
             except ImportError:
-                from deepeval.test_case import LLMTestCaseParams as _EvalParams
+                from deepeval.test_case import LLMTestCaseParams as _LLMTestCaseParams
+
+                _EvalParams = _LLMTestCaseParams
 
             if criteria is not None:
                 m_kwargs["criteria"] = criteria

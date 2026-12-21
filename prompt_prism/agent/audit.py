@@ -429,6 +429,7 @@ class AgentAudit:
         )
         merged = campaign.model_dump(mode="json")
         merged["equivalence_margin"] = float(equivalence_margin)
+        merged["min_confirm_sessions"] = None
         try:
             validated = CampaignSpecV1.model_validate(merged)
         except (ValidationError, ValueError) as exc:
@@ -629,6 +630,7 @@ class AgentAudit:
         """Run calibrated screening DoE, active synthesized-vertex check, and emit ``candidate.patch``."""
         from .runner import (
             ReplayArm,
+            SpendTracker,
             env_id_incumbent_triage,
             env_id_screen_control,
             run_replay_matrix,
@@ -671,6 +673,10 @@ class AgentAudit:
         total_cached = 0
         triage: TriageDiagnostics | None = None
         inc_control_cells: list[ReplayCellResult] | None = None
+        eff_budget = float(
+            self.campaign.max_spend_usd if max_spend_usd is None else max_spend_usd
+        )
+        spend_tracker = SpendTracker(budget_usd=eff_budget)
 
         if not skip_triage:
             triage_run = run_replay_matrix(
@@ -684,6 +690,7 @@ class AgentAudit:
                 repo_root=self.repo_root,
                 max_spend_usd=max_spend_usd,
                 max_workers=max_workers,
+                spend_tracker=spend_tracker,
             )
             triage = triage_incumbent_flakiness(
                 triage_run.cells, screen_cps, self.campaign.scoring
@@ -705,6 +712,7 @@ class AgentAudit:
             repo_root=self.repo_root,
             max_spend_usd=max_spend_usd,
             max_workers=max_workers,
+            spend_tracker=spend_tracker,
         )
         total_cost += screen_run.actual_cost_usd
         total_cells += len(screen_run.cells)
@@ -737,6 +745,7 @@ class AgentAudit:
                     repo_root=self.repo_root,
                     max_spend_usd=max_spend_usd,
                     max_workers=max_workers,
+                    spend_tracker=spend_tracker,
                 )
                 inc_control_cells = inc_run.cells
                 total_cost += inc_run.actual_cost_usd
@@ -755,6 +764,7 @@ class AgentAudit:
                 repo_root=self.repo_root,
                 max_spend_usd=max_spend_usd,
                 max_workers=max_workers,
+                spend_tracker=spend_tracker,
             )
             total_cost += vertex_run.actual_cost_usd
             total_cells += len(vertex_run.cells)
@@ -765,6 +775,7 @@ class AgentAudit:
                 vertex_run.cells,
                 screen_cps,
                 expected_additive_delta=attribution.expected_additive_delta,
+                expected_additive_se=attribution.expected_additive_se,
                 raise_on_conflict=False,
             )
 
@@ -828,7 +839,7 @@ class AgentAudit:
         stability_certificate: Any = None,
     ) -> VerdictV1:
         """Run paired holdout confirmation for ``patch`` at ``base_ref`` and emit a hash-bound ``VerdictV1``."""
-        from .runner import ReplayArm, env_id_holdout, run_replay_matrix
+        from .runner import ReplayArm, SpendTracker, env_id_holdout, run_replay_matrix
         from .stats import (
             acquire_holdout_lease,
             enforce_session_independence,
@@ -897,6 +908,7 @@ class AgentAudit:
 
         factor_decisions: dict[str, FactorDecision] = {}
         vertex_result: VertexCheckResult | None = None
+        screening_noise_floor_rms: float | None = None
         if (
             self._last_screen is not None
             and hashlib.sha256(self._last_screen.patch.encode("utf-8")).hexdigest()
@@ -905,6 +917,7 @@ class AgentAudit:
             selected_levels = dict(self._last_screen.attribution.synthesized_levels)
             factor_decisions = dict(self._last_screen.attribution.factor_decisions)
             vertex_result = self._last_screen.vertex
+            screening_noise_floor_rms = self._last_screen.summary.noise_floor_rms
         else:
             selected_levels = _infer_levels_from_patched_files(
                 self.campaign, patched_files
@@ -994,6 +1007,10 @@ class AgentAudit:
 
         # If selected_levels == inc_levels but patch was non-empty (e.g. hand-edited patch),
         # dispatch explicitly per arm by running incumbent and candidate against exact bundles.
+        eff_confirm_budget = float(
+            self.campaign.max_spend_usd if max_spend_usd is None else max_spend_usd
+        )
+        confirm_tracker = SpendTracker(budget_usd=eff_confirm_budget)
         if selected_levels == inc_levels and cand_bundle != base_bundle:
             inc_run = run_replay_matrix(
                 self.campaign,
@@ -1008,6 +1025,7 @@ class AgentAudit:
                 ),
                 max_spend_usd=max_spend_usd,
                 max_workers=max_workers,
+                spend_tracker=confirm_tracker,
             )
             cand_run = run_replay_matrix(
                 self.campaign,
@@ -1022,6 +1040,7 @@ class AgentAudit:
                 ),
                 max_spend_usd=max_spend_usd,
                 max_workers=max_workers,
+                spend_tracker=confirm_tracker,
             )
             inc_cells = inc_run.cells
             cand_cells = cand_run.cells
@@ -1044,6 +1063,7 @@ class AgentAudit:
                 arm_payload_builder=_confirm_payload_builder,
                 max_spend_usd=max_spend_usd,
                 max_workers=max_workers,
+                spend_tracker=confirm_tracker,
             )
             inc_cells = [c for c in run_res.cells if c.arm_id == "incumbent"]
             cand_cells = [c for c in run_res.cells if c.arm_id == "candidate"]
@@ -1065,6 +1085,7 @@ class AgentAudit:
             vertex_result=vertex_result,
             required_slices=req_slices,
             stability_certificate=stability_certificate,
+            screening_noise_floor_rms=screening_noise_floor_rms,
         )
         verdict = verdict.model_copy(
             update={

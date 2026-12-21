@@ -617,9 +617,9 @@ class PromptTemplate:
             if not sec.interpolate and not include_literal:
                 continue
             if sec.factor_id:
-                factor = factor_set.get(sec.factor_id)
-                if factor is not None:
-                    for lvl in factor.levels:
+                sec_factor = factor_set.get(sec.factor_id)
+                if sec_factor is not None:
+                    for lvl in sec_factor.levels:
                         if isinstance(lvl.content, str):
                             required.update(
                                 _extract_template_variables(
@@ -810,10 +810,10 @@ class PromptComposer:
                 if isinstance(raw_msgs, list):
                     level_content = raw_msgs
             elif sec.factor_id:
-                factor = self.factors.get(sec.factor_id)
-                if factor:
-                    lvl_code = self._resolve_level_code(factor, run_config)
-                    level = factor.get_level(lvl_code)
+                sec_factor = self.factors.get(sec.factor_id)
+                if sec_factor:
+                    lvl_code = self._resolve_level_code(sec_factor, run_config)
+                    level = sec_factor.get_level(lvl_code)
                     level_content = level.content
 
             if isinstance(level_content, list):

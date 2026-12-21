@@ -734,7 +734,8 @@ def test_agent_runner_pricing_covers_all_three_providers():
         assert _resolve_pricing(model_id) != FALLBACK_PRICING_PER_1M
 
     assert "gpt-4o-mini" in DEFAULT_MODEL_PRICING_PER_1M
-    assert _resolve_pricing("unknown/custom-model-xyz") == FALLBACK_PRICING_PER_1M
+    with pytest.warns(UserWarning, match="FALLBACK_PRICING_PER_1M"):
+        assert _resolve_pricing("unknown/custom-model-xyz") == FALLBACK_PRICING_PER_1M
     assert _resolve_pricing("unknown/custom", pricing_override=(1.25, 5.0)) == (
         1.25,
         5.0,

@@ -182,7 +182,7 @@ class ANOVAEngine:
         has_blocking = bool(
             block_col and block_col in data.columns and data[block_col].nunique() > 1
         )
-        if has_blocking and block_col not in included_cols:
+        if has_blocking and block_col is not None and block_col not in included_cols:
             included_cols.append(block_col)
 
         clean_df = data[included_cols].dropna()

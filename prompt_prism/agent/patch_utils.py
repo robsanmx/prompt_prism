@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
+
+# Fixed-arg git invocations with shell=False only.
+import subprocess  # nosec B404
 import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import AbstractSet, Mapping, Sequence
@@ -45,7 +47,8 @@ def run_git(
     input_bytes = input_text.encode("utf-8") if input_text is not None else None
     proc_env = dict(env) if env is not None else None
     try:
-        return subprocess.run(
+        # Fixed-arg git command with shell=False.
+        return subprocess.run(  # nosec B603
             cmd,
             cwd=str(Path(cwd)),
             input=input_bytes,

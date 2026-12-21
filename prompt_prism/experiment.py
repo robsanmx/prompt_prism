@@ -353,15 +353,15 @@ class Experiment:
         if test_set_obj is not None and test_set_obj.is_frozen:
             # Fail fast before spending LLM calls if a frozen TestSet was tampered in memory.
             test_set_obj.verify_integrity()
-        run_items: Union[pd.DataFrame, Sequence[Dict[str, Any]]] = (
-            test_set_obj.to_dataset(split=split)
-            if test_set_obj is not None
-            else (
-                dataset
-                if isinstance(dataset, (list, tuple, pd.DataFrame))
-                else list(dataset)
-            )
-        )
+        run_items: Union[pd.DataFrame, Sequence[Dict[str, Any]]]
+        if test_set_obj is not None:
+            run_items = test_set_obj.to_dataset(split=split)
+        elif isinstance(dataset, pd.DataFrame):
+            run_items = dataset
+        elif isinstance(dataset, (list, tuple)):
+            run_items = dataset
+        else:
+            run_items = list(dataset)  # type: ignore[arg-type]
 
         per_run_calls, has_uncached_judge = self._estimate_per_run_judge_calls(
             run_items
@@ -852,8 +852,8 @@ class Experiment:
                 next_pos += 1
                 continue
 
-            factor = self.factors.get(sec.factor_id)
-            if factor is None:
+            sec_factor = self.factors.get(sec.factor_id)
+            if sec_factor is None:
                 new_sections.append(
                     sec.model_copy(
                         deep=True,
@@ -864,10 +864,10 @@ class Experiment:
                 continue
 
             lvl_code = factor_levels.get(
-                factor.id,
-                factor_levels.get(factor.name, factor.default_level_code),
+                sec_factor.id,
+                factor_levels.get(sec_factor.name, sec_factor.default_level_code),
             )
-            lvl = factor.get_level(lvl_code)
+            lvl = sec_factor.get_level(lvl_code)
             lvl_content = lvl.content
 
             if isinstance(lvl_content, list):
@@ -1041,7 +1041,8 @@ class Experiment:
             if not surviving_factors:
                 surviving_factors = list(self.factors)
         else:
-            assert eff_report is not None
+            if eff_report is None:
+                raise ValueError("No analysis report available.")
             opt = eff_report.optimal_recommendation
             if not opt:
                 raise ValueError("No optimal recommendation available in report.")

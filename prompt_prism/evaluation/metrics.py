@@ -28,7 +28,7 @@ from ..core.tool_registry import (
 )
 
 try:
-    from rapidfuzz.distance import Levenshtein as _rapidfuzz_levenshtein  # type: ignore[import-not-found]
+    from rapidfuzz.distance import Levenshtein as _rapidfuzz_levenshtein
 except ImportError:  # pragma: no cover - optional fast-path
     _rapidfuzz_levenshtein = None
 
@@ -1371,15 +1371,23 @@ class SkillTriggered(Metric):
             ctx_path = input_data.get("expected_skill_path") or input_data.get(
                 "skill_path"
             )
-            has_ctx_skill = isinstance(ctx_skill, str) and bool(ctx_skill.strip())
-            has_ctx_path = isinstance(ctx_path, str) and bool(ctx_path.strip())
-            if has_ctx_skill:
-                s_name = ctx_skill.strip()
-                if not has_ctx_path:
+            ctx_skill_str = (
+                ctx_skill.strip()
+                if isinstance(ctx_skill, str) and ctx_skill.strip()
+                else None
+            )
+            ctx_path_str = (
+                ctx_path.strip()
+                if isinstance(ctx_path, str) and ctx_path.strip()
+                else None
+            )
+            if ctx_skill_str is not None:
+                s_name = ctx_skill_str
+                if ctx_path_str is None:
                     s_path = None
-            if has_ctx_path:
-                s_path = ctx_path.strip()
-                if not has_ctx_skill:
+            if ctx_path_str is not None:
+                s_path = ctx_path_str
+                if ctx_skill_str is None:
                     s_name = None
             if isinstance(input_data.get("should_trigger_skill"), bool):
                 should_trig = input_data["should_trigger_skill"]
@@ -1390,15 +1398,23 @@ class SkillTriggered(Metric):
             if isinstance(target, dict):
                 t_skill = target.get("expected_skill") or target.get("skill_name")
                 t_path = target.get("expected_skill_path") or target.get("skill_path")
-                has_t_skill = isinstance(t_skill, str) and bool(t_skill.strip())
-                has_t_path = isinstance(t_path, str) and bool(t_path.strip())
-                if has_t_skill:
-                    s_name = t_skill.strip()
-                    if not has_t_path:
+                t_skill_str = (
+                    t_skill.strip()
+                    if isinstance(t_skill, str) and t_skill.strip()
+                    else None
+                )
+                t_path_str = (
+                    t_path.strip()
+                    if isinstance(t_path, str) and t_path.strip()
+                    else None
+                )
+                if t_skill_str is not None:
+                    s_name = t_skill_str
+                    if t_path_str is None:
                         s_path = None
-                if has_t_path:
-                    s_path = t_path.strip()
-                    if not has_t_skill:
+                if t_path_str is not None:
+                    s_path = t_path_str
+                    if t_skill_str is None:
                         s_name = None
                 if isinstance(target.get("should_trigger_skill"), bool):
                     should_trig = target["should_trigger_skill"]

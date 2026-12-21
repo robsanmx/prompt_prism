@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from jinja2.sandbox import SecurityError
+from jinja2.exceptions import SecurityError
 
 from ..core.llm import CallableLLM, LLMClient, LLMResponse
 from ..core.models import DesignMatrix, ExperimentResults, RunConfig, Trial

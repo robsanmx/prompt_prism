@@ -123,7 +123,7 @@ def _extract_effect_rows(
 
     if hasattr(result, "main_effects"):
         rows = []
-        for e in result.main_effects:  # type: ignore[union-attr]
+        for e in result.main_effects:
             label = f"{e.factor_name} ({e.factor_id})"
             rows.append(
                 {

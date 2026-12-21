@@ -19,6 +19,9 @@ from prompt_prism.cli.main import main as cli_main
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_PATH = REPO_ROOT / "skills" / "prompt-prism" / "SKILL.md"
+CLASSIC_REF_PATH = (
+    REPO_ROOT / "skills" / "prompt-prism" / "references" / "classic_single_turn.md"
+)
 AGENTS_SKILL_DIR = REPO_ROOT / ".agents" / "skills" / "prompt-prism"
 PLUGIN_JSON = REPO_ROOT / ".claude-plugin" / "plugin.json"
 MARKETPLACE_JSON = REPO_ROOT / ".claude-plugin" / "marketplace.json"
@@ -193,6 +196,109 @@ def test_skill_md_frontmatter_context_firewall_and_verified_cli_flags():
                 f"(allowed: {sorted(real_flags[subcmd])})"
             )
     assert seen_subcmds == set(real_flags.keys())
+
+
+def _all_cli_command_flags() -> dict[tuple[str, ...], set[str]]:
+    """Walk ``build_parser()`` recursively and map command path tuples to valid ``--flags``."""
+    parser = build_parser()
+    result: dict[tuple[str, ...], set[str]] = {}
+
+    def _walk(p: object, path: tuple[str, ...]) -> None:
+        actions = getattr(p, "_actions", [])
+        result[path] = {
+            opt
+            for opt_act in actions
+            for opt in getattr(opt_act, "option_strings", [])
+            if opt.startswith("--")
+        }
+        for action in actions:
+            choices = getattr(action, "choices", None)
+            if isinstance(choices, dict):
+                for sub_name, sub_parser in choices.items():
+                    _walk(sub_parser, (*path, str(sub_name)))
+
+    _walk(parser, ())
+    return result
+
+
+def _extract_all_cli_invocations(
+    markdown: str,
+    known_paths: dict[tuple[str, ...], set[str]],
+) -> list[tuple[tuple[str, ...], list[str]]]:
+    """Extract every ``(command_path, [--flags])`` invocation from bash fences."""
+    found: list[tuple[tuple[str, ...], list[str]]] = []
+    for block in re.findall(r"```bash\n(.*?)```", markdown, re.DOTALL):
+        joined = re.sub(r"\\\n", " ", block)
+        for line in joined.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            # Strip trailing inline shell comments after whitespace + #
+            cleaned = re.split(r"\s+#", line, maxsplit=1)[0].strip()
+            if not cleaned:
+                continue
+            tokens = shlex.split(cleaned)
+            if len(tokens) >= 2 and tokens[0] in ("prism", "prompt-prism"):
+                rest = tokens[1:]
+            elif len(tokens) >= 3 and tokens[:2] == ["uvx", "prompt-prism"]:
+                rest = tokens[2:]
+            else:
+                continue
+
+            # Greedily match longest valid command path in known_paths
+            cmd_path: list[str] = []
+            idx = 0
+            while idx < len(rest) and not rest[idx].startswith("-"):
+                cand = tuple([*cmd_path, rest[idx]])
+                if cand in known_paths:
+                    cmd_path.append(rest[idx])
+                    idx += 1
+                else:
+                    break
+            flags = [t for t in rest[idx:] if t.startswith("--")]
+            found.append((tuple(cmd_path), flags))
+    return found
+
+
+def test_classic_single_turn_reference_cli_commands_verified_against_live_parser():
+    """Verify every CLI command and --flag in classic_single_turn.md against build_parser()."""
+    text = CLASSIC_REF_PATH.read_text(encoding="utf-8")
+    known_paths = _all_cli_command_flags()
+    invocations = _extract_all_cli_invocations(text, known_paths)
+    assert invocations, "No CLI invocations found in classic_single_turn.md"
+
+    seen_paths: set[tuple[str, ...]] = set()
+    for cmd_path, flags in invocations:
+        assert (
+            cmd_path in known_paths
+        ), f"classic_single_turn.md references unknown command path {cmd_path!r}"
+        seen_paths.add(cmd_path)
+        for flag in flags:
+            assert flag in known_paths[cmd_path], (
+                f"classic_single_turn.md references unverified flag {flag!r} "
+                f"for `prompt-prism {' '.join(cmd_path)}` "
+                f"(allowed: {sorted(known_paths[cmd_path])})"
+            )
+
+    # Confirm the core classic commands are exercised in the reference doc
+    expected_classic_paths = {
+        (),
+        ("list-designs",),
+        ("alias",),
+        ("design",),
+        ("list-metrics",),
+        ("tests", "generate"),
+        ("tests", "stats"),
+        ("tests", "review", "export"),
+        ("tests", "review", "import"),
+        ("tests", "freeze"),
+        ("diagnose",),
+        ("certify",),
+        ("verify-cert",),
+    }
+    assert expected_classic_paths.issubset(
+        seen_paths
+    ), f"Missing expected classic CLI paths: {expected_classic_paths - seen_paths}"
 
 
 def test_skill_workflow_smoke_init_plan_screen_stays_under_4kb(tmp_path: Path, capsys):

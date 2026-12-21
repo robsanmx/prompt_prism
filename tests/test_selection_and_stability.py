@@ -159,6 +159,7 @@ def test_evidence_states_distinguish_predicted_confirmation_validated_and_stabil
         },
         epsilon_stability=0.02,
         n_bootstrap=200,
+        bounded_unit_interval=True,
     )
     assert cert_pass.status == "PASS"
     assert cert_pass.experimental is False
@@ -577,6 +578,7 @@ def test_certificate_zero_variance_tiny_n_and_clopper_pearson_bounds():
             epsilon_stability=0.02,
             alpha=0.05,
             n_bootstrap=200,
+            bounded_unit_interval=True,
         )
         expected_cp = 1.0 - (0.05 / 2.0) ** (1.0 / n_tie)
         assert cert_zero.status == "FAIL"
@@ -597,6 +599,7 @@ def test_certificate_zero_variance_tiny_n_and_clopper_pearson_bounds():
         epsilon_stability=0.02,
         alpha=0.05,
         n_bootstrap=200,
+        bounded_unit_interval=True,
     )
     assert cert_200.status == "PASS"
     assert cert_200.d_stability_upper_95_sim == pytest.approx(
@@ -615,6 +618,7 @@ def test_certificate_zero_variance_tiny_n_and_clopper_pearson_bounds():
         alpha=0.05,
         n_bootstrap=300,
         seed=42,
+        bounded_unit_interval=True,
     )
     cert_1f = evaluate_simultaneous_perturbation_certificate(
         envelope=env_single,
@@ -624,6 +628,7 @@ def test_certificate_zero_variance_tiny_n_and_clopper_pearson_bounds():
         alpha=0.05,
         n_bootstrap=300,
         seed=42,
+        bounded_unit_interval=True,
     )
     assert cert_0f.status == "FAIL"
     assert cert_1f.status == "FAIL"
@@ -672,6 +677,7 @@ def test_certificate_maximize_false_parameter_validation_and_unregistered_envs()
         epsilon_stability=0.02,
         n_bootstrap=200,
         seed=11,
+        bounded_unit_interval=True,
     )
     assert cert_bad.status == "FAIL"
     assert cert_bad.worst_env_id == "word_paraphrase_1"
@@ -692,6 +698,7 @@ def test_certificate_maximize_false_parameter_validation_and_unregistered_envs()
         epsilon_stability=0.02,
         n_bootstrap=200,
         seed=11,
+        bounded_unit_interval=True,
     )
     assert cert_good.status == "PASS"
     assert cert_good.is_passing_within_envelope is True
@@ -786,6 +793,7 @@ def test_studentized_bootstrap_pivot_right_skewed_conservatism():
         alpha=0.05,
         n_bootstrap=500,
         seed=2026,
+        bounded_unit_interval=True,
     )
     assert cert.d_stability_estimate == pytest.approx(0.008)
     assert cert.d_stability_upper_95_sim is not None
@@ -826,6 +834,7 @@ def test_experimental_selector_deprecation_clean_notes_and_nan_winner_fix():
         reference_scores=[0.90] * 40,
         perturbation_scores_by_env={"fmt_whitespace": [0.898 + j for j in jitter]},
         n_bootstrap=200,
+        bounded_unit_interval=True,
     )
     assert cert.experimental is False
 
@@ -939,6 +948,7 @@ def test_validate_request_blocks_genuine_drop_downgrade_and_preserves_valid_fall
         epsilon_stability=0.02,
         n_bootstrap=200,
         seed=7,
+        bounded_unit_interval=True,
     )
     assert cert_genuine.status == "FAIL"
     assert cert_genuine.d_stability_estimate is not None
@@ -1113,6 +1123,7 @@ def test_validate_request_blocks_genuine_drop_downgrade_and_preserves_valid_fall
         epsilon_stability=0.02,
         n_bootstrap=200,
         seed=7,
+        bounded_unit_interval=True,
     )
     assert cert_prec.status == "FAIL"
     assert cert_prec.d_stability_estimate == pytest.approx(0.0)

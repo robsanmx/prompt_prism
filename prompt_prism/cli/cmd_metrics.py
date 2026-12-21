@@ -51,7 +51,7 @@ def _deepeval_status_line() -> str:
 
 def _default_metric_name(cls: type, fallback: str) -> str:
     try:
-        sig = inspect.signature(cls.__init__)
+        sig = inspect.signature(cls)
         param = sig.parameters.get("name")
         if (
             param is not None

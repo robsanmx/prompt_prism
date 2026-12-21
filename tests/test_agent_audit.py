@@ -281,3 +281,158 @@ def test_agent_audit_top_level_export_and_lazy_import_purity():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_agent_audit_mcp_json_hand_edited_patch_and_verify_guards(tmp_path: Path):
+    """Cover MCP JSON level inference, hand-edited patch confirm path, and verify_promotion integrity guards."""
+    import json
+
+    from prompt_prism.agent.models import CheckpointRecordV1
+    from prompt_prism.core.llm import LLMClient, LLMResponse
+
+    repo = tmp_path / "mcp_repo"
+    repo.mkdir()
+    tools_payload = [
+        {
+            "name": "read_records",
+            "description": "Read analytics records from table. Verbose boilerplate tail.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"table": {"type": "string"}},
+                "required": ["table"],
+            },
+        }
+    ]
+    (repo / "tools.json").write_text(
+        json.dumps(tools_payload, indent=2) + "\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "commit.gpgsign", "false"], check=True
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "tools.json"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    audit = AgentAudit.from_artifacts(
+        repo,
+        ["tools.json"],
+        surface="mcp_tools",
+        equivalence_margin=0.10,
+        mcp_granularity="tail",
+    )
+    cps = [
+        CheckpointRecordV1(
+            checkpoint_id=f"cp_{i}",
+            session_id=f"s_{i}",
+            slice_id="default",
+            messages=[{"role": "user", "content": f"Read table t_{i}"}],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "read_records",
+                        "description": "Read analytics records from table. Verbose boilerplate tail.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"table": {"type": "string"}},
+                            "required": ["table"],
+                        },
+                    },
+                }
+            ],
+            expected_tools=["read_records"],
+        )
+        for i in range(30)
+    ]
+
+    class _StaticMCPClient(LLMClient):
+        model_id = "mock/mcp-v1"
+
+        def generate(self, prompt, **kwargs):
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "c1",
+                        "name": "read_records",
+                        "arguments": {"table": "t_0"},
+                    }
+                ],
+                returned_model_version="mock-mcp-v1",
+            )
+
+    # Confirm a hand-edited non-empty patch keeping factor text intact (exercises 2-call fallback & MCP JSON inference)
+    hand_edited = (
+        json.dumps(
+            [
+                {
+                    "name": "read_records",
+                    "description": "Read analytics records from table. Verbose boilerplate tail. ",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"table": {"type": "string"}},
+                        "required": ["table"],
+                    },
+                }
+            ],
+            indent=2,
+        )
+        + "\n"
+    )
+    from prompt_prism.agent.workspace import emit_unified_diff
+
+    hand_patch = emit_unified_diff(repo, {"tools.json": hand_edited})
+    verdict = audit.confirm(
+        cps,
+        patch=hand_patch,
+        client=_StaticMCPClient(),
+        max_workers=1,
+    )
+    assert verdict.promotable is True
+    assert audit.verify_promotion(verdict, hand_patch).verified is True
+
+    # Missing verdict/patch files fail with SPAN_NOT_FOUND
+    with pytest.raises(AgentHarnessError) as exc_v_miss:
+        audit.verify_promotion(tmp_path / "missing_verdict.json", hand_patch)
+    assert exc_v_miss.value.code == ErrorCode.SPAN_NOT_FOUND
+
+    with pytest.raises(AgentHarnessError) as exc_p_miss:
+        audit.verify_promotion(verdict, tmp_path / "missing.patch")
+    assert exc_p_miss.value.code == ErrorCode.SPAN_NOT_FOUND
+
+    # Spec / model / parser / decoding / bundle / safety / failure_codes / negative-CI / promotable guards
+    for field, bad_val, expected_code in (
+        ("spec_sha256", "0" * 64, ErrorCode.ARTIFACT_HASH_MISMATCH),
+        ("model_id", "wrong/model", ErrorCode.ARTIFACT_HASH_MISMATCH),
+        ("parser_hash", "0" * 64, ErrorCode.ARTIFACT_HASH_MISMATCH),
+        ("decoding_sha256", "0" * 64, ErrorCode.ARTIFACT_HASH_MISMATCH),
+        ("base_bundle_sha256", "0" * 64, ErrorCode.STALE_BASE_REF),
+        ("candidate_bundle_sha256", "0" * 64, ErrorCode.ARTIFACT_HASH_MISMATCH),
+        ("safety_passed", False, ErrorCode.SAFETY_REGRESSION),
+        ("failure_codes", [ErrorCode.VERTEX_CONFLICT], ErrorCode.VERTEX_CONFLICT),
+        ("quality_ci95", (-0.2, -0.05), ErrorCode.QUALITY_REGRESSION),
+        ("promotable", False, ErrorCode.INSUFFICIENT_EVIDENCE),
+    ):
+        tampered = verdict.model_copy(update={field: bad_val})
+        with pytest.raises(AgentHarnessError) as exc_guard:
+            audit.verify_promotion(tampered, hand_patch)
+        assert exc_guard.value.code == expected_code
+
+    # Missing required slice fails confirm with BLAST_RADIUS_UNCOVERED
+    wrong_slice_cps = [cp.model_copy(update={"slice_id": "other_slice"}) for cp in cps]
+    with pytest.raises(AgentHarnessError) as exc_slice:
+        audit.confirm(wrong_slice_cps, patch=hand_patch, client=_StaticMCPClient())
+    assert exc_slice.value.code == ErrorCode.BLAST_RADIUS_UNCOVERED
+
+    # Non-git repo fails verify_promotion with STALE_BASE_REF
+    non_git = tmp_path / "not_git"
+    non_git.mkdir()
+    with pytest.raises(AgentHarnessError) as exc_ng:
+        AgentAudit.from_campaign(non_git, audit.campaign).verify_promotion(
+            verdict, hand_patch
+        )
+    assert exc_ng.value.code == ErrorCode.STALE_BASE_REF

@@ -139,12 +139,13 @@ def test_callable_llm_marks_value_error_non_retryable():
         max_retries=3,
         retry_base_delay=0.0,
     )
-    gen.generate(
-        template=tmpl,
-        factors=f_set,
-        factor_roles={"A": "global_scaffold"},
-        freeze=False,
-    )
+    with pytest.warns(UserWarning, match="fell short"):
+        gen.generate(
+            template=tmpl,
+            factors=f_set,
+            factor_roles={"A": "global_scaffold"},
+            freeze=False,
+        )
     assert calls == 1
 
 

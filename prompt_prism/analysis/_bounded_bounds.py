@@ -74,7 +74,7 @@ def _validate_values_and_upper(
             f"values exceed declared upper support bound {upper_f!r} "
             f"(max observed={max_val!r})"
         )
-    return np.minimum(arr, upper_f)
+    return np.asarray(np.minimum(arr, upper_f), dtype=float)
 
 
 def _validate_cluster_inputs(

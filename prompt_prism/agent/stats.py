@@ -1303,13 +1303,14 @@ def evaluate_confirmation(
     # H0: E[cand - inc] <= -m_eq  <=>  E[-(cand - inc)] >= m_eq.
     if n_sessions >= 1:
         neg_diffs = -diffs
-        ni_p: float | None = float(
+        ni_p_val = float(
             gaffke_p_upper(neg_diffs, campaign.equivalence_margin, upper=1.0)
         )
+        ni_p: float | None = ni_p_val
         ni_lcb: float | None = float(
             -gaffke_ucb(neg_diffs, alpha=campaign.alpha, upper=1.0, lower=-1.0)
         )
-        ni_passed = bool(n_sessions >= 2 and ni_p < campaign.alpha)
+        ni_passed = bool(n_sessions >= 2 and ni_p_val < campaign.alpha)
     else:
         ni_p = None
         ni_lcb = None

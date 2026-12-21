@@ -1716,7 +1716,7 @@ def run_calibrated_attribution_audit(
             verdict = "REMOVE_HARMFUL"
         elif has_coverage and (n_t is None or n_t == 0):
             verdict = "UNTESTED"
-        elif has_coverage and n_t < min_targeted_items:
+        elif has_coverage and n_t is not None and n_t < min_targeted_items:
             verdict = "INCONCLUSIVE_NEED_MORE_ITEMS"
         elif t_helps:
             verdict = "KEEP_TARGETED"
@@ -1931,11 +1931,11 @@ def run_calibrated_attribution_audit(
                     "multi-factor pruning collapse."
                 )
 
-    prunable_tokens = sum(
-        int(diag_by_fid[fid].token_cost)
-        for fid in recommended_prune_factors
-        if diag_by_fid[fid].token_cost is not None
-    )
+    prunable_tokens = 0
+    for fid in recommended_prune_factors:
+        tc = diag_by_fid[fid].token_cost
+        if tc is not None:
+            prunable_tokens += int(tc)
 
     eff_inference_method = (
         "item_clustered_contrast_t_test_with_bh_and_gaffke_tost"

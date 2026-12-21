@@ -389,31 +389,32 @@ def test_cli_certify_and_verify_cert_fail_closed(tmp_path, capsys):
     cert_p = tmp_path / "cert.json"
     pd.DataFrame(rows).to_csv(csv_p, index=False)
 
-    rc_cert, out_cert, err_cert = _run_cli_inproc(
-        capsys,
-        [
-            "certify",
-            "--data",
-            str(csv_p),
-            "--target",
-            "score",
-            "--task-id",
-            "banking77_intent",
-            "--model-id",
-            "gemini-2.5-flash",
-            "--model-version",
-            "gemini-2.5-flash",
-            "--dataset-hash",
-            "sha256_ds_01",
-            "--parser-hash",
-            "sha256_p_01",
-            "--bootstrap",
-            "200",
-            "--output",
-            str(cert_p),
-            "--fail-on-error",
-        ],
-    )
+    with pytest.warns(UserWarning, match="Auto-inferred bounded_unit_interval"):
+        rc_cert, out_cert, err_cert = _run_cli_inproc(
+            capsys,
+            [
+                "certify",
+                "--data",
+                str(csv_p),
+                "--target",
+                "score",
+                "--task-id",
+                "banking77_intent",
+                "--model-id",
+                "gemini-2.5-flash",
+                "--model-version",
+                "gemini-2.5-flash",
+                "--dataset-hash",
+                "sha256_ds_01",
+                "--parser-hash",
+                "sha256_p_01",
+                "--bootstrap",
+                "200",
+                "--output",
+                str(cert_p),
+                "--fail-on-error",
+            ],
+        )
     assert rc_cert == 0, err_cert
     assert "Status:              PASS" in out_cert
     assert cert_p.exists()
@@ -942,20 +943,21 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
         min_fail_csv, index=False
     )
     fail_cert_p = tmp_path / "certs" / "fail_min.json"
-    rc_min_fail, _, _ = _run_cli_inproc(
-        capsys,
-        [
-            *base_args,
-            "--data",
-            str(min_fail_csv),
-            "--minimize",
-            "--prompt-sha256",
-            "sha_prompt_abc",
-            "--output",
-            str(fail_cert_p),
-            "--fail-on-error",
-        ],
-    )
+    with pytest.warns(UserWarning, match="Auto-inferred bounded_unit_interval"):
+        rc_min_fail, _, _ = _run_cli_inproc(
+            capsys,
+            [
+                *base_args,
+                "--data",
+                str(min_fail_csv),
+                "--minimize",
+                "--prompt-sha256",
+                "sha_prompt_abc",
+                "--output",
+                str(fail_cert_p),
+                "--fail-on-error",
+            ],
+        )
     assert rc_min_fail == 2
     assert fail_cert_p.exists()
     fail_cert_obj = json.loads(fail_cert_p.read_text(encoding="utf-8"))
@@ -1000,22 +1002,23 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
         min_pass_csv, index=False
     )
     pass_cert_p = tmp_path / "certs" / "pass_min.json"
-    rc_min_pass, _, err_min_pass = _run_cli_inproc(
-        capsys,
-        [
-            *base_args,
-            "--data",
-            str(min_pass_csv),
-            "--minimize",
-            "--prompt-sha256",
-            "sha_prompt_abc",
-            "--epsilon",
-            "0.02",
-            "--output",
-            str(pass_cert_p),
-            "--fail-on-error",
-        ],
-    )
+    with pytest.warns(UserWarning, match="Auto-inferred bounded_unit_interval"):
+        rc_min_pass, _, err_min_pass = _run_cli_inproc(
+            capsys,
+            [
+                *base_args,
+                "--data",
+                str(min_pass_csv),
+                "--minimize",
+                "--prompt-sha256",
+                "sha_prompt_abc",
+                "--epsilon",
+                "0.02",
+                "--output",
+                str(pass_cert_p),
+                "--fail-on-error",
+            ],
+        )
     assert rc_min_pass == 0, err_min_pass
 
     verify_base = [

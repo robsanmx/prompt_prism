@@ -45,7 +45,7 @@ def _extract_factors(
         raise ValueError("factors must not be empty.")
 
     explicit_ids: List[Optional[str]] = []
-    factor_names: List[str] = []
+    out_factor_names: List[str] = []
     used_ids: Set[str] = set()
 
     for item in items:
@@ -61,23 +61,23 @@ def _extract_factors(
                 raise ValueError(f"Duplicate factor ID {fid!r} in factors.")
             used_ids.add(fid)
         explicit_ids.append(fid)
-        factor_names.append(fname)
+        out_factor_names.append(fname)
 
     auto_idx = 0
-    factor_ids: List[str] = []
+    out_factor_ids: List[str] = []
     for fid in explicit_ids:
         if fid is not None:
-            factor_ids.append(fid)
+            out_factor_ids.append(fid)
         else:
             while True:
                 candidate = FactorSet.generate_doe_id(auto_idx)
                 auto_idx += 1
                 if candidate not in used_ids:
                     used_ids.add(candidate)
-                    factor_ids.append(candidate)
+                    out_factor_ids.append(candidate)
                     break
 
-    return len(items), factor_ids, factor_names
+    return len(items), out_factor_ids, out_factor_names
 
 
 def _select_pb_runs(num_factors: int, max_runs: Optional[int]) -> Optional[int]:

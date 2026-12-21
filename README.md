@@ -1,10 +1,10 @@
-# PromptPrism 2.2
+# PromptPrism 2.3
 
 > *A profiler and `git bisect` for **Agent Context Rot** — pinpoint which clauses in `SKILL.md`, `CLAUDE.md`/`AGENTS.md`, system prompts, and MCP tool definitions help, hurt, or waste tokens, and ship verified `git diff` patches.*
 
 [![CI](https://github.com/robsanmx/prompt_prism/actions/workflows/ci.yml/badge.svg)](https://github.com/robsanmx/prompt_prism/actions/workflows/ci.yml)
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](docs/paper/Auditing_Pruning_and_Stabilizing_Compiled_Prompts.pdf)
-[![Version: 2.2.1](https://img.shields.io/badge/version-2.2.1-blue.svg)](CHANGELOG.md)
+[![Version: 2.3.0](https://img.shields.io/badge/version-2.3.0-blue.svg)](CHANGELOG.md)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
@@ -147,23 +147,38 @@ pip install -e ".[dev,viz]"
 
 ---
 
-## `.agent-traces/` Bridge & End-to-End `skills eval` Export
+## Python `AgentAudit` Facade & Ecosystem Interop (`v2.3.0`)
 
-Capture real coding-agent transcripts from `.agent-traces/` v1 session directories or Claude Code / Codex JSONL logs, split them strictly by `session_id` (zero cross-split session leakage), and export a 2-arm (`baseline/` vs. `winner/`) end-to-end eval harness after screening:
+Prefer Python over CLI? Orchestrate the full `from_artifacts -> plan -> screen -> confirm -> verify_promotion` workflow in 12 lines with [`AgentAudit`](docs/agent_api.md) (lazy-pure import from `prompt_prism`):
+
+```python
+from prompt_prism import AgentAudit
+from prompt_prism.agent import scaffold_demo_workspace
+
+repo = scaffold_demo_workspace("./prism_demo")
+audit = AgentAudit.from_artifacts(repo, ["SKILL.md"], equivalence_margin=0.10)
+plan = audit.plan(repo / "screen.jsonl", holdout=repo / "holdout.jsonl")
+scr = audit.screen(repo / "screen.jsonl", mock=True, out_dir=repo / "audit")
+verdict = audit.confirm(repo / "holdout.jsonl", patch=scr.patch, mock=True, screen=repo / "screen.jsonl", out_dir=repo / "audit")
+verified = audit.verify_promotion(verdict, scr.patch)
+```
+
+Capture real coding-agent transcripts from `.agent-traces/` v1 session directories, Claude Code / Codex JSONL logs, or OpenTelemetry GenAI spans (`--from-otel`), enrich them deterministically with `--rules eval_rules.yaml` (grading `Bash`/`Edit` tool args with JSON Schema without custom Python builders), export 2-arm Promptfoo or `skills eval` bundles, or inspect Draft 2020-12 contract schemas (see [`docs/agent_api.md`](docs/agent_api.md) and [`docs/integrations.md`](docs/integrations.md)):
 
 ```bash
-# Import .agent-traces/ v1 sessions into session-stratified screen.jsonl & holdout.jsonl
-prompt-prism agent import --from-agent-trace .agent-traces/ --tools tools.json --out-dir audit/splits --holdout-fraction 0.5 --seed 42
+# Import .agent-traces/ v1 sessions with --tools and deterministic --rules enrichment
+prompt-prism agent import --from-agent-trace .agent-traces/ --tools tools.json --rules eval_rules.yaml --out-dir audit/splits --holdout-fraction 0.5 --seed 42
 
-# Or import Claude Code / Codex JSONL transcripts directly
-prompt-prism agent import --from-jsonl ~/.claude/projects/my-repo/ --tools tools.json --out-dir audit/splits
+# Or import Claude Code / Codex JSONL logs or OpenTelemetry GenAI spans (--from-otel)
+prompt-prism agent import --from-jsonl ~/.claude/projects/my-repo/ --tools tools.json --rules eval_rules.yaml --out-dir audit/splits
+prompt-prism agent import --from-otel otel_spans.jsonl --rules eval_rules.yaml --out-dir audit/splits
 
-# Export 2-arm baseline/ + winner/ fixtures & cases.json for external end-to-end skills eval
-prompt-prism agent export-skills-eval \
-  --repo examples/agent_skill_audit \
-  --patch audit/candidate.patch \
-  --checkpoints examples/agent_skill_audit/holdout.jsonl \
-  --out-dir audit/skills_eval
+# Export 2-arm baseline/ + winner/ fixtures for Promptfoo or external skills eval
+prompt-prism agent export --format promptfoo --repo examples/agent_skill_audit --patch audit/candidate.patch --checkpoints examples/agent_skill_audit/holdout.jsonl --out-dir audit/promptfoo_eval --model openai:gpt-4o-mini
+prompt-prism agent export --format skills-eval --repo examples/agent_skill_audit --patch audit/candidate.patch --checkpoints examples/agent_skill_audit/holdout.jsonl --out-dir audit/skills_eval
+
+# Emit Draft 2020-12 Pydantic JSON Schema for any agent contract (campaign|checkpoint|round_summary|verdict)
+prompt-prism agent schema campaign
 ```
 
 ---
@@ -172,7 +187,7 @@ prompt-prism agent export-skills-eval \
 
 PromptPrism is designed to be operated **by** coding agents (Claude Code, Codex, Antigravity) without flooding their context window or letting them silently mutate live repository files:
 
-- **Unified Canonical Agent Skill (`v2.2.1`):** Ships one canonical progressive-disclosure agent skill at [`skills/prompt-prism/SKILL.md`](skills/prompt-prism/SKILL.md) (mirrored byte-identically at [`.agents/skills/prompt-prism/SKILL.md`](.agents/skills/prompt-prism/SKILL.md) with classic single-turn diagnostics in [`skills/prompt-prism/references/classic_single_turn.md`](skills/prompt-prism/references/classic_single_turn.md)) plus Claude Code / Codex plugin & marketplace manifests (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`).
+- **Unified Canonical Agent Skill (`v2.3.0`):** Ships one canonical progressive-disclosure agent skill at [`skills/prompt-prism/SKILL.md`](skills/prompt-prism/SKILL.md) (mirrored byte-identically at [`.agents/skills/prompt-prism/SKILL.md`](.agents/skills/prompt-prism/SKILL.md) with classic single-turn diagnostics in [`skills/prompt-prism/references/classic_single_turn.md`](skills/prompt-prism/references/classic_single_turn.md)) plus Claude Code / Codex plugin & marketplace manifests (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`).
 - **`<= 4 KB` Context Firewall (`RoundSummaryV1`):** `prompt-prism agent screen` prints compact machine-readable JSON strictly capped at **4,096 UTF-8 bytes** to `stdout` (progress logs go exclusively to `stderr`), preventing raw prompt replays or trace dumps from polluting the orchestrating agent's context window.
 - **Non-Mutation & Fail-Closed Gates:**
   - Live repo files are never edited during `init`, `plan`, `screen`, or `confirm`; changes are emitted strictly as `candidate.patch`.
@@ -208,13 +223,14 @@ Antigravity discovers [`skills/prompt-prism/SKILL.md`](skills/prompt-prism/SKILL
 | Command | Purpose | Key Verified Flags |
 |:---|:---|:---|
 | `prompt-prism agent demo` | Materialize packaged 30/30 `warehouse-query` fixture into an initialized Git repo for offline walkthroughs | `--out-dir` |
-| `prompt-prism agent init` | Slice `SKILL.md`, `CLAUDE.md`/`AGENTS.md`, or MCP `tools.json` into `campaign.yaml` (locks `SKILL.md` `name:` & destructive MCP tools) | `--repo`, `--artifacts <rel...>`, `--out`, `--campaign-id`, `--surface {skill_md,instructions_md,mcp_tools}`, `--model`, `--screen`, `--holdout`, `--target-tier`, `--max-spend-usd`, `--lock-pattern`, `--mcp-granularity {tool,tail,sentence}`, `--equivalence-margin` |
-| `prompt-prism agent plan` | Preview DoE matrix, attainable evidence tier (`contract-verified` / `confirmation-validated` / `stability-certified`), and cache-aware USD bounds | `--campaign`, `--repo`, `--screen`, `--holdout`, `--round-id`, `--cache-db`, `--max-spend-usd` |
-| `prompt-prism agent screen` | Run WAL-cached screening DoE + active 1-arm vertex check; emit `<= 4 KB` `round_summary.json` + `candidate.patch` | `--campaign`, `--repo`, `--screen`, `--out-dir`, `--round-id`, `--cache-db`, `--client`, `--mock`, `--skip-triage`, `--sign-flip` / `--n-sign-flip`, `--seed`, `--max-spend-usd`, `--max-workers` |
-| `prompt-prism agent confirm` | Evaluate incumbent vs. candidate on withheld `holdout.jsonl` under an exclusive-locked idempotent lease; emit `verdict.json` | `--campaign`, `--repo`, `--holdout`, `--screen`, `--out-dir`, `--summary`, `--levels-json '<json>'`, `--ledger`, `--cache-db`, `--client`, `--mock`, `--base-ref`, `--max-spend-usd`, `--max-workers` |
-| `prompt-prism agent verify-promotion` | Offline zero-LLM CI gate verifying `verdict.json`, mandatory `campaign.yaml` locklist, strict patch file-set & SHA-256, and `git show` base closure | `--repo`, `--base-ref`, `--verdict`, `--patch`, `--campaign`, `--min-tier {contract-verified,confirmation-validated,stability-certified}` |
-| `prompt-prism agent import` | Import `.agent-traces/` v1 sessions or JSONL transcripts into session-disjoint `screen.jsonl` & `holdout.jsonl` | `--from-agent-trace <dir>` \| `--from-jsonl <path>`, `--tools <path>`, `--out-dir`, `--slice-id`, `--holdout-fraction`, `--seed`, `--no-deduplicate` |
-| `prompt-prism agent export-skills-eval` | Export 2-arm (`baseline/` vs. `winner/`) fixtures and `cases.json` for external end-to-end `skills eval` | `--repo`, `--patch`, `--checkpoints`, `--out-dir`, `--skill-name` |
+| `prompt-prism agent init` | Slice `SKILL.md`, `CLAUDE.md`/`AGENTS.md`, or MCP `tools.json` into `campaign.yaml` (locks `SKILL.md` `name:` & destructive MCP tools) | `--repo`, `--artifacts <rel...>`, `--out`, `--campaign-id`, `--surface {skill_md,instructions_md,mcp_tools}`, `--model`, `--screen`, `--holdout`, `--target-tier {contract-verified,smoke-no-regression,confirmation-validated,stability-certified}`, `--max-spend-usd`, `--lock-pattern`, `--mcp-granularity {tool,tail,sentence}` *(default: `tail`)*, `--equivalence-margin` |
+| `prompt-prism agent plan` | Preview DoE matrix, attainable evidence tier (`contract-verified` / `smoke-no-regression` / `confirmation-validated` / `stability-certified`), and cache-aware USD bounds | `--campaign`, `--repo`, `--screen`, `--holdout`, `--round-id`, `--cache-db`, `--max-spend-usd` |
+| `prompt-prism agent screen` | Run WAL-cached screening DoE under one cumulative `SpendTracker` + L1/L2 coverage gating + SE-aware vertex check; emit `<= 4 KB` `round_summary.json` + `candidate.patch` | `--campaign`, `--repo`, `--screen`, `--out-dir`, `--round-id`, `--cache-db`, `--client`, `--mock`, `--skip-triage`, `--sign-flip` / `--n-sign-flip` *(default: `2000`)*, `--seed`, `--max-spend-usd`, `--max-workers` |
+| `prompt-prism agent confirm` | Evaluate incumbent vs. candidate on withheld `holdout.jsonl` with exact Gaffke holdout non-inferiority under an exclusive-locked idempotent lease; emit `verdict.json` | `--campaign`, `--repo`, `--holdout`, `--screen`, `--out-dir`, `--summary`, `--levels-json '<json>'`, `--ledger`, `--cache-db`, `--client`, `--mock`, `--base-ref`, `--max-spend-usd`, `--max-workers` |
+| `prompt-prism agent verify-promotion` | Offline zero-LLM CI gate verifying `verdict.json`, mandatory `campaign.yaml` locklist, strict patch file-set & SHA-256, and `git show` base closure | `--repo`, `--base-ref`, `--verdict`, `--patch`, `--campaign`, `--min-tier {contract-verified,smoke-no-regression,confirmation-validated,stability-certified}` |
+| `prompt-prism agent import` | Import `.agent-traces/` v1 sessions, JSONL transcripts, or OTel GenAI spans into session-disjoint `screen.jsonl` & `holdout.jsonl` with optional `--rules` enrichment | `--from-agent-trace <dir>` \| `--from-jsonl <path>` \| `--from-otel <path>`, `--tools <path>`, `--rules <path>`, `--out-dir`, `--slice-id`, `--holdout-fraction`, `--seed`, `--no-deduplicate` |
+| `prompt-prism agent export` | Export 2-arm (`baseline/` vs. `winner/`) eval bundles in Promptfoo (`promptfooconfig.yaml`) or `skills-eval` (`cases.json`) format (backward-compat alias: `export-skills-eval`) | `--format {promptfoo,skills-eval}`, `--repo`, `--patch`, `--checkpoints`, `--out-dir`, `--model`, `--skill-name`, `--surface` |
+| `prompt-prism agent schema` | Emit Draft 2020-12 Pydantic JSON Schema for agent contracts to stdout | `<campaign\|checkpoint\|round_summary\|verdict>` |
 
 ---
 
@@ -313,6 +329,8 @@ pruned = exp.build_prompt_template(audit)  # retains KEEP/UNTESTED/INCONCLUSIVE;
 ```
 
 **Deep-dive documentation:**
+- **[Python `AgentAudit` API Guide (`docs/agent_api.md`)](docs/agent_api.md)** — 12-line offline quickstart, `AgentAudit` orchestration lifecycle, and typed result models (`AgentPlanResult`, `AgentScreenResult`, `AgentVerifyResult`).
+- **[Ecosystem Integrations Guide (`docs/integrations.md`)](docs/integrations.md)** — deterministic `--rules eval_rules.yaml` enrichment (`Bash`/`Edit` JSON-Schema arg grading), OpenTelemetry GenAI (`--from-otel`) ingestion, Promptfoo (`export --format promptfoo`) 2-arm evaluation, and `agent schema` Draft 2020-12 JSON Schemas.
 - **[Classic Benchmarks & DSPy `MIPROv2` Audit (`docs/banking77_benchmark.md`)](docs/banking77_benchmark.md)** — live `banking77` audit output (`gemini-2.5-flash`), 1,033-cube / 501,300-call black-box search comparison, perturbation-resilient `PromptTemplate.structured_chat`, live `N = 240` Banking77 / SQuAD 2.0 / GSM8K DSPy benchmark table (`-39.2%` to `-57.0%` token cuts at matched accuracy), and the `17/20` vs. `0/20` out-of-scope guardrail result.
 - **[Statistical Methodology, Schemas, Classic CLI & DeepEval (`docs/methodology.md`)](docs/methodology.md)** — full Python quickstart, `exp.run()` & YAML/CSV schemas, `TestSetGenerator` (`prism tests`), classic CLI (`prism diagnose`, `prism certify`, `prism verify-cert`), 7-verdict coverage & stability truth table, item-clustered `t`-tests, noise-floor decomposition, Clopper-Pearson finite-sample bounds, simultaneous perturbation certificates, security/scalability boundaries, DeepEval `>= 4.2.0` integration, and deprecated `[legacy]` v1.x notes.
 - **[Runnable Examples (`examples/`)](examples/)** — offline walkthroughs including [`examples/agent_skill_audit/`](examples/agent_skill_audit/) and [`examples/v2_1_clause_attribution_and_pruning.py`](examples/v2_1_clause_attribution_and_pruning.py).
@@ -324,12 +342,12 @@ pruned = exp.build_prompt_template(audit)  # retains KEEP/UNTESTED/INCONCLUSIVE;
 ```text
 prompt_prism/
 ├── __init__.py            # PEP 562 lazy public API exports (zero heavy imports at startup)
-├── _version.py            # Package version via importlib.metadata ("2.2.1" fallback)
+├── _version.py            # Package version via importlib.metadata ("2.3.0" fallback)
 ├── py.typed               # PEP 561 type-checker marker
 ├── experiment.py          # Top-level Experiment orchestrator (run, diagnose, build_prompt_template, suggest_confirmation_design)
-├── agent/                 # v2.2 Agent Context-Rot subsystem: Pydantic v1 contracts & errors, auto-slicer/locklist/git-diff workspace, WAL-cached Mode-A replay runner & cost gate, attribution/vertex/holdout-lease/<=4KB summary stats, .agent-traces/ & JSONL importers + 2-arm skills eval exporter
-├── core/                  # Factor, Level, FactorSet, structured LLMResponse/LLMClient/CallableLLM, DesignMatrix, ExperimentResults, OperatingEnvelopeSpec, PromptStabilityCertificate, CoverageSpec, fail-closed SQLiteKVCache, retry
-├── design/                # 27-plan 2^(k-p) FractionalFactorial catalog, Plackett-Burman (k<=23), FullFactorial, signed/multi-char AliasStructure, recommend_design
+├── agent/                 # Agent Context-Rot subsystem: Pydantic v1 contracts & errors, auto-slicer/locklist/git-diff workspace, WAL-cached Mode-A replay runner & cumulative SpendTracker, L1/L2 coverage-gated attribution/Gaffke holdout NI/SE-aware vertex/<=4KB summary stats, .agent-traces/ + JSONL + OTel GenAI importers, deterministic rubric_rules, Promptfoo & skills-eval exporters, and AgentAudit facade
+├── core/                  # Factor, Level, FactorSet, structured LLMResponse/LLMClient/CallableLLM, DesignMatrix, ExperimentResults, OperatingEnvelopeSpec, PromptStabilityCertificate, CoverageSpec, fail-closed SQLiteKVCache, RateLimitCoordinator/retry, tool_registry, regex_safety, fs
+├── design/                # 32-plan 2^(k-p) FractionalFactorial catalog (incl. k=12..16 Res IV), Plackett-Burman + fold-over (k<=23), FullFactorial, signed/multi-char AliasStructure, recommend_design
 ├── template/              # Sandboxed Jinja2 PromptTemplate (auto/text/chat, structured_chat, non-Jinja tools[]), PromptComposer (lossless tool/tool_calls turns)
 ├── runner/                # Parallel ExperimentRunner (env/metadata passthrough), tool-keyed ResponseCache, MockLLM, LiteLLMClient (OpenAI/Anthropic/Gemini tools & cache tokens)
 ├── evaluation/            # Deterministic text & 4 agent tool/skill scorers, CheckSpec & CheckSuiteMetric, DeepEval (>=4.2.0) adapter, JudgeCache, structured Evaluator

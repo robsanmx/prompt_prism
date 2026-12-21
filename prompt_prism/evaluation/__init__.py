@@ -2,6 +2,8 @@
 Evaluation metrics and LLM judge modules.
 """
 
+from typing import Any
+
 from .check_suite import CheckSuiteMetric
 from .checks import RESERVED_TEST_CASE_KEYS, CheckKind, CheckSpec
 from .evaluator import Evaluator
@@ -44,7 +46,7 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> Any:
     if name in {"DeepEvalMetric", "deepeval_metric"}:
         from .deepeval_metrics import DeepEvalMetric, deepeval_metric
 

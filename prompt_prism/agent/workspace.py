@@ -690,7 +690,7 @@ def validate_locklist(
                         {"file_path": span.file_path, "reason": span.reason},
                     )
                 continue
-            cands = (
+            cands: tuple[str, ...] = (
                 span.verbatim_text,
                 json.dumps(span.verbatim_text, ensure_ascii=False)[1:-1],
                 json.dumps(span.verbatim_text, ensure_ascii=True)[1:-1],

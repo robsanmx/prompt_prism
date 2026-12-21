@@ -141,6 +141,11 @@ def test_core_dependencies_and_optional_extras():
     assert core == expected_core
     assert "tabulate" not in core
     assert "statsmodels" not in core
+    # Every core dependency must declare an upper major-version cap
+    for dep_name, dep_spec in core.items():
+        assert re.search(
+            r"<\s*\d+", dep_spec
+        ), f"Core dependency {dep_name!r} lacks upper cap: {dep_spec!r}"
 
     # tabulate must not remain in any optional extra either
     for extra_name, extra_specs in extras.items():
@@ -154,19 +159,39 @@ def test_core_dependencies_and_optional_extras():
     # [cloud] trimmed to litellm only with major cap
     cloud = _parse_req_map(extras["cloud"])
     assert cloud == {"litellm": "litellm>=1.0.0,<2"}
+    for dep_name, dep_spec in cloud.items():
+        assert re.search(
+            r"<\s*\d+", dep_spec
+        ), f"[cloud] dependency {dep_name!r} lacks upper cap: {dep_spec!r}"
 
-    # [research] holds HTTP/env deps; [dev] stays lean for core testing & linting
+    # [research] holds HTTP/env deps; [dev] holds testing, linting, typing, and security tools
     research = _parse_req_map(extras["research"])
     assert set(research.keys()) == {"requests", "httpx", "python-dotenv"}
     dev = _parse_req_map(extras["dev"])
     for research_only in ("requests", "httpx", "python-dotenv"):
         assert research_only not in dev
-    for dev_tool in ("pytest", "pytest-cov", "black", "isort", "flake8", "pyflakes"):
+    for dev_tool in (
+        "pytest",
+        "pytest-cov",
+        "black",
+        "isort",
+        "flake8",
+        "pyflakes",
+        "mypy",
+        "types-pyyaml",
+        "types-jsonschema",
+        "bandit",
+        "pip-audit",
+    ):
         assert dev_tool in dev
 
-    # [deepeval] floor preserved
+    # [deepeval] floor & upper cap preserved
     deepeval = _parse_req_map(extras["deepeval"])
     assert deepeval == {"deepeval": "deepeval>=4.2.0,<5"}
+    for dep_name, dep_spec in deepeval.items():
+        assert re.search(
+            r"<\s*\d+", dep_spec
+        ), f"[deepeval] dependency {dep_name!r} lacks upper cap: {dep_spec!r}"
 
     # [viz] holds capped matplotlib
     viz = _parse_req_map(extras["viz"])
@@ -188,6 +213,7 @@ def test_pytest_config_preserved_without_pytest_ini():
     pytest_opts = pyproject["tool"]["pytest"]["ini_options"]
     assert pytest_opts["pythonpath"] == ["."]
     assert pytest_opts["testpaths"] == ["tests"]
+    assert "error::RuntimeWarning" in pytest_opts.get("filterwarnings", [])
     marker_names = {entry.split(":", 1)[0].strip() for entry in pytest_opts["markers"]}
     assert {
         "research",
@@ -214,15 +240,29 @@ def test_ci_and_publish_workflows_valid_and_classifiers_match():
     assert isinstance(ci, dict) and "jobs" in ci
     assert isinstance(publish, dict) and "jobs" in publish
 
-    # CI defines at least the 4 required jobs
+    # CI defines all required v2.3.0 jobs
     ci_jobs = ci["jobs"]
     required_ci_jobs = {
         "core-minimal",
         "core-tests",
         "extras",
         "research-tests",
+        "typecheck",
+        "security",
+        "benchmarks-verify",
     }
     assert required_ci_jobs.issubset(ci_jobs.keys())
+
+    # All GitHub Actions references in ci.yml and publish.yml are pinned to 40-hex commit SHAs
+    sha_pin_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+    for wf_name, wf_doc in (("ci.yml", ci), ("publish.yml", publish)):
+        for job_id, job_cfg in wf_doc["jobs"].items():
+            for step in job_cfg.get("steps", []):
+                uses = step.get("uses")
+                if uses:
+                    assert sha_pin_re.match(
+                        uses
+                    ), f"{wf_name}:{job_id} action is not SHA-pinned: {uses!r}"
 
     # Python version classifiers in pyproject.toml match ci.yml matrix exactly
     ci_matrix = ci_jobs["core-tests"]["strategy"]["matrix"]["python-version"]
@@ -233,22 +273,51 @@ def test_ci_and_publish_workflows_valid_and_classifiers_match():
             classifier_versions.append(match.group(1))
     assert classifier_versions == ci_matrix == ["3.11", "3.12", "3.13"]
 
-    # core-minimal installs only .[dev], checks import purity, and uses marker discovery
+    # core-minimal installs only .[dev], lints benchmarks/scripts, checks import purity, and uses marker discovery
     minimal_runs = "\n".join(
         step.get("run", "") for step in ci_jobs["core-minimal"]["steps"]
     )
     assert 'pip install -e ".[dev]"' in minimal_runs
     assert "matplotlib" in minimal_runs and "statsmodels" in minimal_runs
+    assert "benchmarks scripts" in minimal_runs
     assert (
         "not legacy and not viz and not deepeval and not live_provider" in minimal_runs
     )
     assert "--strict-markers" in minimal_runs
 
-    # core-tests enforces coverage floor
+    # core-tests enforces >= 90% coverage floor, writes step summary, and uploads coverage.xml
     core_tests_runs = "\n".join(
         step.get("run", "") for step in ci_jobs["core-tests"]["steps"]
     )
-    assert "--cov-fail-under=87" in core_tests_runs
+    assert "--cov-fail-under=90" in core_tests_runs
+    assert "GITHUB_STEP_SUMMARY" in core_tests_runs
+    assert "benchmarks scripts" in core_tests_runs
+    assert any(
+        "upload-artifact" in step.get("uses", "")
+        and step.get("with", {}).get("path") == "coverage.xml"
+        for step in ci_jobs["core-tests"]["steps"]
+    )
+
+    # typecheck runs mypy on prompt_prism and a downstream consumer mypy --strict check
+    typecheck_runs = "\n".join(
+        step.get("run", "") for step in ci_jobs["typecheck"]["steps"]
+    )
+    assert "mypy prompt_prism" in typecheck_runs
+    assert "mypy --strict" in typecheck_runs
+
+    # security runs bandit and pip-audit
+    security_runs = "\n".join(
+        step.get("run", "") for step in ci_jobs["security"]["steps"]
+    )
+    assert "bandit -c pyproject.toml -r prompt_prism" in security_runs
+    assert "pip-audit" in security_runs
+
+    # benchmarks-verify checks committed benchmarks and Paper 2 tables offline
+    bench_runs = "\n".join(
+        step.get("run", "") for step in ci_jobs["benchmarks-verify"]["steps"]
+    )
+    assert "benchmarks/real_agent_audit/verify_all.py" in bench_runs
+    assert "research/analysis/regenerate_paper2_tables.py --check" in bench_runs
 
     # extras installs all extras and checks 0 skipped
     extras_runs = "\n".join(step.get("run", "") for step in ci_jobs["extras"]["steps"])
@@ -303,13 +372,25 @@ def test_ci_and_publish_workflows_valid_and_classifiers_match():
     assert 'prism design --factors 5 --plan "2(5-1)V"' in all_build_runs
     assert "exp.diagnose" in all_build_runs
     assert "prompt_prism.agent" in all_build_runs
+    assert (
+        "python scripts/release_check.py --check-dist dist --verify-benchmarks"
+        in all_build_runs
+    )
+    rel_check_indices = [
+        i
+        for i, (_, run, _) in enumerate(step_names_and_runs)
+        if "scripts/release_check.py" in run
+    ]
+    assert rel_check_indices and all(
+        idx < upload_idx for idx in rel_check_indices
+    ), "publish.yml must run scripts/release_check.py before uploading artifacts"
 
-    # Trusted Publishing job configuration
+    # Trusted Publishing job configuration (SHA-pinned pypa/gh-action-pypi-publish)
     pub_pypi = publish["jobs"]["publish-pypi"]
     assert pub_pypi["environment"]["name"] == "pypi"
     assert pub_pypi["permissions"]["id-token"] == "write"
     assert any(
-        "pypa/gh-action-pypi-publish@release/v1" in s.get("uses", "")
+        s.get("uses", "").startswith("pypa/gh-action-pypi-publish@")
         for s in pub_pypi["steps"]
     )
 

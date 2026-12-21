@@ -1,19 +1,20 @@
 ---
 name: prompt-prism
 description: >-
-  Canonical PromptPrism v2.2.1 agent context-rot auditor and prompt diagnostics skill for
+  Canonical PromptPrism v2.3.0 agent context-rot auditor and prompt diagnostics skill for
   SKILL.md files, CLAUDE.md/AGENTS.md instructions, MCP tools.json definitions, and classic
   single-turn prompts. Use whenever the user wants to diagnose which skill, instruction, MCP
-  tool, or prompt clauses help, conflict, or add dead token bloat, import .agent-traces/ or
-  JSONL transcripts into session-stratified splits, run safe pruning under locked safety spans,
-  run the offline demo, export 2-arm skills eval bundles, or gate PRs offline in CI.
+  tool, or prompt clauses help, conflict, or add dead token bloat, import .agent-traces/,
+  JSONL transcripts, or OTel GenAI spans with --rules into session-stratified splits, run safe
+  pruning under locked safety spans, run the offline demo, export 2-arm Promptfoo or skills
+  eval bundles, emit contract JSON schemas, or gate PRs offline in CI.
 ---
 
-# PromptPrism Agent Context-Rot Auditor (v2.2.1)
+# PromptPrism Agent Context-Rot Auditor (v2.3.0)
 
-Diagnose and prune **Agent Context Rot** across `SKILL.md`, `CLAUDE.md`/`AGENTS.md`, and MCP `tools.json` using orthogonal fractional-factorial screening, deterministic tool-call scorers, exact finite-sample Gaffke bounded-mean equivalence testing, and hash-bound Git promotion diffs.
+Diagnose and prune **Agent Context Rot** across `SKILL.md`, `CLAUDE.md`/`AGENTS.md`, and MCP `tools.json` using orthogonal fractional-factorial screening, L1/L2 coverage gating, deterministic tool-call scorers, exact finite-sample Gaffke holdout non-inferiority (`smoke-no-regression` vs. `confirmation-validated`), cumulative multi-phase `SpendTracker` budgets, and hash-bound Git promotion diffs.
 
-For classic single-turn prompt diagnostics (`Experiment`, `TestSetGenerator`, 7-verdict `diagnose`, `certify` / `verify-cert`, DeepEval `>=4.2.0`), see [`references/classic_single_turn.md`](references/classic_single_turn.md).
+For classic single-turn prompt diagnostics (`Experiment`, `TestSetGenerator`, 7-verdict `diagnose`, `certify` / `verify-cert`, DeepEval `>=4.2.0`), see [`references/classic_single_turn.md`](references/classic_single_turn.md). For Python orchestration (`AgentAudit`) and OTel/Promptfoo/`--rules` guides, see [`docs/agent_api.md`](../../docs/agent_api.md) and [`docs/integrations.md`](../../docs/integrations.md).
 
 ## Context Firewall & Safety Rules
 
@@ -32,24 +33,25 @@ Materialize the packaged 30-screen / 30-holdout `warehouse-query` fixture into a
 prism agent demo --out-dir /tmp/prism_demo
 ```
 
-### 1. (Optional) Import `.agent-traces/` or JSONL Transcripts (`import`)
+### 1. (Optional) Import `.agent-traces/`, JSONL Transcripts, or OTel GenAI Spans (`import`)
 
-Convert recorded sessions into strictly `session_id`-disjoint `screen.jsonl` and `holdout.jsonl` splits; pass `--tools` (OpenAI/MCP/Anthropic JSON) to attach normalized `tools[]` and populate `expected_tool_arg_schemas`:
+Convert recorded sessions into strictly `session_id`-disjoint `screen.jsonl` and `holdout.jsonl` splits; pass `--tools` (OpenAI/MCP/Anthropic JSON) and `--rules` (deterministic YAML/JSON rubric rules grading `Bash`/`Edit` args) to enrich checkpoints:
 
 ```bash
 prism agent import \
   --from-agent-trace .agent-traces \
   --tools tools.json \
+  --rules eval_rules.yaml \
   --out-dir /tmp/prism_audit/splits \
   --holdout-fraction 0.5 \
   --seed 42
 ```
 
-For Claude Code or Codex JSONL transcripts, pass `--from-jsonl <path>` (optional flags: `--tools <path>`, `--slice-id <id>`, `--no-deduplicate`). Review any `warnings[]` emitted when `--tools` is omitted or `forbidden_tools` is empty (raw imports are incumbent-fidelity bloat pruning only).
+For Claude Code / Codex JSONL transcripts pass `--from-jsonl <path>`, or for OpenTelemetry GenAI spans pass `--from-otel <path>` (optional flags: `--tools <path>`, `--rules <path>`, `--slice-id <id>`, `--no-deduplicate`). Review any `warnings[]` emitted when `--tools` is omitted or `forbidden_tools` is empty (raw imports are incumbent-fidelity bloat pruning only).
 
 ### 2. Auto-Slice Target Artifacts (`init`)
 
-Slice `SKILL.md` (YAML frontmatter `description` + H2/H3 sections; `name:` always locked), `CLAUDE.md`/`AGENTS.md`, or MCP `tools.json` (destructive tools auto-locked) into binary factors (`0 = absent, 1 = present`) with safety sections auto-locked into `immutable_spans`:
+Slice `SKILL.md` (YAML frontmatter `description` + H2/H3 sections; `name:` always locked), `CLAUDE.md`/`AGENTS.md`, or MCP `tools.json` (destructive tools auto-locked; `--mcp-granularity` defaults to `tail` in v2.3.0) into binary factors (`0 = absent, 1 = present`) with safety sections auto-locked into `immutable_spans`:
 
 ```bash
 prism agent init \
@@ -64,7 +66,7 @@ prism agent init \
   --out /tmp/prism_audit/campaign.yaml
 ```
 
-Inspect `campaign.yaml` and confirm locked `immutable_spans` before proceeding (optional flags: `--campaign-id <id>`, repeatable `--lock-pattern <regex>`, `--mcp-granularity {tool,tail,sentence}`, `--equivalence-margin <float>`).
+Inspect `campaign.yaml` and confirm locked `immutable_spans` before proceeding (optional flags: `--campaign-id <id>`, repeatable `--lock-pattern <regex>`, `--mcp-granularity {tool,tail,sentence}`, `--equivalence-margin <float>`). `--target-tier` supports `contract-verified`, `smoke-no-regression`, `confirmation-validated`, and `stability-certified`.
 
 ### 3. Dry-Run Design & Pre-Flight Cost Gate (`plan`)
 
@@ -72,8 +74,8 @@ Inspect the selected DoE matrix, dropped tool-conflicted checkpoints, attainable
 
 - `k <= 3`: Exact `FullFactorial` (`2^k` runs).
 - `4 <= k <= 8`: Resolution IV (`8–16` runs; main effects clear of 2-factor interactions).
-- `9 <= k <= 15`: Automatic Resolution III fallback (`16` runs; warn on 2FI aliasing — confirm survivors or reduce factor count).
-- `k > 15`: Exceeds the 16-run fractional catalog — recommend finer slicing or grouping factors.
+- `9 <= k <= 16`: Automatic Resolution III (`16` runs) or 32-run Resolution IV (`k=12..16`) catalog plans; confirm survivors when aliasing exists.
+- `k > 16`: Fold-over Plackett-Burman (`k <= 23`) or finer slicing / factor grouping.
 
 ```bash
 prism agent plan \
@@ -86,7 +88,7 @@ prism agent plan \
 
 ### 4. Orthogonal Screening (`screen`)
 
-Run WAL-cached Mode-A screening, 2x incumbent flakiness triage (diagnostic-only), calibrated Gaffke attribution, and the active 1-arm synthesized-vertex gate:
+Run WAL-cached Mode-A screening under one cumulative `SpendTracker` budget, 2x incumbent flakiness triage (diagnostic-only), L1/L2 coverage-gated Gaffke attribution (`--sign-flip 2000` default), and the SE-aware 1-arm synthesized-vertex gate:
 
 ```bash
 prism agent screen \
@@ -95,7 +97,7 @@ prism agent screen \
   --out-dir /tmp/prism_audit \
   --round-id round_01 \
   --cache-db /tmp/prism_audit/cache.db \
-  --sign-flip 200 \
+  --sign-flip 2000 \
   --seed 42 \
   --max-spend-usd 50.0 \
   --max-workers 4
@@ -107,12 +109,13 @@ Read **only** the `<= 4,096`-byte `RoundSummaryV1` JSON from stdout (also writte
 - `KEEP` — Essential clause; keep (`level = 1`).
 - `REMOVE_HARMFUL` — Hurts tool selection or schema validity; remove (`level = 0`).
 - `SAFE_TO_PRUNE` — Statistically negligible token bloat; safe to prune (`level = 0`).
+- `UNTESTED` — Zero targeted checkpoints exercise this clause; keep (`level = 1`) and add targeted coverage.
 - `INSUFFICIENT_EVIDENCE` — Keep (`level = 1`) until more sessions are available.
 - Stop and consult the user if `vertex_status` is `"VERTEX_CONFLICT"` or `"SAFETY_REGRESSION"`, or if `safety_regressions > 0`.
 
 ### 5. Withheld Confirmation & Offline CI Gate (`confirm` -> `verify-promotion`)
 
-Evaluate incumbent vs. synthesized candidate on untouched `holdout.jsonl` under a locked idempotent holdout lease (`--screen` must be readable and strictly session-disjoint):
+Evaluate incumbent vs. synthesized candidate on untouched `holdout.jsonl` with exact Gaffke holdout non-inferiority (`confirmation-validated` requires `ni_passed`; smaller no-regression passes route to `smoke-no-regression`) under a locked idempotent holdout lease:
 
 ```bash
 prism agent confirm \
@@ -126,7 +129,7 @@ prism agent confirm \
 
 Optional confirmation flags: `--holdout <path>`, `--screen <path>`, `--summary <path>`, `--levels-json '<json>'`, `--client <module:callable>`, `--mock`, `--max-spend-usd <usd>`, `--max-workers <n>`.
 
-Verify `verdict.json` + `candidate.patch` offline (zero LLM calls) before PR review. In v2.2.1, `--campaign` (or an explicit sibling `campaign.yaml`) is **mandatory** — missing `campaign.yaml` fails closed with `SPAN_NOT_FOUND` (exit `4`):
+Verify `verdict.json` + `candidate.patch` offline (zero LLM calls) before PR review (`--campaign` or sibling `campaign.yaml` is mandatory; missing `campaign.yaml` fails closed with `SPAN_NOT_FOUND`, exit `4`):
 
 ```bash
 prism agent verify-promotion \
@@ -138,17 +141,27 @@ prism agent verify-promotion \
   --min-tier confirmation-validated
 ```
 
-### 6. (Optional) Export 2-Arm `agent-strace skills eval` Bundle
+### 6. (Optional) Export 2-Arm Eval Bundles (`export` / `export-skills-eval`) & Contract Schemas (`schema`)
 
-Materialize unmodified `baseline/` vs. patched `winner/` fixtures plus `cases.json` for live end-to-end verification:
+Export unmodified `baseline/` vs. patched `winner/` fixtures for Promptfoo (`promptfooconfig.yaml`) or `agent-strace skills eval` (`cases.json`), or emit Draft 2020-12 JSON Schema for `campaign`, `checkpoint`, `round_summary`, or `verdict`:
 
 ```bash
+prism agent export \
+  --format promptfoo \
+  --repo . \
+  --patch /tmp/prism_audit/candidate.patch \
+  --checkpoints /tmp/prism_audit/splits/holdout.jsonl \
+  --out-dir /tmp/prism_audit/promptfoo_eval \
+  --model openai:gpt-4o-mini
+
 prism agent export-skills-eval \
   --repo . \
   --patch /tmp/prism_audit/candidate.patch \
   --checkpoints /tmp/prism_audit/splits/holdout.jsonl \
   --out-dir /tmp/prism_audit/skills_eval \
   --skill-name my-skill
+
+prism agent schema campaign
 ```
 
 ## Deterministic CLI Exit Codes
@@ -156,8 +169,8 @@ prism agent export-skills-eval \
 | Exit Code | Meaning |
 | :---: | :--- |
 | `0` | Success / promotion gate passed |
-| `2` | Schema error, safety regression, quality regression (`ci_high < 0`), vertex conflict, genuine drop, or tier below minimum |
+| `2` | Schema error, safety regression, quality regression (`ci_high < 0`), non-inferiority not proven, vertex conflict, genuine drop, or tier below minimum |
 | `3` | Split leakage, holdout budget exhausted, uncovered slice blast radius, or import error |
 | `4` | Missing `campaign.yaml`/span (`SPAN_NOT_FOUND`), locklist violation, stale base ref, patch/bundle hash mismatch, unbound stability certificate, or model drift |
-| `5` | Pre-flight cost cap exceeded or insufficient evidence |
+| `5` | Cumulative spend cap exceeded (`COST_LIMIT_EXCEEDED`) or insufficient evidence |
 | `6` | Provider/import failure (`litellm` missing), filesystem permission error, SQLite cache error, or unbalanced grid |
