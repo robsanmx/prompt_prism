@@ -737,8 +737,9 @@ def test_spend_tracker_multi_phase_and_live_overrun_aborts_with_cost_limit_excee
             SpendTracker(bad_budget)  # type: ignore[arg-type]
 
     # 1. Multi-phase cumulative SpendTracker across two run_replay_matrix phases
-    #    Pricing override = ($1000/1M in, $1000/1M out) -> 1000 tokens = $1.00
-    camp = _make_campaign(max_spend_usd=10.0, max_workers=1)
+    #    Default budget_bound is fail-closed "high"; use "mid" here to exercise live mid-grid cancellation.
+    assert _make_campaign().budget_bound == "high"
+    camp = _make_campaign(max_spend_usd=10.0, max_workers=1, budget_bound="mid")
     arms = [ReplayArm(arm_id="inc", levels={"F1": 1})]
     cps = [_make_checkpoint(i) for i in range(4)]
 
@@ -766,7 +767,25 @@ def test_spend_tracker_multi_phase_and_live_overrun_aborts_with_cost_limit_excee
     assert tracker.charged_cells == 4
     assert tracker.exceeded is False
 
-    # Phase 2: budget remaining is $0.002; live execution hits >= $0.006 after 2 cells and aborts!
+    # Under fail-closed default budget_bound="high", Phase 2 fails at pre-flight before any live call!
+    camp_high = _make_campaign(max_spend_usd=10.0, max_workers=1)
+    c_p2_high = _RecordingClient(handler=_expensive_handler)
+    with pytest.raises(AgentHarnessError) as exc_p2_high:
+        run_replay_matrix(
+            camp_high,
+            arms,
+            cps,
+            env_id="phase_2_high",
+            client=c_p2_high,
+            cache_path=tmp_path / "multi_phase.db",
+            arm_payload_builder=_simple_builder,
+            pricing_override=(1.0, 1.0),
+            spend_tracker=tracker,
+        )
+    assert exc_p2_high.value.code == ErrorCode.COST_LIMIT_EXCEEDED
+    assert len(c_p2_high.calls) == 0
+
+    # Phase 2 with budget_bound="mid": budget remaining is $0.002; live execution hits >= $0.006 after 2 cells and aborts!
     c_p2 = _RecordingClient(handler=_expensive_handler)
     with pytest.raises(AgentHarnessError) as exc_p2:
         run_replay_matrix(

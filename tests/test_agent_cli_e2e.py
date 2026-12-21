@@ -1021,6 +1021,7 @@ def test_cli_agent_offline_quickstart_readme_option_a_e2e(tmp_path, capsys):
         isinstance(demo_json["next_steps"], list) and len(demo_json["next_steps"]) >= 3
     )
     assert "--equivalence-margin 0.10" in demo_json["next_steps"][0]
+    assert "--allow-uncovered-pruning" in demo_json["next_steps"][0]
 
     # 2. init (exact README Option A flags)
     rc, out, err = _run_cli_inproc(
@@ -1038,6 +1039,7 @@ def test_cli_agent_offline_quickstart_readme_option_a_e2e(tmp_path, capsys):
             str(demo_dir / "holdout.jsonl"),
             "--equivalence-margin",
             "0.10",
+            "--allow-uncovered-pruning",
             "--out",
             str(camp_path),
         ],

@@ -852,9 +852,12 @@ def test_clause_aware_mock_client_end_to_end_warehouse_query(tmp_path: Path):
     )
     assert log.stdout.strip() == "demo baseline"
 
-    campaign = auto_slice_campaign(demo_dir, ["SKILL.md"]).model_copy(
-        update={"equivalence_margin": 0.10}
-    )
+    default_campaign = auto_slice_campaign(demo_dir, ["SKILL.md"])
+    assert default_campaign.allow_uncovered_pruning is False
+    assert default_campaign.budget_bound == "high"
+    campaign = auto_slice_campaign(
+        demo_dir, ["SKILL.md"], allow_uncovered_pruning=True
+    ).model_copy(update={"equivalence_margin": 0.10})
     assert all(f.factor_id != "f_fm_name" for f in campaign.factors)
     assert any("frontmatter:name" in s.reason for s in campaign.immutable_spans)
     assert any(

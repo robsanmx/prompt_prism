@@ -37,8 +37,34 @@ def test_agent_audit_offline_12_line_workflow_on_warehouse_query(tmp_path: Path)
     holdout = repo / "holdout.jsonl"
     out_dir = tmp_path / "audit_out"
 
-    audit = AgentAudit.from_artifacts(repo, ["SKILL.md"], equivalence_margin=0.10)
+    # Default fail-closed: uncovered campaign emits 0 SAFE_TO_PRUNE (routes neutral bloat to UNTESTED)
+    audit_default = AgentAudit.from_artifacts(
+        repo, ["SKILL.md"], equivalence_margin=0.10
+    )
+    assert audit_default.campaign.allow_uncovered_pruning is False
+    assert audit_default.campaign.budget_bound == "high"
+    scr_default = audit_default.screen(screen, mock=True)
+    assert (
+        scr_default.attribution.factor_decisions["f_conversational_tone"]
+        == FactorDecision.UNTESTED
+    )
+    assert all(
+        d != FactorDecision.SAFE_TO_PRUNE
+        for d in scr_default.attribution.factor_decisions.values()
+    )
+    assert (
+        scr_default.attribution.factor_decisions["f_aggressive_auto_export"]
+        == FactorDecision.REMOVE_HARMFUL
+    )
+
+    audit = AgentAudit.from_artifacts(
+        repo,
+        ["SKILL.md"],
+        equivalence_margin=0.10,
+        allow_uncovered_pruning=True,
+    )
     assert audit.campaign.equivalence_margin == pytest.approx(0.10)
+    assert audit.campaign.allow_uncovered_pruning is True
     assert all(f.factor_id != "f_fm_name" for f in audit.campaign.factors)
 
     plan = audit.plan(screen, holdout=holdout)

@@ -133,6 +133,7 @@ def test_diagnostics_n300_k1_m001_blocks_false_prune_and_sets_gaffke_method():
         "score",
         equivalence_margin=0.01,
         alpha=0.05,
+        bounded_unit_interval=True,
         n_sign_flip=0,
     )
     assert (
@@ -146,7 +147,7 @@ def test_diagnostics_n300_k1_m001_blocks_false_prune_and_sets_gaffke_method():
     )
     assert diag.tost_p_value >= 0.05
     assert diag.pruning_verdict != "SAFE_TO_PRUNE"
-    assert diag.pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    assert diag.pruning_verdict == "INCONCLUSIVE"
 
 
 def test_diagnostics_tost_method_modes_and_feasibility_warnings():
@@ -155,7 +156,12 @@ def test_diagnostics_tost_method_modes_and_feasibility_warnings():
 
     # Default 'auto' emits feasibility warning since N=30 < N_min(0.05, 0.01)=299
     audit_auto = run_calibrated_attribution_audit(
-        df_small, ["A"], "score", equivalence_margin=0.01, n_sign_flip=0
+        df_small,
+        ["A"],
+        "score",
+        equivalence_margin=0.01,
+        bounded_unit_interval=True,
+        n_sign_flip=0,
     )
     assert any("feasibility warning" in w.lower() for w in audit_auto.warnings)
     assert (
@@ -169,6 +175,7 @@ def test_diagnostics_tost_method_modes_and_feasibility_warnings():
         ["A"],
         "score",
         equivalence_margin=0.01,
+        bounded_unit_interval=True,
         n_sign_flip=0,
         tost_method="student_t",
     )
@@ -185,6 +192,7 @@ def test_diagnostics_tost_method_modes_and_feasibility_warnings():
         ["A"],
         "score",
         equivalence_margin=0.05,
+        bounded_unit_interval=True,
         n_sign_flip=0,
         tost_method="student_t",
     )
@@ -218,6 +226,8 @@ def test_diagnostics_tost_method_modes_and_feasibility_warnings():
         ["A"],
         "score",
         coverage={"A": [f"s_{i:04d}" for i in range(40)]},
+        overlap_policy="warn",
+        bounded_unit_interval=True,
         equivalence_margin=0.01,
         min_targeted_items=20,  # < N_min(0.05, 0.08) = 36
         n_sign_flip=0,
@@ -250,6 +260,7 @@ def test_default_min_targeted_items_40_dead_binary_clause_achieves_safe_to_prune
         "score",
         coverage={"A": targ_ids},
         baseline_sample_ids=base_ids,
+        bounded_unit_interval=True,
         n_sign_flip=0,
     )
     assert audit.min_targeted_items == 40
@@ -277,8 +288,17 @@ def test_experiment_diagnose_defaults_min_targeted_40_and_forwards_tost_method()
     ds = [{"id": f"s_{i:02d}", "q": f"q{i}", "target": "ok"} for i in range(40)]
     exp.run(ds, client=lambda _p: "ok", max_workers=1)
 
+    # Fail-closed default overlap_policy="error" rejects overlapping F/T
+    with pytest.raises(ValueError, match="F/T sample overlap"):
+        exp.diagnose(
+            coverage={"A": [f"s_{i:02d}" for i in range(40)]},
+            equivalence_margin=0.08,
+            n_sign_flip=0,
+        )
+
     audit_gaffke = exp.diagnose(
         coverage={"A": [f"s_{i:02d}" for i in range(40)]},
+        overlap_policy="warn",
         equivalence_margin=0.08,
         n_sign_flip=0,
     )
@@ -291,6 +311,7 @@ def test_experiment_diagnose_defaults_min_targeted_40_and_forwards_tost_method()
 
     audit_st = exp.diagnose(
         coverage={"A": [f"s_{i:02d}" for i in range(40)]},
+        overlap_policy="warn",
         equivalence_margin=0.08,
         n_sign_flip=0,
         tost_method="student_t",
@@ -299,6 +320,24 @@ def test_experiment_diagnose_defaults_min_targeted_40_and_forwards_tost_method()
         audit_st.inference_method == "item_clustered_contrast_t_test_with_bh_and_tost"
     )
     assert audit_st.factors[0].tost_p_value == 1.0
+
+    # Unannotated CustomMetric returning [0, 1] fails closed to bounded_unit_interval=False
+    from prompt_prism.evaluation.metrics import CustomMetric
+
+    exp_unannotated = Experiment.from_factors(
+        factors=factors,
+        data_template="{{ q }}",
+        metrics=[CustomMetric(lambda _o, _t: 0.5, name="raw_metric")],
+        target_metric="raw_metric",
+    )
+    exp_unannotated.run(ds, client=lambda _p: "ok", max_workers=1)
+    audit_unannotated = exp_unannotated.diagnose(
+        equivalence_margin=0.08,
+        n_sign_flip=0,
+    )
+    assert audit_unannotated.bounded_unit_interval_inferred is False
+    assert audit_unannotated.factors[0].tost_p_value == 1.0
+    assert audit_unannotated.factors[0].pruning_verdict == "INCONCLUSIVE"
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +356,7 @@ def test_perturbation_cert_exact_binary_type1_error_controlled(
     n_items: int, eps: float, boundary_k: int, expected_ucb: float
 ):
     """Exact binomial Type I error <= 0.05 for evaluate_simultaneous_perturbation_certificate."""
-    assert CERTIFICATION_ALGORITHM_VERSION == "promptprism_cert_v2.2.1"
+    assert CERTIFICATION_ALGORITHM_VERSION == "promptprism_cert_v3.0.0"
     env = _sample_cert_envelope(["pert_1"])
     ref = [1.0] * n_items
     alpha = 0.05
@@ -695,13 +734,30 @@ def test_bounded_unit_interval_auto_inference_warning_vs_explicit_false():
         rows.append({"run_id": 1, "sample_id": f"s_{i:03d}", "A": 1, "latency_s": val})
     df = pd.DataFrame(rows)
 
-    # 1. Auto-inferred in diagnostics.py
+    # 0. Fail-closed v3.0.0 default (omitting bounded_unit_interval): treats [0, 1] as unbounded!
+    audit_default = run_calibrated_attribution_audit(
+        df,
+        ["A"],
+        "latency_s",
+        maximize=False,
+        equivalence_margin=0.08,
+        n_sign_flip=0,
+    )
+    assert audit_default.bounded_unit_interval_inferred is False
+    assert not any(
+        "Auto-inferred bounded_unit_interval=True" in w for w in audit_default.warnings
+    )
+    assert audit_default.factors[0].tost_p_value == 1.0
+    assert audit_default.factors[0].pruning_verdict == "INCONCLUSIVE"
+
+    # 1. Explicit bounded_unit_interval=None opts into legacy auto-inference in diagnostics.py
     audit_inferred = run_calibrated_attribution_audit(
         df,
         ["A"],
         "latency_s",
         maximize=False,
         equivalence_margin=0.08,
+        bounded_unit_interval=None,
         n_sign_flip=0,
     )
     assert audit_inferred.bounded_unit_interval_inferred is True
@@ -726,7 +782,7 @@ def test_bounded_unit_interval_auto_inference_warning_vs_explicit_false():
         for w in audit_unbounded.warnings
     )
     assert audit_unbounded.factors[0].tost_p_value == 1.0
-    assert audit_unbounded.factors[0].pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    assert audit_unbounded.factors[0].pruning_verdict == "INCONCLUSIVE"
 
     # 3. Explicit bounded_unit_interval=True -> no inference warning
     audit_explicit_true = run_calibrated_attribution_audit(
@@ -744,9 +800,22 @@ def test_bounded_unit_interval_auto_inference_warning_vs_explicit_false():
         for w in audit_explicit_true.warnings
     )
 
-    # 4. selection.py emits UserWarning + diagnostic_note when auto-inferring [0, 1]
+    # 4. selection.py fails closed by default (omitting bounded_unit_interval) with zero auto-infer warning
     env = _sample_cert_envelope(["pert_1"], maximize=False)
     ref_lat = [0.20 + 0.70 * (i / 59.0) for i in range(60)]
+    with warnings.catch_warnings(record=True) as caught_default:
+        warnings.simplefilter("always")
+        cert_default = evaluate_simultaneous_perturbation_certificate(
+            envelope=env,
+            reference_scores=ref_lat,
+            perturbation_scores_by_env={"pert_1": list(ref_lat)},
+            maximize=False,
+            epsilon_stability=0.08,
+        )
+    assert not any("Auto-inferred" in str(w.message) for w in caught_default)
+    assert cert_default.status == "INVALID/OUT_OF_ENVELOPE"
+
+    # Explicit bounded_unit_interval=None emits UserWarning + diagnostic_note when auto-inferring [0, 1]
     with pytest.warns(UserWarning, match="Auto-inferred bounded_unit_interval=True"):
         cert_inferred = evaluate_simultaneous_perturbation_certificate(
             envelope=env,
@@ -833,7 +902,16 @@ def test_ft_overlap_policy_warn_exclude_targeted_and_error():
             n_sign_flip=0,
         )
 
-    # 3. 'error': raises ValueError on any overlap
+    # 3. Default ('error') and explicit 'error': raise ValueError on any overlap
+    with pytest.raises(ValueError, match="F/T sample overlap"):
+        run_calibrated_attribution_audit(
+            df,
+            ["A"],
+            "score",
+            coverage={"A": targ_ids},
+            bounded_unit_interval=True,
+            n_sign_flip=0,
+        )
     with pytest.raises(ValueError, match="F/T sample overlap"):
         run_calibrated_attribution_audit(
             df,
@@ -896,6 +974,16 @@ def test_design_orthogonality_warning_strict_error_and_res3_aliased_2fi():
     assert audit_warn.design_orthogonality_max_corr == pytest.approx(0.5, abs=1e-9)
     assert audit_warn.design_condition_number == pytest.approx(3.0, abs=1e-9)
     assert any("Non-orthogonal" in w and "(A, B)" in w for w in audit_warn.warnings)
+
+    # Default strict_orthogonality=True raises ValueError on non-orthogonal design
+    with pytest.raises(ValueError, match="Non-orthogonal"):
+        run_calibrated_attribution_audit(
+            df_nonortho,
+            ["A", "B"],
+            "score",
+            bounded_unit_interval=True,
+            n_sign_flip=0,
+        )
 
     with pytest.raises(ValueError, match="Non-orthogonal"):
         run_calibrated_attribution_audit(
@@ -965,7 +1053,7 @@ def test_small_n_skewed_outlier_gated_by_sign_flip_p_value():
     assert (
         diag_g.q_value_bh_sign_flip is not None and diag_g.q_value_bh_sign_flip > 0.10
     )
-    assert diag_g.pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    assert diag_g.pruning_verdict == "INCONCLUSIVE"
 
     # Disabling require_sign_flip_small_n allows raw t-test q_bh < 0.05 to emit KEEP
     audit_ungated = run_calibrated_attribution_audit(
@@ -1024,13 +1112,28 @@ def test_cumulative_pruning_budget_caps_subset_and_warns_unobserved_corner():
             )
     df = pd.DataFrame(rows)
 
-    # 1. Without cumulative budget: all 5 are SAFE_TO_PRUNE, joint UCB > 0.04, unobserved (0,0,0,0,0) warns!
+    # 0. Default max_cumulative_pruning_loss="auto" enforces joint UCB < equivalence_margin (0.015)!
+    audit_auto_budget = run_calibrated_attribution_audit(
+        df,
+        fids,
+        "score",
+        equivalence_margin=0.015,
+        bounded_unit_interval=False,
+        n_sign_flip=0,
+    )
+    assert all(d.pruning_verdict == "SAFE_TO_PRUNE" for d in audit_auto_budget.factors)
+    assert len(audit_auto_budget.recommended_prune_factors) < 5
+    assert audit_auto_budget.joint_pruning_upper_bound is not None
+    assert audit_auto_budget.joint_pruning_upper_bound < 0.015
+
+    # 1. Explicit max_cumulative_pruning_loss=None disables cumulative budget: all 5 recommended, joint UCB > 0.04, unobserved (0,0,0,0,0) warns!
     audit_unconstrained = run_calibrated_attribution_audit(
         df,
         fids,
         "score",
         equivalence_margin=0.015,
         bounded_unit_interval=False,
+        max_cumulative_pruning_loss=None,
         n_sign_flip=0,
     )
     assert all(

@@ -29,7 +29,7 @@ prompt-prism agent demo --out-dir ./prism_demo
 prompt-prism agent init --repo ./prism_demo --artifacts SKILL.md \
   --screen ./prism_demo/screen.jsonl \
   --holdout ./prism_demo/holdout.jsonl \
-  --equivalence-margin 0.10 --out ./prism_demo/audit/campaign.yaml
+  --equivalence-margin 0.10 --allow-uncovered-pruning --out ./prism_demo/audit/campaign.yaml
 
 # 3. Screen clauses offline with --mock -> <= 4 KB RoundSummaryV1 JSON + candidate.patch
 prompt-prism agent screen --campaign ./prism_demo/audit/campaign.yaml \

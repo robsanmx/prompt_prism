@@ -165,11 +165,12 @@ def test_stability_aware_diagnose_flags_stabilizing_and_fragile_clauses():
     assert by_f["A"].stability_verdict == "STABILIZING"
     assert by_f["A"].pruning_verdict == "KEEP"
 
-    # B helps clean accuracy but is flagged FRAGILE with a warning
+    # B helps clean accuracy but is FRAGILE under perturbation -> symmetric CONFLICT_REVIEW!
     assert by_f["B"].effect_delta > 0.04
     assert by_f["B"].stability_drop_delta is not None
     assert by_f["B"].stability_drop_delta > 0.10
     assert by_f["B"].stability_verdict == "FRAGILE"
+    assert by_f["B"].pruning_verdict == "CONFLICT_REVIEW"
     assert any("FRAGILE" in w and "'B'" in w for w in audit.warnings)
 
     # C is dead on both clean and perturbation -> SAFE_TO_PRUNE + NEUTRAL
@@ -180,6 +181,57 @@ def test_stability_aware_diagnose_flags_stabilizing_and_fragile_clauses():
     assert "Δ Drop" in md
     assert "`STABILIZING`" in md
     assert "`FRAGILE`" in md
+
+
+def test_symmetric_stability_conflict_f_hurts_stabilizing_and_t_helps_fragile():
+    """Symmetric stability conflict: f_hurts+STABILIZING and t_helps+FRAGILE both route to CONFLICT_REVIEW."""
+    rng = np.random.default_rng(19)
+    base_ids = [f"b_{i:03d}" for i in range(60)]
+    targ_ids = [f"t_{i:03d}" for i in range(40)]
+    all_ids = base_ids + targ_ids
+    rows = []
+    # Factor A: hurts clean ref (-0.08), STABILIZING under perturbation (-0.15 drop) -> CONFLICT_REVIEW
+    # Factor B: neutral on clean base F (0.00), helps on targeted T (+0.25), FRAGILE under perturbation (+0.15 drop) -> CONFLICT_REVIEW
+    for run_id, (a, b) in enumerate([(0, 0), (0, 1), (1, 0), (1, 1)]):
+        for sid in all_ids:
+            is_targ = sid.startswith("t_")
+            ref_score = (
+                0.70
+                - 0.08 * a
+                + (0.25 * b if is_targ else 0.0)
+                + float(rng.normal(0.0, 0.005))
+            )
+            drop = (0.18 - 0.15 * a) + 0.15 * b + float(rng.normal(0.0, 0.005))
+            pert_score = ref_score - drop
+            for env_id, sc in (("ref", ref_score), ("fmt_delim", pert_score)):
+                rows.append(
+                    {
+                        "run_id": run_id,
+                        "sample_id": sid,
+                        "env_id": env_id,
+                        "A": a,
+                        "B": b,
+                        "score": sc,
+                    }
+                )
+    df = pd.DataFrame(rows)
+    audit = run_calibrated_attribution_audit(
+        data=df,
+        factor_cols=["A", "B"],
+        target_col="score",
+        coverage={"A": targ_ids, "B": targ_ids},
+        baseline_sample_ids=base_ids,
+        min_targeted_items=20,
+        equivalence_margin=0.02,
+        n_sign_flip=0,
+        env_col="env_id",
+        ref_env="ref",
+    )
+    by_f = {f.factor_id: f for f in audit.factors}
+    assert by_f["A"].stability_verdict == "STABILIZING"
+    assert by_f["A"].pruning_verdict == "CONFLICT_REVIEW"
+    assert by_f["B"].stability_verdict == "FRAGILE"
+    assert by_f["B"].pruning_verdict == "CONFLICT_REVIEW"
 
 
 def test_certificate_distinguishes_precision_limited_vs_genuine_drop():

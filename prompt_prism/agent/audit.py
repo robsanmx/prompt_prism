@@ -408,6 +408,7 @@ class AgentAudit:
         extra_lock_patterns: Sequence[str] | None = None,
         mcp_granularity: Literal["tool", "tail", "sentence"] = "tail",
         campaign_id: str | None = None,
+        allow_uncovered_pruning: bool = False,
     ) -> AgentAudit:
         """Auto-slice target repository artifacts into an ``AgentAudit`` instance."""
         root = Path(repo_root).resolve()
@@ -426,9 +427,11 @@ class AgentAudit:
             model_id=model_id,
             extra_lock_patterns=extra_lock_patterns,
             mcp_granularity=mcp_granularity,
+            allow_uncovered_pruning=allow_uncovered_pruning,
         )
         merged = campaign.model_dump(mode="json")
         merged["equivalence_margin"] = float(equivalence_margin)
+        merged["allow_uncovered_pruning"] = bool(allow_uncovered_pruning)
         merged["min_confirm_sessions"] = None
         try:
             validated = CampaignSpecV1.model_validate(merged)

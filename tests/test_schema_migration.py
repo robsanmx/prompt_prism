@@ -329,9 +329,156 @@ def test_diag_audit_golden_v2_forward_compat_and_major_rejection(tmp_path: Path)
         artifact_name="CalibratedAttributionAudit",
     ) == (2, 2, 0)
 
-    # Major bump (3.0.0 / 1.0.0) & malformed versions fail closed
+    # Major bump (3.0.0 / 1.0.0) & malformed versions fail closed for expected_major=2
     for bad_ver in ("3.0.0", "1.0.0", "2.1", "v2.1.0"):
         with pytest.raises(ValueError, match="schema_version"):
             validate_schema_version(
                 bad_ver, expected_major=2, artifact_name="CalibratedAttributionAudit"
             )
+
+
+def test_v3_unified_verdicts_and_legacy_v1_v2_reader_shims():
+    from pydantic import ValidationError
+
+    from prompt_prism.agent.models import (
+        FactorDecision,
+        FactorSummary,
+        RoundSummaryV1,
+        VerdictV1,
+    )
+    from prompt_prism.analysis.diagnostics import CalibratedFactorDiagnostic
+    from prompt_prism.core.exit_codes import ExitCode
+    from prompt_prism.core.verdicts import (
+        PRUNING_VERDICTS,
+        PruningVerdict,
+        normalize_verdict,
+    )
+
+    # Unified 7-verdict StrEnum and shared identity with FactorDecision
+    assert FactorDecision is PruningVerdict
+    assert PRUNING_VERDICTS == frozenset(
+        {
+            "KEEP",
+            "KEEP_TARGETED",
+            "REMOVE_HARMFUL",
+            "SAFE_TO_PRUNE",
+            "UNTESTED",
+            "CONFLICT_REVIEW",
+            "INCONCLUSIVE",
+        }
+    )
+    assert normalize_verdict("INSUFFICIENT_EVIDENCE") == PruningVerdict.INCONCLUSIVE
+    assert (
+        normalize_verdict("INCONCLUSIVE_NEED_MORE_ITEMS") == PruningVerdict.INCONCLUSIVE
+    )
+    assert (
+        normalize_verdict(PruningVerdict.KEEP_TARGETED) == PruningVerdict.KEEP_TARGETED
+    )
+    with pytest.raises(ValueError, match="not a valid PruningVerdict"):
+        normalize_verdict("NOT_A_VERDICT")
+    with pytest.raises(ValueError, match="Invalid pruning verdict"):
+        normalize_verdict(123)  # type: ignore[arg-type]
+
+    # Unified ExitCode aliases
+    assert int(ExitCode.OK) == 0
+    assert int(ExitCode.GATE_FAIL) == int(ExitCode.INVALID_SCHEMA) == 2
+    assert (
+        int(ExitCode.SPLIT_OR_DATA_ERROR) == int(ExitCode.SPLIT_OR_HOLDOUT_ERROR) == 3
+    )
+    assert (
+        int(ExitCode.INTEGRITY_OR_DRIFT) == int(ExitCode.INTEGRITY_OR_DRIFT_ERROR) == 4
+    )
+    assert (
+        int(ExitCode.BUDGET_OR_POWER)
+        == int(ExitCode.BUDGET_OR_POWER_BLOCKED)
+        == int(ExitCode.COST_OR_POWER_ERROR)
+        == 5
+    )
+    assert (
+        int(ExitCode.PROVIDER_OR_RUNTIME_ERROR)
+        == int(ExitCode.PROVIDER_OR_CACHE_ERROR)
+        == 6
+    )
+
+    # CalibratedAttributionAudit accepts v2.x & v3.x and normalizes legacy verdict strings
+    for legacy_str in ("INCONCLUSIVE_NEED_MORE_ITEMS", "INSUFFICIENT_EVIDENCE"):
+        v2_payload = json.loads(json.dumps(GOLDEN_DIAG_V2_0_0))
+        v2_payload["factors"][0]["pruning_verdict"] = legacy_str
+        loaded_v2 = CalibratedAttributionAudit.model_validate(v2_payload)
+        assert loaded_v2.schema_version == "2.0.0"
+        assert loaded_v2.factors[0].pruning_verdict == "INCONCLUSIVE"
+
+        diag_single = CalibratedFactorDiagnostic.model_validate(
+            v2_payload["factors"][0]
+        )
+        assert diag_single.pruning_verdict == "INCONCLUSIVE"
+
+    v3_payload = json.loads(json.dumps(GOLDEN_DIAG_V2_0_0))
+    v3_payload["schema_version"] = "3.0.0"
+    v3_payload["factors"][0]["pruning_verdict"] = "INCONCLUSIVE"
+    loaded_v3 = CalibratedAttributionAudit.model_validate(v3_payload)
+    assert loaded_v3.schema_version == "3.0.0"
+    assert loaded_v3.factors[0].pruning_verdict == "INCONCLUSIVE"
+
+    for bad_major in ("1.0.0", "4.0.0"):
+        bad_payload = json.loads(json.dumps(GOLDEN_DIAG_V2_0_0))
+        bad_payload["schema_version"] = bad_major
+        with pytest.raises(ValidationError):
+            CalibratedAttributionAudit.model_validate(bad_payload)
+
+    # Agent FactorSummary / RoundSummaryV1 / VerdictV1 legacy verdict reader shims
+    for legacy_str in ("INSUFFICIENT_EVIDENCE", "INCONCLUSIVE_NEED_MORE_ITEMS"):
+        fs = FactorSummary.model_validate(
+            {"factor_id": "f_legacy", "decision": legacy_str, "effect_delta": 0.0}
+        )
+        assert fs.decision == FactorDecision.INCONCLUSIVE
+
+        rs = RoundSummaryV1.model_validate(
+            {
+                "schema_version": "1.0.0",
+                "campaign_id": "camp_legacy",
+                "round_id": "r1",
+                "spec_sha256": "a" * 64,
+                "n_sessions": 20,
+                "n_runs": 4,
+                "noise_floor_rms": 0.01,
+                "factors": [
+                    {
+                        "factor_id": "f_legacy",
+                        "decision": legacy_str,
+                        "effect_delta": 0.0,
+                    }
+                ],
+                "synthesized_levels": {"f_legacy": 1},
+                "vertex_status": "PASS",
+            }
+        )
+        assert rs.factors[0].decision == FactorDecision.INCONCLUSIVE
+
+        verdict = VerdictV1.model_validate(
+            {
+                "schema_version": "1.0.0",
+                "campaign_id": "camp_legacy",
+                "spec_sha256": "a" * 64,
+                "base_commit_sha": "deadbeef",
+                "base_bundle_sha256": "b" * 64,
+                "candidate_bundle_sha256": "c" * 64,
+                "candidate_patch_sha256": "d" * 64,
+                "model_id": "gemini/gemini-2.5-flash",
+                "decoding_sha256": "3" * 64,
+                "parser_hash": "4" * 64,
+                "evidence_tier": "confirmation-validated",
+                "safety_passed": True,
+                "safety_regressions": 0,
+                "promotable": True,
+                "factor_decisions": {"f_legacy": legacy_str},
+                "selected_levels": {"f_legacy": 1},
+                "quality_delta": 0.05,
+                "quality_ci95": [0.01, 0.09],
+                "noise_floor_rms": 0.01,
+                "token_delta": -10,
+                "n_confirm_sessions": 20,
+                "slices_evaluated": ["default"],
+            }
+        )
+        assert verdict.factor_decisions["f_legacy"] == FactorDecision.INCONCLUSIVE

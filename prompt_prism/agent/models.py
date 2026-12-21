@@ -20,10 +20,13 @@ from pydantic import (
 )
 
 from ..core.schema import canonical_json_sha256, validate_schema_version
+from ..core.verdicts import PruningVerdict, normalize_verdict
 from .errors import AgentHarnessError, ErrorCode
 
 SCHEMA_MAJOR = 1
+SUPPORTED_SCHEMA_MAJORS: tuple[int, ...] = (1, 2, 3)
 DEFAULT_SCHEMA_VERSION = "1.0.0"
+V3_SCHEMA_VERSION = "3.0.0"
 MAX_ROUND_SUMMARY_BYTES = 4096
 TIER1_MIN_SESSIONS = 15
 TIER2_MIN_SESSIONS = 30
@@ -60,12 +63,7 @@ class EvidenceTier(StrEnum):
         ).index(self)
 
 
-class FactorDecision(StrEnum):
-    KEEP = "KEEP"
-    REMOVE_HARMFUL = "REMOVE_HARMFUL"
-    SAFE_TO_PRUNE = "SAFE_TO_PRUNE"
-    UNTESTED = "UNTESTED"
-    INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
+FactorDecision = PruningVerdict
 
 
 def _min_bounded_items_for_margin(alpha: float, margin: float) -> int:
@@ -180,12 +178,13 @@ BinaryLevels = Annotated[dict[str, int], BeforeValidator(_validate_binary_levels
 
 class _VersionedModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    SUPPORTED_MAJORS: ClassVar[tuple[int, ...]] = (SCHEMA_MAJOR,)
     schema_version: str = DEFAULT_SCHEMA_VERSION
 
     @field_validator("schema_version")
     @classmethod
     def _check_schema_version(cls, value: str) -> str:
-        validate_schema_version(value, SCHEMA_MAJOR, cls.__name__)
+        validate_schema_version(value, cls.SUPPORTED_MAJORS, cls.__name__)
         return value
 
     def canonical_sha256(self) -> str:
@@ -327,6 +326,8 @@ class FactorSpec(BaseModel):
 class CampaignSpecV1(_VersionedModel):
     """Top-level ``campaign.yaml`` contract for ``prism agent`` audits."""
 
+    SUPPORTED_MAJORS: ClassVar[tuple[int, ...]] = SUPPORTED_SCHEMA_MAJORS
+
     campaign_id: str = Field(min_length=1)
     artifact_paths: list[RelPath] = Field(min_length=1)
     surface_type: SurfaceType
@@ -348,7 +349,8 @@ class CampaignSpecV1(_VersionedModel):
     confirm_repeats: int = Field(default=2, ge=2, le=5)
     max_holdout_reads: int = Field(default=1, ge=1)
     max_spend_usd: float = Field(default=50.0, gt=0.0, allow_inf_nan=False)
-    budget_bound: Literal["mid", "high"] = "mid"
+    budget_bound: Literal["mid", "high"] = "high"
+    allow_uncovered_pruning: bool = False
     min_targeted_items: int | None = Field(default=None, ge=1)
     targeted_margin: float | None = Field(
         default=None, gt=0.0, lt=1.0, allow_inf_nan=False
@@ -455,11 +457,13 @@ class CampaignSpecV1(_VersionedModel):
 
     def spec_sha256(self) -> str:
         payload: dict[str, Any] = self.model_dump(mode="json")
-        # Omit additive v2.3.0 fields when equal to their v2.2-compatible defaults so
+        # Omit additive v2.3/v3.0 fields when equal to their fail-closed defaults so
         # committed v2.2 campaign.yaml/verdict.json pairs retain bit-identical digests,
-        # while any non-default v2.3.0 configuration is cryptographically bound.
-        if payload.get("budget_bound") == "mid":
+        # while any non-default configuration is cryptographically bound.
+        if payload.get("budget_bound") == "high":
             payload.pop("budget_bound", None)
+        if payload.get("allow_uncovered_pruning") is False:
+            payload.pop("allow_uncovered_pruning", None)
         if payload.get("min_targeted_items") is None:
             payload.pop("min_targeted_items", None)
         if payload.get("targeted_margin") is None:
@@ -530,9 +534,17 @@ class FactorSummary(BaseModel):
     token_delta: int = 0
     n_targeted: int | None = Field(default=None, ge=0)
 
+    @field_validator("decision", mode="before")
+    @classmethod
+    def _normalize_decision(cls, value: Any) -> FactorDecision:
+        return normalize_verdict(value)
+
 
 class RoundSummaryV1(_VersionedModel):
     """Context-firewall screening summary strictly serializable to ``<= 4,096`` UTF-8 bytes."""
+
+    SUPPORTED_MAJORS: ClassVar[tuple[int, ...]] = SUPPORTED_SCHEMA_MAJORS
+    schema_version: str = V3_SCHEMA_VERSION
 
     campaign_id: str = Field(min_length=1)
     round_id: str = Field(min_length=1)
@@ -621,10 +633,12 @@ class RoundSummaryV1(_VersionedModel):
         if size > max_bytes and out.factors:
             rank = {
                 FactorDecision.REMOVE_HARMFUL: 0,
-                FactorDecision.KEEP: 1,
-                FactorDecision.SAFE_TO_PRUNE: 2,
-                FactorDecision.UNTESTED: 3,
-                FactorDecision.INSUFFICIENT_EVIDENCE: 4,
+                FactorDecision.CONFLICT_REVIEW: 1,
+                FactorDecision.KEEP: 2,
+                FactorDecision.KEEP_TARGETED: 3,
+                FactorDecision.SAFE_TO_PRUNE: 4,
+                FactorDecision.UNTESTED: 5,
+                FactorDecision.INCONCLUSIVE: 6,
             }
             ordered = sorted(
                 out.factors,
@@ -700,6 +714,9 @@ def _is_passing_stability_certificate(raw_cert: Any) -> bool:
 class VerdictV1(_VersionedModel):
     """Hash-bound confirmation verdict verified offline by ``prism agent verify-promotion``."""
 
+    SUPPORTED_MAJORS: ClassVar[tuple[int, ...]] = SUPPORTED_SCHEMA_MAJORS
+    schema_version: str = V3_SCHEMA_VERSION
+
     campaign_id: str = Field(min_length=1)
     spec_sha256: str = Field(min_length=1)
     base_commit_sha: str = Field(min_length=1)
@@ -732,6 +749,13 @@ class VerdictV1(_VersionedModel):
     slices_evaluated: list[str] = Field(default_factory=list)
     stability_certificate: dict[str, Any] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("factor_decisions", mode="before")
+    @classmethod
+    def _normalize_factor_decisions(cls, value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {str(k): normalize_verdict(v) for k, v in value.items()}
+        return value
 
     @field_validator("stability_certificate", mode="before")
     @classmethod

@@ -12,8 +12,6 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
-import pytest
-
 from prompt_prism.cli.main import main as cli_main
 
 
@@ -314,32 +312,32 @@ def test_cli_certify_and_verify_cert_fail_closed(tmp_path, capsys):
     cert_p = tmp_path / "cert.json"
     pd.DataFrame(rows).to_csv(csv_p, index=False)
 
-    with pytest.warns(UserWarning, match="Auto-inferred bounded_unit_interval"):
-        rc_cert, out_cert, err_cert = _run_cli_inproc(
-            capsys,
-            [
-                "certify",
-                "--data",
-                str(csv_p),
-                "--target",
-                "score",
-                "--task-id",
-                "banking77_intent",
-                "--model-id",
-                "gemini-2.5-flash",
-                "--model-version",
-                "gemini-2.5-flash",
-                "--dataset-hash",
-                "sha256_ds_01",
-                "--parser-hash",
-                "sha256_p_01",
-                "--bootstrap",
-                "200",
-                "--output",
-                str(cert_p),
-                "--fail-on-error",
-            ],
-        )
+    rc_cert, out_cert, err_cert = _run_cli_inproc(
+        capsys,
+        [
+            "certify",
+            "--data",
+            str(csv_p),
+            "--target",
+            "score",
+            "--task-id",
+            "banking77_intent",
+            "--model-id",
+            "gemini-2.5-flash",
+            "--model-version",
+            "gemini-2.5-flash",
+            "--dataset-hash",
+            "sha256_ds_01",
+            "--parser-hash",
+            "sha256_p_01",
+            "--bounded-unit-interval",
+            "--bootstrap",
+            "200",
+            "--output",
+            str(cert_p),
+            "--fail-on-error",
+        ],
+    )
     assert rc_cert == 0, err_cert
     assert "Status:              PASS" in out_cert
     assert cert_p.exists()
@@ -450,7 +448,7 @@ def test_cli_no_subcommand_exits_2_and_help_clean(capsys):
     rc_ch, cert_help_out, _ = _run_cli_inproc(capsys, ["certify", "--help"])
     assert rc_ch == 0
     cert_help_norm = " ".join(cert_help_out.split())
-    assert "promptprism_cert_v2.2.1" in cert_help_norm
+    assert "promptprism_cert_v3.0.0" in cert_help_norm
     assert "20261118" in cert_help_norm
     assert "--minimize" in cert_help_norm
     assert "--prompt-sha256" in cert_help_norm
@@ -459,7 +457,7 @@ def test_cli_no_subcommand_exits_2_and_help_clean(capsys):
     rc_vch, vcert_help_out, _ = _run_cli_inproc(capsys, ["verify-cert", "--help"])
     assert rc_vch == 0
     vcert_help_norm = " ".join(vcert_help_out.split())
-    assert "promptprism_cert_v2.2.1" in vcert_help_norm
+    assert "promptprism_cert_v3.0.0" in vcert_help_norm
     assert "--max-epsilon" in vcert_help_norm
     assert "--minimize" in vcert_help_norm
     assert "--prompt-sha256" in vcert_help_norm
@@ -822,21 +820,21 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
         min_fail_csv, index=False
     )
     fail_cert_p = tmp_path / "certs" / "fail_min.json"
-    with pytest.warns(UserWarning, match="Auto-inferred bounded_unit_interval"):
-        rc_min_fail, _, _ = _run_cli_inproc(
-            capsys,
-            [
-                *base_args,
-                "--data",
-                str(min_fail_csv),
-                "--minimize",
-                "--prompt-sha256",
-                "sha_prompt_abc",
-                "--output",
-                str(fail_cert_p),
-                "--fail-on-error",
-            ],
-        )
+    rc_min_fail, _, _ = _run_cli_inproc(
+        capsys,
+        [
+            *base_args,
+            "--data",
+            str(min_fail_csv),
+            "--minimize",
+            "--bounded-unit-interval",
+            "--prompt-sha256",
+            "sha_prompt_abc",
+            "--output",
+            str(fail_cert_p),
+            "--fail-on-error",
+        ],
+    )
     assert rc_min_fail == 2
     assert fail_cert_p.exists()
     fail_cert_obj = json.loads(fail_cert_p.read_text(encoding="utf-8"))
@@ -881,23 +879,23 @@ def test_cli_certify_bijection_null_version_minimize_and_verify_cert_hardening(
         min_pass_csv, index=False
     )
     pass_cert_p = tmp_path / "certs" / "pass_min.json"
-    with pytest.warns(UserWarning, match="Auto-inferred bounded_unit_interval"):
-        rc_min_pass, _, err_min_pass = _run_cli_inproc(
-            capsys,
-            [
-                *base_args,
-                "--data",
-                str(min_pass_csv),
-                "--minimize",
-                "--prompt-sha256",
-                "sha_prompt_abc",
-                "--epsilon",
-                "0.02",
-                "--output",
-                str(pass_cert_p),
-                "--fail-on-error",
-            ],
-        )
+    rc_min_pass, _, err_min_pass = _run_cli_inproc(
+        capsys,
+        [
+            *base_args,
+            "--data",
+            str(min_pass_csv),
+            "--minimize",
+            "--bounded-unit-interval",
+            "--prompt-sha256",
+            "sha_prompt_abc",
+            "--epsilon",
+            "0.02",
+            "--output",
+            str(pass_cert_p),
+            "--fail-on-error",
+        ],
+    )
     assert rc_min_pass == 0, err_min_pass
 
     verify_base = [
@@ -1137,6 +1135,8 @@ def test_cli_diagnose_jsonl_and_testset_coverage_branches(tmp_path, capsys):
             "score",
             "--tests",
             str(ts_dir),
+            "--overlap-policy",
+            "warn",
             "--token-costs",
             "clause_a=120,",
             "--sign-flip",
@@ -1190,6 +1190,8 @@ def test_cli_diagnose_jsonl_and_testset_coverage_branches(tmp_path, capsys):
             str(ts_dir),
             "--split",
             "all",
+            "--overlap-policy",
+            "warn",
             "--sign-flip",
             "0",
         ],

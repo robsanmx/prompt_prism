@@ -528,6 +528,7 @@ def test_planted_rule_end_to_end_acceptance():
         factor_cols=factors.ids,
         target_col="check_suite",
         equivalence_margin=0.03,
+        bounded_unit_interval=True,
         n_sign_flip=500,
         seed=42,
     )
@@ -544,6 +545,7 @@ def test_planted_rule_end_to_end_acceptance():
         results,
         test_set=test_set,
         coverage=cov_zero_e,
+        overlap_policy="warn",
         equivalence_margin=0.02,
         min_targeted_items=20,
         n_sign_flip=500,
@@ -560,12 +562,13 @@ def test_planted_rule_end_to_end_acceptance():
     audit_full = exp.diagnose(
         results,
         test_set=test_set,
+        overlap_policy="warn",
         equivalence_margin=0.02,
         min_targeted_items=20,
         n_sign_flip=500,
         seed=42,
     )
-    assert audit_full.schema_version == "2.1.0"
+    assert audit_full.schema_version == "3.0.0"
     assert audit_full.evidence_tier == "predicted (synthetic tests)"
     assert audit_full.baseline_only_full_set is True
     assert audit_full.test_set_sha256 == test_set.manifest.cases_sha256
@@ -594,6 +597,7 @@ def test_planted_rule_end_to_end_acceptance():
         results,
         test_set=test_set,
         coverage=cov_exact_e,
+        overlap_policy="warn",
         equivalence_margin=0.02,
         min_targeted_items=20,
         n_sign_flip=500,
@@ -620,6 +624,8 @@ def test_planted_rule_end_to_end_acceptance():
         factor_cols=factors.ids,
         target_col="check_suite",
         coverage_spec=cov_spec,
+        overlap_policy="warn",
+        bounded_unit_interval=True,
         equivalence_margin=0.02,
         min_targeted_items=20,
         n_sign_flip=0,
@@ -643,6 +649,7 @@ def test_planted_rule_end_to_end_acceptance():
         results_pen,
         test_set=test_set,
         coverage=cov_zero_e,
+        overlap_policy="warn",
         equivalence_margin=0.02,
         min_targeted_items=20,
         n_sign_flip=500,
@@ -657,6 +664,7 @@ def test_planted_rule_end_to_end_acceptance():
     audit_pen_covered = exp.diagnose(
         results_pen,
         test_set=test_set,
+        overlap_policy="warn",
         equivalence_margin=0.02,
         min_targeted_items=20,
         n_sign_flip=500,

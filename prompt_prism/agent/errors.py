@@ -2,17 +2,10 @@
 
 from __future__ import annotations
 
-from enum import IntEnum, StrEnum
+from enum import StrEnum
 from typing import Any
 
-
-class ExitCode(IntEnum):
-    OK = 0
-    GATE_FAIL = 2
-    SPLIT_OR_HOLDOUT_ERROR = 3
-    INTEGRITY_OR_DRIFT_ERROR = 4
-    BUDGET_OR_POWER_BLOCKED = 5
-    PROVIDER_OR_CACHE_ERROR = 6
+from ..core.exit_codes import ExitCode
 
 
 class ErrorCode(StrEnum):

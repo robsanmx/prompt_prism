@@ -21,13 +21,13 @@ if TYPE_CHECKING:
     from . import agent as agent
     from .agent.audit import AgentAudit
     from .analysis.diagnostics import (
-        PRUNING_VERDICTS,
         CalibratedAttributionAudit,
         CalibratedFactorDiagnostic,
         NoiseFloorSummary,
         run_calibrated_attribution_audit,
     )
     from .analysis.selection import evaluate_simultaneous_perturbation_certificate
+    from .core.exit_codes import ExitCode
     from .core.factors import Factor, FactorSet, FactorType, Level
     from .core.llm import CallableLLM, LLMClient, LLMResponse
     from .core.models import (
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         Trial,
     )
     from .core.schema import CoverageSpec
+    from .core.verdicts import PRUNING_VERDICTS, PruningVerdict, normalize_verdict
     from .design.aliasing import AliasStructure
     from .design.catalog import (
         CATALOG_DESIGNS,
@@ -90,6 +91,9 @@ __all__ = [
     "agent",
     "AgentAudit",
     # Core & Contracts
+    "ExitCode",
+    "PruningVerdict",
+    "normalize_verdict",
     "Factor",
     "Level",
     "FactorType",
@@ -167,6 +171,9 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     # Agent Audit Orchestrator
     "AgentAudit": (".agent.audit", "AgentAudit"),
     # Core & Contracts
+    "ExitCode": (".core.exit_codes", "ExitCode"),
+    "PruningVerdict": (".core.verdicts", "PruningVerdict"),
+    "normalize_verdict": (".core.verdicts", "normalize_verdict"),
     "Factor": (".core.factors", "Factor"),
     "Level": (".core.factors", "Level"),
     "FactorType": (".core.factors", "FactorType"),
@@ -239,7 +246,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
         "CalibratedFactorDiagnostic",
     ),
     "NoiseFloorSummary": (".analysis.diagnostics", "NoiseFloorSummary"),
-    "PRUNING_VERDICTS": (".analysis.diagnostics", "PRUNING_VERDICTS"),
+    "PRUNING_VERDICTS": (".core.verdicts", "PRUNING_VERDICTS"),
     "run_calibrated_attribution_audit": (
         ".analysis.diagnostics",
         "run_calibrated_attribution_audit",

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Collection, Dict, Iterable, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -20,10 +20,10 @@ def canonical_json_sha256(payload: Any) -> str:
 
 def validate_schema_version(
     found: str,
-    expected_major: int,
+    expected_major: int | Collection[int],
     artifact_name: str,
 ) -> Tuple[int, int, int]:
-    """Validate a semantic version string against an expected major version.
+    """Validate a semantic version string against one or more expected major versions.
 
     Allows backward- and forward-compatible minor/patch versions within
     ``expected_major`` and fails closed on malformed strings or mismatched major
@@ -34,16 +34,36 @@ def validate_schema_version(
 
     Raises:
         ValueError: If ``found`` is not a strict ``MAJOR.MINOR.PATCH`` string,
-            ``expected_major`` is invalid, or ``major != expected_major``.
+            ``expected_major`` is invalid, or ``major`` is not in ``expected_major``.
     """
-    if (
-        isinstance(expected_major, bool)
-        or not isinstance(expected_major, int)
-        or expected_major < 0
-    ):
+    allowed_majors: Tuple[int, ...]
+    if isinstance(expected_major, bool):
         raise ValueError(
             f"expected_major must be a non-negative integer, got {expected_major!r}."
         )
+    if isinstance(expected_major, int):
+        if expected_major < 0:
+            raise ValueError(
+                f"expected_major must be a non-negative integer, got {expected_major!r}."
+            )
+        allowed_majors = (expected_major,)
+    elif isinstance(expected_major, (str, bytes)) or not isinstance(
+        expected_major, Collection
+    ):
+        raise ValueError(
+            f"expected_major must be a non-negative integer or collection of integers, got {expected_major!r}."
+        )
+    else:
+        parsed_majors: List[int] = []
+        for item in expected_major:
+            if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+                raise ValueError(
+                    f"expected_major entries must be non-negative integers, got {expected_major!r}."
+                )
+            parsed_majors.append(item)
+        if not parsed_majors:
+            raise ValueError("expected_major collection cannot be empty.")
+        allowed_majors = tuple(sorted(set(parsed_majors)))
     if not isinstance(found, str):
         raise ValueError(
             f"Invalid {artifact_name} schema_version {found!r}: "
@@ -60,10 +80,15 @@ def validate_schema_version(
         int(match.group(2)),
         int(match.group(3)),
     )
-    if major != expected_major:
+    if major not in allowed_majors:
+        expected_desc = (
+            f"{allowed_majors[0]}.x.x"
+            if len(allowed_majors) == 1
+            else " or ".join(f"{m}.x.x" for m in allowed_majors)
+        )
         raise ValueError(
             f"Incompatible {artifact_name} schema_version {found!r}: "
-            f"expected major version {expected_major}.x.x, found {major}.x.x."
+            f"expected major version {expected_desc}, found {major}.x.x."
         )
     return (major, minor, patch)
 

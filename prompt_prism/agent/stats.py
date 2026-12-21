@@ -29,6 +29,7 @@ from ..core.models import (
     PromptStabilityCertificate,
 )
 from ..core.schema import canonical_json_sha256
+from ..core.verdicts import PruningVerdict, normalize_verdict
 from ..design.generators import FullFactorialGenerator
 from ..design.recommender import recommend_design
 from .errors import AgentHarnessError, ErrorCode
@@ -379,36 +380,40 @@ def _recompute_merged_verdict(
     t_hurts = t_sig and oriented_t is not None and oriented_t < 0.0
 
     if f_helps and t_hurts:
-        return "CONFLICT_REVIEW"
+        return PruningVerdict.CONFLICT_REVIEW.value
+    if f_helps and stab_verdict == "FRAGILE":
+        return PruningVerdict.CONFLICT_REVIEW.value
     if f_helps:
-        return "KEEP"
+        return PruningVerdict.KEEP.value
     if f_hurts and has_coverage and (n_t is None or n_t < min_targeted_items):
-        return "CONFLICT_REVIEW"
+        return PruningVerdict.CONFLICT_REVIEW.value
     if f_hurts and t_helps:
-        return "CONFLICT_REVIEW"
+        return PruningVerdict.CONFLICT_REVIEW.value
     if f_hurts and stab_verdict == "STABILIZING":
-        return "CONFLICT_REVIEW"
+        return PruningVerdict.CONFLICT_REVIEW.value
     if f_hurts and has_coverage and not t_hurts and (p_ni_t is None or p_ni_t >= alpha):
-        return "CONFLICT_REVIEW"
+        return PruningVerdict.CONFLICT_REVIEW.value
     if f_hurts:
-        return "REMOVE_HARMFUL"
+        return PruningVerdict.REMOVE_HARMFUL.value
     if has_coverage and (n_t is None or n_t == 0):
-        return "UNTESTED"
+        return PruningVerdict.UNTESTED.value
     if has_coverage and n_t is not None and n_t < min_targeted_items:
-        return "INCONCLUSIVE_NEED_MORE_ITEMS"
+        return PruningVerdict.INCONCLUSIVE.value
+    if t_helps and stab_verdict == "FRAGILE":
+        return PruningVerdict.CONFLICT_REVIEW.value
     if t_helps:
-        return "KEEP_TARGETED"
+        return PruningVerdict.KEEP_TARGETED.value
     if t_hurts and stab_verdict == "STABILIZING":
-        return "CONFLICT_REVIEW"
+        return PruningVerdict.CONFLICT_REVIEW.value
     if t_hurts:
-        return "REMOVE_HARMFUL"
+        return PruningVerdict.REMOVE_HARMFUL.value
     if stab_verdict == "STABILIZING":
-        return "KEEP"
+        return PruningVerdict.KEEP.value
     if diag.tost_p_value < alpha and (
         not has_coverage or (p_ni_t is not None and p_ni_t < alpha)
     ):
-        return "SAFE_TO_PRUNE"
-    return "INCONCLUSIVE_NEED_MORE_ITEMS"
+        return PruningVerdict.SAFE_TO_PRUNE.value
+    return PruningVerdict.INCONCLUSIVE.value
 
 
 def run_screening_attribution(
@@ -489,6 +494,8 @@ def run_screening_attribution(
         campaign.min_targeted_items is not None or campaign.targeted_margin is not None
     )
     use_coverage = bool((has_tag_metadata and has_any_targeted_hit) or explicit_cov_cfg)
+    has_explicit_slices = any(f.active_slices is not None for f in campaign.factors)
+    has_coverage_or_slice = bool(use_coverage or has_l1_l2 or has_explicit_slices)
     eff_min_targeted = (
         int(campaign.min_targeted_items)
         if campaign.min_targeted_items is not None
@@ -775,6 +782,7 @@ def run_screening_attribution(
     synth_levels: dict[str, int] = {}
     expected_delta = 0.0
     removed_se_sq = 0.0
+    uncovered_blocked_fids: list[str] = []
 
     for f in campaign.factors:
         d = diag_by_id[f.factor_id]
@@ -795,20 +803,18 @@ def run_screening_attribution(
         else:
             safety_critical = False
 
-        if safety_critical or d.pruning_verdict in (
-            "KEEP",
-            "KEEP_TARGETED",
-            "CONFLICT_REVIEW",
-        ):
+        raw_verdict = normalize_verdict(d.pruning_verdict)
+        if safety_critical:
             dec = FactorDecision.KEEP
-        elif d.pruning_verdict == "REMOVE_HARMFUL":
-            dec = FactorDecision.REMOVE_HARMFUL
-        elif d.pruning_verdict == "SAFE_TO_PRUNE":
-            dec = FactorDecision.SAFE_TO_PRUNE
-        elif d.pruning_verdict == "UNTESTED":
+        elif (
+            raw_verdict == FactorDecision.SAFE_TO_PRUNE
+            and not has_coverage_or_slice
+            and not campaign.allow_uncovered_pruning
+        ):
             dec = FactorDecision.UNTESTED
+            uncovered_blocked_fids.append(f.factor_id)
         else:
-            dec = FactorDecision.INSUFFICIENT_EVIDENCE
+            dec = raw_verdict
 
         decisions[f.factor_id] = dec
         remove = dec in (FactorDecision.REMOVE_HARMFUL, FactorDecision.SAFE_TO_PRUNE)
@@ -829,6 +835,19 @@ def run_screening_attribution(
             )
         )
 
+    result_warnings = list(audit.warnings)
+    if uncovered_blocked_fids:
+        uncovered_msg = (
+            f"Uncovered pruning blocked (allow_uncovered_pruning=False): routed "
+            f"{len(uncovered_blocked_fids)} SAFE_TO_PRUNE factor(s) "
+            f"{uncovered_blocked_fids} to UNTESTED because no target_tags/surface_tags "
+            f"coverage or active slice mapping matched. Add checkpoint surface_tags/"
+            f"target_tags coverage or opt in with --allow-uncovered-pruning "
+            f"(allow_uncovered_pruning=True)."
+        )
+        result_warnings.append(uncovered_msg)
+        audit.warnings.append(uncovered_msg)
+
     return ScreeningAttributionResult(
         audit=audit,
         factor_summaries=summaries,
@@ -839,7 +858,7 @@ def run_screening_attribution(
         noise_floor_rms=float(audit.noise_floor.rms_item_noise),
         n_sessions=int(audit.n_items),
         n_runs=int(audit.n_runs),
-        warnings=list(audit.warnings),
+        warnings=result_warnings,
     )
 
 

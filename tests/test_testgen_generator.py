@@ -575,7 +575,10 @@ def test_generator_full_pipeline_blind_tagging_and_e2e_diagnose():
     )
     exp.run(ts, client=sut_client, max_workers=2)
     audit = exp.diagnose(
-        min_targeted_items=20, equivalence_margin=0.15, n_sign_flip=100
+        overlap_policy="warn",
+        min_targeted_items=20,
+        equivalence_margin=0.15,
+        n_sign_flip=100,
     )
     by_f = {f.factor_id: f for f in audit.factors}
     assert by_f["A"].pruning_verdict == "SAFE_TO_PRUNE"

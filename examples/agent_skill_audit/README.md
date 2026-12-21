@@ -26,7 +26,7 @@ prompt-prism agent demo --out-dir /tmp/prism_demo
 prompt-prism agent init --repo /tmp/prism_demo --artifacts SKILL.md \
   --screen /tmp/prism_demo/screen.jsonl \
   --holdout /tmp/prism_demo/holdout.jsonl \
-  --equivalence-margin 0.10 \
+  --equivalence-margin 0.10 --allow-uncovered-pruning \
   --out /tmp/prism_demo/audit/campaign.yaml
 
 # 3. Preview DoE matrix, attainable tier, and pre-flight cost bounds

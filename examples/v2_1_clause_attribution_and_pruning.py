@@ -882,7 +882,7 @@ def main(output_dir: Optional[str] = None) -> Dict[str, Any]:
         )
 
         # 4. Run calibrated coverage-aware attribution & TOST pruning audit
-        audit = exp.diagnose(equivalence_margin=0.05)
+        audit = exp.diagnose(equivalence_margin=0.05, overlap_policy="warn")
         print("\n" + audit.to_markdown())
         print("\n" + generate_ascii_pareto(audit))
 
@@ -940,6 +940,7 @@ def main(output_dir: Optional[str] = None) -> Dict[str, Any]:
             alpha=0.05,
             n_bootstrap=500,
             seed=42,
+            bounded_unit_interval=True,
         )
 
         cert_path = work_dir / "stability_certificate.json"

@@ -384,7 +384,7 @@ class OperatingEnvelopeSpec(BaseModel):
     dataset_partition_hash: str
     parser_hash: str
     perturbation_env_ids: List[str] = Field(default_factory=list)
-    algorithm_version: str = "promptprism_cert_v2.2.1"
+    algorithm_version: str = "promptprism_cert_v3.0.0"
     maximize: bool = True
     prompt_sha256: Optional[str] = None
     decoding_config: Dict[str, Any] = Field(

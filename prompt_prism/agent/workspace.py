@@ -598,6 +598,7 @@ def auto_slice_campaign(
     model_id: str = "gemini/gemini-2.5-flash",
     extra_lock_patterns: Sequence[str] | None = None,
     mcp_granularity: Literal["tool", "tail", "sentence"] = "tail",
+    allow_uncovered_pruning: bool = False,
 ) -> CampaignSpecV1:
     """Auto-slice Markdown, YAML frontmatter, and MCP tool JSON into a ``CampaignSpecV1``."""
     if not artifact_paths:
@@ -650,6 +651,7 @@ def auto_slice_campaign(
         factors=factors,
         immutable_spans=locks,
         model_id=model_id,
+        allow_uncovered_pruning=allow_uncovered_pruning,
     )
 
 

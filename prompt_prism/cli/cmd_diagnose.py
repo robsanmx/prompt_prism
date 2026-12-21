@@ -141,6 +141,18 @@ def register_subcommands(subparsers: Any) -> None:
         help="Clean reference environment label when --env-col is set (default: ref)",
     )
     diag_parser.add_argument(
+        "--overlap-policy",
+        type=str,
+        choices=("error", "exclude_targeted", "warn"),
+        default="error",
+        help="Policy for F/T sample overlap when coverage tags are present: error, exclude_targeted, or warn (default: error)",
+    )
+    diag_parser.add_argument(
+        "--bounded-unit-interval",
+        action="store_true",
+        help="Declare target scores are bounded in [0, 1] for exact deterministic Gaffke TOST/NI bounds (default: False, fail-closed)",
+    )
+    diag_parser.add_argument(
         "--output-report",
         "-o",
         type=str,
@@ -286,6 +298,8 @@ def handle_diagnose(args: argparse.Namespace) -> None:
             model_id=args.model_id,
             env_col=args.env_col,
             ref_env=args.ref_env,
+            overlap_policy=getattr(args, "overlap_policy", "error"),
+            bounded_unit_interval=bool(getattr(args, "bounded_unit_interval", False)),
         )
     except (ValueError, TypeError) as exc:
         exit_error(str(exc))

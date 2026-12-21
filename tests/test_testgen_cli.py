@@ -751,7 +751,7 @@ def test_cli_diagnose_with_tests_coverage_gate_and_guards(
 
     audit_obj = json.loads(out_json.read_text(encoding="utf-8"))
     md_text = out_md.read_text(encoding="utf-8")
-    assert audit_obj["schema_version"] == "2.1.0"
+    assert audit_obj["schema_version"] == "3.0.0"
     assert audit_obj["evidence_tier"] == "predicted (synthetic tests)"
     assert audit_obj["baseline_only_full_set"] is True
     assert audit_obj["test_set_sha256"] == ts.manifest.cases_sha256

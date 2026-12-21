@@ -417,6 +417,7 @@ def test_diagnose_factor_names_demo_tokens_latency_res3_and_coverage_spec():
     )
     audit = exp.diagnose(
         coverage_spec=cov_spec,
+        overlap_policy="warn",
         min_targeted_items=5,
         n_sign_flip=50,
     )

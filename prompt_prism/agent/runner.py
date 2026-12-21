@@ -612,7 +612,7 @@ def _estimate_from_specs(
     est_low = (est_in * in_rate + uncached * min(max_out, 64) * out_rate) / 1_000_000.0
     est_mid = (est_in * in_rate + out_mid * out_rate) / 1_000_000.0
     est_high = (est_in * in_rate + uncached * max_out * out_rate) / 1_000_000.0
-    budget_bound = getattr(campaign, "budget_bound", "mid")
+    budget_bound = getattr(campaign, "budget_bound", "high")
     gated_usd = est_high if budget_bound == "high" else est_mid
     within_budget = (
         gated_usd <= effective_budget

@@ -82,7 +82,16 @@ def test_agent_package_all_lazy_exports_and_type_checking_parity():
         lazy_set == tc_names
     ), f"agent TYPE_CHECKING drift: extra={tc_names - lazy_set}, missing={lazy_set - tc_names}"
 
-    # Verify key v2.3.0 public symbols are exported and resolvable
+    # Verify key v2.3.0 / v3.0.0 public symbols are exported and resolvable
+    import prompt_prism.core as core_pkg
+
+    assert prompt_prism.ExitCode is core_pkg.ExitCode
+    assert agent_pkg.ExitCode is core_pkg.ExitCode
+    assert prompt_prism.PruningVerdict is core_pkg.PruningVerdict
+    assert agent_pkg.FactorDecision is core_pkg.PruningVerdict
+    assert prompt_prism.PRUNING_VERDICTS is core_pkg.PRUNING_VERDICTS
+    assert prompt_prism.normalize_verdict is core_pkg.normalize_verdict
+
     expected_v230_symbols = {
         "SpendTracker",
         "make_default_payload_builder",

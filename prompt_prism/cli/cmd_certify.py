@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     import pandas as pd
 
 # Matches OperatingEnvelopeSpec.algorithm_version and CERTIFICATION_ALGORITHM_VERSION
-DEFAULT_ALGORITHM_VERSION: str = "promptprism_cert_v2.2.1"
+DEFAULT_ALGORITHM_VERSION: str = "promptprism_cert_v3.0.0"
 DEFAULT_BOOTSTRAP_SEED: int = 20261118
 
 
@@ -161,6 +161,11 @@ def register_subcommands(subparsers: Any) -> None:
         type=int,
         default=DEFAULT_BOOTSTRAP_SEED,
         help=f"Bootstrap RNG seed (default: {DEFAULT_BOOTSTRAP_SEED})",
+    )
+    cert_parser.add_argument(
+        "--bounded-unit-interval",
+        action="store_true",
+        help="Declare target scores are bounded in [0, 1] for exact deterministic Bonferroni-Gaffke bounds (default: False, fail-closed)",
     )
     cert_parser.add_argument(
         "--output",
@@ -444,6 +449,7 @@ def handle_certify(args: argparse.Namespace) -> None:
             n_bootstrap=args.bootstrap,
             seed=args.seed,
             observed_model_versions_by_env=obs_versions or None,
+            bounded_unit_interval=bool(getattr(args, "bounded_unit_interval", False)),
         )
     except (ValueError, ValidationError) as exc:
         exit_error(str(exc))

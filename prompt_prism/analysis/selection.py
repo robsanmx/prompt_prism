@@ -27,7 +27,7 @@ from ._bounded_bounds import (
     gaffke_ratio_ucb,
 )
 
-CERTIFICATION_ALGORITHM_VERSION: str = "promptprism_cert_v2.2.1"
+CERTIFICATION_ALGORITHM_VERSION: str = "promptprism_cert_v3.0.0"
 
 
 def evaluate_simultaneous_perturbation_certificate(
@@ -43,7 +43,7 @@ def evaluate_simultaneous_perturbation_certificate(
     seed: int = 20261118,
     observed_model_versions_by_env: Optional[Mapping[str, str]] = None,
     min_paired_groups: int = 20,
-    bounded_unit_interval: Optional[bool] = None,
+    bounded_unit_interval: Optional[bool] = False,
 ) -> PromptStabilityCertificate:
     """Compute a fail-closed `PromptStabilityCertificate` across registered perturbation environments.
 
@@ -67,9 +67,10 @@ def evaluate_simultaneous_perturbation_certificate(
         min_paired_groups: Minimum number of independent paired groups/items required to issue
             a certificate (default 20, hard floor >= 5).
         bounded_unit_interval: Optional override indicating whether scores are bounded in `[0, 1]`
-            (auto-detected from the observed score range when `None`). Bounded `[0, 1]` scores use
-            exact deterministic Bonferroni-Gaffke bounded-mean upper bounds (reducing to exact
-            Clopper-Pearson on binary flips); unbounded metrics use regularized studentized
+            (defaults to fail-closed `False` in v3.0+; pass `True` explicitly for `[0, 1]` metrics,
+            or `None` to auto-detect from the observed score range with a warning). Bounded `[0, 1]`
+            scores use exact deterministic Bonferroni-Gaffke bounded-mean upper bounds (reducing to
+            exact Clopper-Pearson on binary flips); unbounded metrics use regularized studentized
             cluster bootstrap-t with Kish residual ESS fallback and fail closed to
             `INVALID/OUT_OF_ENVELOPE` under zero variance.
     """

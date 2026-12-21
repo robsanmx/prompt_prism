@@ -309,8 +309,23 @@ def test_screening_attribution_helpful_never_pruned_and_default_real_scorers():
                 ]
             cells.append(_make_cell(arm.arm_id, cp, lv, tool_calls=tcs))
 
-    attr = run_screening_attribution(
+    # Fail-closed default (allow_uncovered_pruning=False): uncovered campaign emits 0 SAFE_TO_PRUNE!
+    assert camp.allow_uncovered_pruning is False
+    attr_uncovered = run_screening_attribution(
         camp, cells, cps, cell_scorer=None, n_sign_flip=200
+    )
+    assert attr_uncovered.factor_decisions["bloat_rule"] == FactorDecision.UNTESTED
+    assert attr_uncovered.synthesized_levels["bloat_rule"] == 1
+    assert all(
+        d != FactorDecision.SAFE_TO_PRUNE
+        for d in attr_uncovered.factor_decisions.values()
+    )
+    assert any("allow_uncovered_pruning" in w for w in attr_uncovered.warnings)
+
+    # Opt-in allow_uncovered_pruning=True unlocks SAFE_TO_PRUNE on uncovered campaigns
+    camp_optin = camp.model_copy(update={"allow_uncovered_pruning": True})
+    attr = run_screening_attribution(
+        camp_optin, cells, cps, cell_scorer=None, n_sign_flip=200
     )
     # Helpful clause MUST be KEEP (never SAFE_TO_PRUNE)
     assert attr.factor_decisions["helpful_rule"] == FactorDecision.KEEP
@@ -328,19 +343,16 @@ def test_screening_attribution_helpful_never_pruned_and_default_real_scorers():
     assert by_id["bloat_rule"].token_delta == -80
     assert by_id["helpful_rule"].token_delta == 0
 
-    # Underpowered N=12 at margin=0.05 conservatively keeps bloat as INSUFFICIENT_EVIDENCE
+    # Underpowered N=12 at margin=0.05 conservatively keeps bloat as INCONCLUSIVE
     small_cps = cps[:12]
     small_ids = {c.checkpoint_id for c in small_cps}
     attr_small = run_screening_attribution(
-        camp,
+        camp_optin,
         [c for c in cells if c.checkpoint_id in small_ids],
         small_cps,
         n_sign_flip=50,
     )
-    assert (
-        attr_small.factor_decisions["bloat_rule"]
-        == FactorDecision.INSUFFICIENT_EVIDENCE
-    )
+    assert attr_small.factor_decisions["bloat_rule"] == FactorDecision.INCONCLUSIVE
     assert attr_small.synthesized_levels["bloat_rule"] == 1
 
 
@@ -1669,9 +1681,7 @@ def test_l1_l2_slice_scoping_coverage_gating_untested_and_mcp_coverage():
     )
     mcp_by_id = {f.factor_id: f for f in mcp_attr.factor_summaries}
     assert mcp_by_id["f_dir_tree_prose"].n_targeted == 2
-    assert (
-        mcp_by_id["f_dir_tree_prose"].decision == FactorDecision.INSUFFICIENT_EVIDENCE
-    )
+    assert mcp_by_id["f_dir_tree_prose"].decision == FactorDecision.INCONCLUSIVE
     assert mcp_attr.synthesized_levels["f_dir_tree_prose"] == 1
     # f_read_file_prose has 30 >= 29 targeted sessions with 0 effect -> SAFE_TO_PRUNE!
     assert mcp_by_id["f_read_file_prose"].n_targeted == 30

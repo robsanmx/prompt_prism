@@ -14,7 +14,7 @@ prospective Real-v4 study:
   `[0, 1]` scores (reducing to Clopper-Pearson on binary flips) and Student/Welch `t`-tests
   with fail-closed zero-variance conservatism on unbounded metrics — so factors are marked
   `SAFE_TO_PRUNE` only when statistically negligible, separating true bloat from underpowered
-  `INCONCLUSIVE_NEED_MORE_ITEMS` factors.
+  `INCONCLUSIVE` factors.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from typing import (
     Any,
     Collection,
     Dict,
+    FrozenSet,
     List,
     Literal,
     Mapping,
@@ -33,26 +34,22 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    Union,
 )
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from scipy import stats
 
 from ..core.schema import CoverageSpec, validate_schema_version
+from ..core.verdicts import PRUNING_VERDICTS as _PRUNING_VERDICTS
+from ..core.verdicts import PruningVerdict as PruningVerdict
+from ..core.verdicts import normalize_verdict as normalize_verdict
 from ..design.aliasing import AliasStructure
 from ._bounded_bounds import gaffke_p_upper, gaffke_ucb, min_bounded_items_for_margin
 
-PRUNING_VERDICTS: Tuple[str, ...] = (
-    "KEEP",
-    "KEEP_TARGETED",
-    "REMOVE_HARMFUL",
-    "CONFLICT_REVIEW",
-    "UNTESTED",
-    "SAFE_TO_PRUNE",
-    "INCONCLUSIVE_NEED_MORE_ITEMS",
-)
+PRUNING_VERDICTS: FrozenSet[str] = _PRUNING_VERDICTS
 
 VALID_COVERAGE_SOURCES: Tuple[str, ...] = (
     "synthetic",
@@ -81,7 +78,7 @@ class CalibratedFactorDiagnostic(BaseModel):
     ci95_low: float
     ci95_high: float
     tost_p_value: float
-    pruning_verdict: str  # KEEP | KEEP_TARGETED | REMOVE_HARMFUL | CONFLICT_REVIEW | UNTESTED | SAFE_TO_PRUNE | INCONCLUSIVE_NEED_MORE_ITEMS
+    pruning_verdict: str  # KEEP | KEEP_TARGETED | REMOVE_HARMFUL | CONFLICT_REVIEW | UNTESTED | SAFE_TO_PRUNE | INCONCLUSIVE
     token_cost: Optional[int] = None
     n_targeted: Optional[int] = None
     delta_targeted: Optional[float] = None
@@ -102,6 +99,11 @@ class CalibratedFactorDiagnostic(BaseModel):
     stability_verdict: Optional[str] = None  # STABILIZING | FRAGILE | NEUTRAL | None
     aliased_2fi: Optional[List[str]] = None
 
+    @field_validator("pruning_verdict", mode="before")
+    @classmethod
+    def _normalize_pruning_verdict(cls, value: Any) -> str:
+        return normalize_verdict(value).value
+
 
 class NoiseFloorSummary(BaseModel):
     """Decomposition of observed main-effect RMS into item-sampling noise vs. repeatable signal."""
@@ -117,7 +119,7 @@ class NoiseFloorSummary(BaseModel):
 class CalibratedAttributionAudit(BaseModel):
     """Complete PromptPrism calibrated attribution and token-pruning audit report."""
 
-    schema_version: str = "2.1.0"
+    schema_version: str = "3.0.0"
     target_metric: str
     maximize: bool = True
     alpha: float = 0.05
@@ -147,6 +149,12 @@ class CalibratedAttributionAudit(BaseModel):
     joint_pruning_upper_bound: Optional[float] = None
     recommended_prune_factors: List[str] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
+
+    @field_validator("schema_version")
+    @classmethod
+    def _validate_schema_version(cls, value: str) -> str:
+        validate_schema_version(value, (2, 3), "CalibratedAttributionAudit")
+        return value
 
     def to_markdown(self) -> str:
         direction = "maximize" if self.maximize else "minimize"
@@ -629,16 +637,16 @@ def run_calibrated_attribution_audit(
     env_col: Optional[str] = None,
     ref_env: str = "ref",
     factor_name_map: Optional[Mapping[str, str]] = None,
-    bounded_unit_interval: Optional[bool] = None,
+    bounded_unit_interval: Optional[bool] = False,
     split: Optional[str] = None,
     tost_method: Literal["auto", "gaffke", "student_t"] = "auto",
-    overlap_policy: Literal["warn", "exclude_targeted", "error"] = "warn",
+    overlap_policy: Literal["warn", "exclude_targeted", "error"] = "error",
     alias_structure: Optional[AliasStructure] = None,
     design_resolution: Optional[int] = None,
-    strict_orthogonality: bool = False,
+    strict_orthogonality: bool = True,
     require_sign_flip_small_n: bool = True,
     small_n_threshold: int = 100,
-    max_cumulative_pruning_loss: Optional[float] = None,
+    max_cumulative_pruning_loss: Optional[Union[float, Literal["auto"]]] = "auto",
 ) -> CalibratedAttributionAudit:
     """Run PromptPrism calibrated item-clustered attribution, noise-floor, TOST pruning, and coverage-gate audit."""
     if not factor_cols:
@@ -667,13 +675,24 @@ def run_calibrated_attribution_audit(
         raise ValueError(f"small_n_threshold must be >= 1, got {small_n_threshold}")
     if design_resolution is not None and design_resolution < 1:
         raise ValueError(f"design_resolution must be >= 1, got {design_resolution}")
-    if max_cumulative_pruning_loss is not None and (
-        not math.isfinite(max_cumulative_pruning_loss)
-        or max_cumulative_pruning_loss <= 0.0
+    eff_max_cumulative_loss: Optional[float]
+    if max_cumulative_pruning_loss is None:
+        eff_max_cumulative_loss = None
+    elif max_cumulative_pruning_loss == "auto":
+        eff_max_cumulative_loss = float(equivalence_margin)
+    elif isinstance(max_cumulative_pruning_loss, bool) or not isinstance(
+        max_cumulative_pruning_loss, (int, float)
     ):
         raise ValueError(
-            f"max_cumulative_pruning_loss must be a finite float > 0, got {max_cumulative_pruning_loss}"
+            "max_cumulative_pruning_loss must be None, 'auto', or a finite float > 0, "
+            f"got {max_cumulative_pruning_loss!r}"
         )
+    else:
+        eff_max_cumulative_loss = float(max_cumulative_pruning_loss)
+        if not math.isfinite(eff_max_cumulative_loss) or eff_max_cumulative_loss <= 0.0:
+            raise ValueError(
+                f"max_cumulative_pruning_loss must be a finite float > 0, got {max_cumulative_pruning_loss}"
+            )
 
     factor_cols_str = [str(c) for c in factor_cols]
     factor_col_set = set(factor_cols_str)
@@ -1681,21 +1700,26 @@ def run_calibrated_attribution_audit(
         t_helps = t_sig and oriented_t is not None and oriented_t > 0.0
         t_hurts = t_sig and oriented_t is not None and oriented_t < 0.0
 
-        # Coverage- and stability-aware verdict truth table (reduces identically to 4 verdicts when coverage=None)
+        # Coverage- and stability-aware verdict truth table (unified 7-verdict taxonomy)
         if f_helps and t_hurts:
-            verdict = "CONFLICT_REVIEW"
+            verdict = PruningVerdict.CONFLICT_REVIEW.value
+        elif f_helps and stab_verdict == "FRAGILE":
+            verdict = PruningVerdict.CONFLICT_REVIEW.value
+            warnings_list.append(
+                f"Factor {fid!r} helps clean accuracy but significantly increases perturbation drops; routed to CONFLICT_REVIEW."
+            )
         elif f_helps:
-            verdict = "KEEP"
+            verdict = PruningVerdict.KEEP.value
         elif f_hurts and has_coverage and (n_t is None or n_t < min_targeted_items):
-            verdict = "CONFLICT_REVIEW"
+            verdict = PruningVerdict.CONFLICT_REVIEW.value
             warnings_list.append(
                 f"Factor {fid!r} hurts primary metric but has insufficient targeted coverage "
                 f"(n_targeted={n_t or 0} < {min_targeted_items}); routed to CONFLICT_REVIEW instead of REMOVE_HARMFUL."
             )
         elif f_hurts and t_helps:
-            verdict = "CONFLICT_REVIEW"
+            verdict = PruningVerdict.CONFLICT_REVIEW.value
         elif f_hurts and stab_verdict == "STABILIZING":
-            verdict = "CONFLICT_REVIEW"
+            verdict = PruningVerdict.CONFLICT_REVIEW.value
             warnings_list.append(
                 f"Factor {fid!r} hurts clean accuracy but significantly stabilizes perturbation drops; routed to CONFLICT_REVIEW."
             )
@@ -1705,7 +1729,7 @@ def run_calibrated_attribution_audit(
             and not t_hurts
             and (p_ni_t is None or p_ni_t >= alpha)
         ):
-            verdict = "CONFLICT_REVIEW"
+            verdict = PruningVerdict.CONFLICT_REVIEW.value
             p_ni_str = f"{p_ni_t:.4g}" if p_ni_t is not None else "None"
             warnings_list.append(
                 f"Factor {fid!r} hurts primary metric but targeted non-inferiority did not pass "
@@ -1713,28 +1737,33 @@ def run_calibrated_attribution_audit(
                 f"{eff_targeted_margin:.4f}, routed to CONFLICT_REVIEW instead of REMOVE_HARMFUL."
             )
         elif f_hurts:
-            verdict = "REMOVE_HARMFUL"
+            verdict = PruningVerdict.REMOVE_HARMFUL.value
         elif has_coverage and (n_t is None or n_t == 0):
-            verdict = "UNTESTED"
+            verdict = PruningVerdict.UNTESTED.value
         elif has_coverage and n_t is not None and n_t < min_targeted_items:
-            verdict = "INCONCLUSIVE_NEED_MORE_ITEMS"
+            verdict = PruningVerdict.INCONCLUSIVE.value
+        elif t_helps and stab_verdict == "FRAGILE":
+            verdict = PruningVerdict.CONFLICT_REVIEW.value
+            warnings_list.append(
+                f"Factor {fid!r} helps targeted items but significantly increases perturbation drops; routed to CONFLICT_REVIEW."
+            )
         elif t_helps:
-            verdict = "KEEP_TARGETED"
+            verdict = PruningVerdict.KEEP_TARGETED.value
         elif t_hurts and stab_verdict == "STABILIZING":
-            verdict = "CONFLICT_REVIEW"
+            verdict = PruningVerdict.CONFLICT_REVIEW.value
             warnings_list.append(
                 f"Factor {fid!r} hurts targeted items but significantly stabilizes perturbation drops; routed to CONFLICT_REVIEW."
             )
         elif t_hurts:
-            verdict = "REMOVE_HARMFUL"
+            verdict = PruningVerdict.REMOVE_HARMFUL.value
         elif stab_verdict == "STABILIZING":
-            verdict = "KEEP"
+            verdict = PruningVerdict.KEEP.value
         elif row["tost_p_value"] < alpha and (
             not has_coverage or (p_ni_t is not None and p_ni_t < alpha)
         ):
-            verdict = "SAFE_TO_PRUNE"
+            verdict = PruningVerdict.SAFE_TO_PRUNE.value
         else:
-            verdict = "INCONCLUSIVE_NEED_MORE_ITEMS"
+            verdict = PruningVerdict.INCONCLUSIVE.value
 
         if stab_verdict == "FRAGILE":
             warnings_list.append(
@@ -1849,7 +1878,7 @@ def run_calibrated_attribution_audit(
     recommended_prune_factors: List[str] = []
     joint_pruning_upper_bound: Optional[float] = None
     if safe_diags:
-        if max_cumulative_pruning_loss is None:
+        if eff_max_cumulative_loss is None:
             recommended_prune_factors = [d.factor_id for d in safe_diags]
             joint_pruning_upper_bound, _ = _joint_pruning_ucb_and_p(
                 recommended_prune_factors
@@ -1879,7 +1908,7 @@ def run_calibrated_attribution_audit(
             for fid in ordered_safe_fids:
                 trial_subset = recommended_prune_factors + [fid]
                 _trial_ucb, trial_p = _joint_pruning_ucb_and_p(
-                    trial_subset, threshold=max_cumulative_pruning_loss
+                    trial_subset, threshold=eff_max_cumulative_loss
                 )
                 if trial_p is not None and trial_p < alpha:
                     recommended_prune_factors.append(fid)
@@ -1900,7 +1929,7 @@ def run_calibrated_attribution_audit(
                 full_ucb, _ = _joint_pruning_ucb_and_p(ordered_safe_fids)
                 warnings_list.append(
                     f"Cumulative pruning budget (max_cumulative_pruning_loss="
-                    f"{max_cumulative_pruning_loss:.4f}) held back {len(held_back)} "
+                    f"{eff_max_cumulative_loss:.4f}) held back {len(held_back)} "
                     f"individually SAFE_TO_PRUNE factor(s): {held_back} "
                     f"(unconstrained joint UCB={full_ucb:.4f}, selected="
                     f"{recommended_prune_factors}, joint_pruning_upper_bound="

@@ -195,7 +195,7 @@ def _sample_verdict(**overrides) -> VerdictV1:
             "f_keep": FactorDecision.KEEP,
             "f_harm": FactorDecision.REMOVE_HARMFUL,
             "f_prune": FactorDecision.SAFE_TO_PRUNE,
-            "f_unclear": FactorDecision.INSUFFICIENT_EVIDENCE,
+            "f_unclear": FactorDecision.INCONCLUSIVE,
         },
         "selected_levels": {"f_keep": 1, "f_harm": 0, "f_prune": 0, "f_unclear": 1},
         "quality_delta": 0.06,
@@ -299,7 +299,18 @@ def test_schema_version_accepts_major_1(good_version: str):
     assert _sample_verdict(schema_version=good_version).schema_version == good_version
 
 
-@pytest.mark.parametrize("bad_version", ["1.0", "2.0.0", "0.9.0", "v1.0.0", "", "bad"])
+@pytest.mark.parametrize("v2_or_v3", ["2.0.0", "2.3.0", "3.0.0", "3.1.0"])
+def test_schema_version_reader_shim_accepts_v2_and_v3_on_campaign_summary_verdict(
+    v2_or_v3: str,
+):
+    assert _sample_campaign(schema_version=v2_or_v3).schema_version == v2_or_v3
+    assert _sample_summary(schema_version=v2_or_v3).schema_version == v2_or_v3
+    assert _sample_verdict(schema_version=v2_or_v3).schema_version == v2_or_v3
+    with pytest.raises(ValidationError):
+        _sample_checkpoint(schema_version=v2_or_v3)
+
+
+@pytest.mark.parametrize("bad_version", ["1.0", "4.0.0", "0.9.0", "v1.0.0", "", "bad"])
 def test_schema_version_rejects_malformed_or_incompatible(bad_version: str):
     for builder in (
         _sample_campaign,
@@ -342,17 +353,21 @@ def test_canonical_hash_parity_with_core_and_operating_envelope():
     assert policy.policy_sha256() == canonical_json_sha256(
         policy.model_dump(mode="json")
     )
-    # CampaignSpecV1.spec_sha256() omits default v2.3 additive fields for v2.2 parity,
-    # and cryptographically binds any non-default v2.3 configuration.
+    # CampaignSpecV1.spec_sha256() omits default v2.3/v3.0 additive fields for v2.2 parity,
+    # and cryptographically binds any non-default configuration.
+    assert campaign.budget_bound == "high"
+    assert campaign.allow_uncovered_pruning is False
     camp_v22_payload = campaign.model_dump(mode="json")
     camp_v22_payload.pop("budget_bound", None)
+    camp_v22_payload.pop("allow_uncovered_pruning", None)
     camp_v22_payload.pop("min_targeted_items", None)
     camp_v22_payload.pop("targeted_margin", None)
     for f_dict in camp_v22_payload["factors"]:
         f_dict.pop("active_slices", None)
     assert campaign.spec_sha256() == canonical_json_sha256(camp_v22_payload)
-    campaign_v23 = _sample_campaign(
-        budget_bound="high",
+    campaign_v3 = _sample_campaign(
+        budget_bound="mid",
+        allow_uncovered_pruning=True,
         min_targeted_items=40,
         targeted_margin=0.08,
         factors=[
@@ -366,10 +381,10 @@ def test_canonical_hash_parity_with_core_and_operating_envelope():
             )
         ],
     )
-    assert campaign_v23.spec_sha256() == canonical_json_sha256(
-        campaign_v23.model_dump(mode="json")
+    assert campaign_v3.spec_sha256() == canonical_json_sha256(
+        campaign_v3.model_dump(mode="json")
     )
-    assert campaign_v23.spec_sha256() != campaign.spec_sha256()
+    assert campaign_v3.spec_sha256() != campaign.spec_sha256()
     assert campaign.decoding_sha256() == canonical_json_sha256(
         {"temperature": 0.0, "max_tokens": 512}
     )
@@ -776,7 +791,7 @@ def test_round_summary_bounded_serialization_and_truncation():
     # Original object not mutated in place
     assert len(bloated.diagnostics) == orig_diag_len
     # Core structured fields & digests preserved
-    assert parsed["schema_version"] == "1.0.0"
+    assert parsed["schema_version"] == "3.0.0"
     assert parsed["campaign_id"] == bloated.campaign_id
     assert parsed["round_id"] == bloated.round_id
     assert parsed["spec_sha256"] == bloated.spec_sha256
@@ -786,7 +801,7 @@ def test_round_summary_bounded_serialization_and_truncation():
     worst_factors = [
         FactorSummary(
             factor_id=f"f_insuff_{i:03d}",
-            decision=FactorDecision.INSUFFICIENT_EVIDENCE,
+            decision=FactorDecision.INCONCLUSIVE,
             effect_delta=0.001,
         )
         for i in range(45)
@@ -935,7 +950,7 @@ def test_untested_decision_compact_rank_and_v22_historical_verdict_compatibility
     factors = [
         FactorSummary(
             factor_id=f"f_insuff_{i:02d}",
-            decision=FactorDecision.INSUFFICIENT_EVIDENCE,
+            decision=FactorDecision.INCONCLUSIVE,
             effect_delta=0.001,
         )
         for i in range(40)

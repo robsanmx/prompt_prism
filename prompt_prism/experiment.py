@@ -34,6 +34,7 @@ from .core.models import (
     ExperimentResults,
 )
 from .core.schema import CoverageSpec
+from .core.verdicts import normalize_verdict
 from .design.generators import (
     FractionalFactorialGenerator,
     FullFactorialGenerator,
@@ -452,9 +453,9 @@ class Experiment:
         ref_env: str = "ref",
         bounded_unit_interval: Optional[bool] = None,
         tost_method: Literal["auto", "gaffke", "student_t"] = "auto",
-        overlap_policy: Literal["warn", "exclude_targeted", "error"] = "warn",
-        strict_orthogonality: bool = False,
-        max_cumulative_pruning_loss: Optional[float] = None,
+        overlap_policy: Literal["warn", "exclude_targeted", "error"] = "error",
+        strict_orthogonality: bool = True,
+        max_cumulative_pruning_loss: Optional[Union[float, Literal["auto"]]] = "auto",
         require_sign_flip_small_n: bool = True,
         small_n_threshold: int = 100,
     ) -> CalibratedAttributionAudit:
@@ -617,14 +618,18 @@ class Experiment:
             model_id if model_id is not None else exp_res.metadata.get("model_id")
         )
 
-        eff_bounded: Optional[bool] = bounded_unit_interval
-        if eff_bounded is None:
+        eff_bounded: bool
+        if bounded_unit_interval is not None:
+            eff_bounded = bool(bounded_unit_interval)
+        else:
+            metric_bounded: Optional[bool] = None
             for m in self.evaluator.metrics:
                 if m.name == metric_name:
-                    eff_bounded = getattr(m, "bounded_unit_interval", None)
+                    metric_bounded = getattr(m, "bounded_unit_interval", None)
                     break
-            if eff_bounded is None and metric_name == "latency_ms":
-                eff_bounded = False
+            if metric_bounded is None and metric_name == "latency_ms":
+                metric_bounded = False
+            eff_bounded = bool(metric_bounded) if metric_bounded is not None else False
 
         from .design.aliasing import AliasStructure
 
@@ -905,7 +910,7 @@ class Experiment:
             (``CONFLICT_REVIEW`` is retained conservatively for manual review).
           - ``REMOVE_HARMFUL``: pruned to Level ``0`` when ``prune_harmful=True``, else ``1``.
           - ``SAFE_TO_PRUNE``: pruned to Level ``0`` when ``prune_safe=True``, else ``1``.
-          - ``UNTESTED``, ``INCONCLUSIVE_NEED_MORE_ITEMS`` (and factors absent from ``audit``):
+          - ``UNTESTED``, ``INCONCLUSIVE`` (and factors absent from ``audit``):
             kept at Level ``1`` when ``keep_inconclusive=True`` (conservative default), else ``0``.
         """
         eff_audit = audit if audit is not None else self.last_audit
@@ -920,9 +925,10 @@ class Experiment:
 
         chosen_levels: Dict[str, int] = {}
         for factor in self.factors:
-            verdict = verdict_by_key.get(
+            raw_verdict = verdict_by_key.get(
                 factor.id, verdict_by_key.get(factor.name, "UNTESTED")
             )
+            verdict = normalize_verdict(raw_verdict).value
             if verdict in ("KEEP", "KEEP_TARGETED", "CONFLICT_REVIEW"):
                 chosen_levels[factor.id] = 1
             elif verdict == "REMOVE_HARMFUL":
@@ -930,7 +936,7 @@ class Experiment:
             elif verdict == "SAFE_TO_PRUNE":
                 chosen_levels[factor.id] = 0 if prune_safe else 1
             else:
-                # UNTESTED / INCONCLUSIVE_NEED_MORE_ITEMS -> conservative keep by default
+                # UNTESTED / INCONCLUSIVE -> conservative keep by default
                 chosen_levels[factor.id] = 1 if keep_inconclusive else 0
 
         return self._materialize_static_template(chosen_levels)

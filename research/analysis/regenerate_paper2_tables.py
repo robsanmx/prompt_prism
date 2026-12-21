@@ -4,7 +4,7 @@ Deterministic $0 Offline Recomputation & Verification of Paper 2 Stability Table
 Recomputes every perturbation stability certificate from the committed per-item
 `research/results/dspy_benchmark/*/confirmation_scores.json` files under exact
 Bonferroni-Gaffke bounded-mean inference (`CERTIFICATION_ALGORITHM_VERSION =
-"promptprism_cert_v2.2.1"`, `epsilon_stability=0.02`, `alpha=0.05`,
+"promptprism_cert_v3.0.0"`, `epsilon_stability=0.02`, `alpha=0.05`,
 `bounded_unit_interval=True`).
 
 In `--check` mode, verifies that `docs/paper/main.tex` (Tables 4 & 5 plus the
@@ -547,7 +547,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Deterministically recompute Paper 2 stability certificates ($0 offline) "
-            "from committed confirmation_scores.json under promptprism_cert_v2.2.1."
+            "from committed confirmation_scores.json under promptprism_cert_v3.0.0."
         )
     )
     parser.add_argument(

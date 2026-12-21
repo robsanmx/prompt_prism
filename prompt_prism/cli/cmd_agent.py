@@ -366,7 +366,7 @@ def _handle_demo(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         (
             f"prompt-prism agent init --repo {out_dir} --artifacts SKILL.md "
             f"--screen {screen_path} --holdout {holdout_path} "
-            f"--equivalence-margin 0.10 --out {camp_path}"
+            f"--equivalence-margin 0.10 --allow-uncovered-pruning --out {camp_path}"
         ),
         (
             f"prompt-prism agent screen --campaign {camp_path} "
@@ -420,6 +420,9 @@ def _handle_init(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     updates: Dict[str, Any] = {
         "target_evidence_tier": EvidenceTier(args.target_tier),
         "max_spend_usd": float(args.max_spend_usd),
+        "allow_uncovered_pruning": bool(
+            getattr(args, "allow_uncovered_pruning", False)
+        ),
         "min_confirm_sessions": None,
     }
     if args.equivalence_margin is not None:
@@ -1600,6 +1603,11 @@ def register_subcommands(subparsers: Any) -> None:
         type=float,
         default=None,
         help="Optional equivalence margin in (0, 1) for SAFE_TO_PRUNE TOST gating (default: 0.05)",
+    )
+    p_init.add_argument(
+        "--allow-uncovered-pruning",
+        action="store_true",
+        help="Allow SAFE_TO_PRUNE verdicts when checkpoints lack per-factor target_tags/surface_tags coverage mapping (default: False, fail-closed)",
     )
     p_init.set_defaults(_handler=lambda a: _run_handler(_handle_init, a))
 

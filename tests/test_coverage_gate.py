@@ -197,6 +197,7 @@ def test_verdict_row7_f_neutral_thin_coverage_is_inconclusive_including_n1():
         ["A", "B"],
         "score",
         coverage={"A": base_ids[:1], "B": base_ids[:10]},
+        overlap_policy="warn",
         min_targeted_items=20,
         equivalence_margin=0.02,
         n_sign_flip=0,
@@ -205,9 +206,9 @@ def test_verdict_row7_f_neutral_thin_coverage_is_inconclusive_including_n1():
     assert res["A"].n_targeted == 1
     assert res["A"].se_targeted is None  # No invalid unpaired fallback for n_T == 1
     assert res["A"].p_value_targeted is None
-    assert res["A"].pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    assert res["A"].pruning_verdict == "INCONCLUSIVE"
     assert res["B"].n_targeted == 10
-    assert res["B"].pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    assert res["B"].pruning_verdict == "INCONCLUSIVE"
 
 
 def test_verdict_row8_f_neutral_t_helps_is_keep_targeted():
@@ -309,7 +310,7 @@ def test_verdict_row11_f_tost_passes_but_t_ni_fails_is_inconclusive():
     assert (
         a.p_noninferiority_targeted is not None and a.p_noninferiority_targeted >= 0.05
     )
-    assert a.pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    assert a.pruning_verdict == "INCONCLUSIVE"
 
 
 # ---------------------------------------------------------------------------
@@ -356,7 +357,7 @@ def test_minimize_direction_targeted_noninferiority_and_verdicts():
     assert res["A"].p_noninferiority_targeted > 0.99
     assert res["B"].pruning_verdict == "REMOVE_HARMFUL"
     assert res["C"].pruning_verdict == "SAFE_TO_PRUNE"
-    assert res["D"].pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    assert res["D"].pruning_verdict == "INCONCLUSIVE"
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +390,7 @@ def test_zero_variance_unanimous_nonzero_and_exact_null_and_json_safety():
             "dead_clause": targ_ids,
         },
         baseline_sample_ids=base_ids,
+        bounded_unit_interval=True,
         min_targeted_items=20,
         equivalence_margin=0.02,
         targeted_margin=0.05,
@@ -420,7 +422,7 @@ def test_zero_variance_unanimous_nonzero_and_exact_null_and_json_safety():
     dumped = audit.model_dump_json()
     assert "1000000" not in dumped
     parsed = json.loads(dumped)
-    assert parsed["schema_version"] == "2.1.0"
+    assert parsed["schema_version"] == "3.0.0"
     for f in parsed["factors"]:
         assert f["pruning_verdict"] in PRUNING_VERDICTS
         if f["t_statistic"] is not None:
@@ -438,7 +440,7 @@ def test_zero_variance_unpaired_single_item_remains_conservative():
     audit = run_calibrated_attribution_audit(df, ["A"], "score", n_sign_flip=0)
     a = _by_factor(audit)["A"]
     assert a.p_value_clustered == 1.0
-    assert a.pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    assert a.pruning_verdict == "INCONCLUSIVE"
 
 
 def test_zero_variance_tiny_n_is_not_anticonservative():
@@ -450,7 +452,7 @@ def test_zero_variance_tiny_n_is_not_anticonservative():
         a = _by_factor(audit)["A"]
         assert a.p_value_clustered == pytest.approx(expected_p)
         assert a.p_value_sign_flip == pytest.approx(expected_p)
-        assert a.pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+        assert a.pruning_verdict == "INCONCLUSIVE"
 
     # At n=6, 2^(1-6) = 0.03125 < 0.05 -> KEEP
     ids6 = [f"s_{i}" for i in range(6)]
@@ -540,6 +542,7 @@ def test_baseline_sample_ids_prevents_targeted_contamination_of_f():
         "score",
         coverage={"A": targ_ids},
         baseline_sample_ids=None,
+        overlap_policy="warn",
         n_sign_flip=0,
     )
 
@@ -640,6 +643,7 @@ def test_coverage_key_validation_and_empty_dict():
         ["A", "B"],
         "score",
         coverage={"A": ids, "typo_col": ids},
+        overlap_policy="warn",
         min_targeted_items=24,
         equivalence_margin=0.12,
         targeted_margin=0.12,
@@ -711,18 +715,18 @@ def test_experiment_diagnose_resolves_factor_names_and_metadata():
     # At N=20 zero-variance ties vs margin=0.02, Clopper-Pearson fails closed to INCONCLUSIVE
     audit_tight = exp.diagnose(
         baseline_sample_ids=[f"base_{i:02d}" for i in range(20)],
+        overlap_policy="warn",
         min_targeted_items=20,
         equivalence_margin=0.02,
         n_sign_flip=0,
     )
-    assert (
-        _by_factor(audit_tight)["A"].pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
-    )
+    assert _by_factor(audit_tight)["A"].pruning_verdict == "INCONCLUSIVE"
 
     # Factor names in `targets_factors` and `token_costs` resolve automatically to design IDs ("A", "B")
     # At N=20, equivalence_margin=0.15 satisfies Clopper-Pearson (0.85^20 = 0.0388 < 0.05) -> SAFE_TO_PRUNE
     audit = exp.diagnose(
         baseline_sample_ids=[f"base_{i:02d}" for i in range(20)],
+        overlap_policy="warn",
         min_targeted_items=20,
         equivalence_margin=0.15,
         token_costs={"persona": 5, "null_date_rule": 12},
@@ -763,6 +767,7 @@ def test_experiment_diagnose_resolves_factor_names_and_metadata():
             "null_date_rule": [],
         },
         baseline_sample_ids=[f"base_{i:02d}" for i in range(20)],
+        overlap_policy="warn",
         min_targeted_items=20,
         equivalence_margin=0.02,
         n_sign_flip=0,
@@ -846,6 +851,8 @@ def test_cli_diagnose_with_targets_factors_and_all_nan_guard(tmp_path):
             "20",
             "--targeted-margin",
             "0.05",
+            "--overlap-policy",
+            "warn",
             "--sign-flip",
             "0",
             "--json-out",
@@ -985,30 +992,45 @@ def test_zero_variance_small_n_and_unbounded_fail_closed():
     a1 = _by_factor(audit_n1)["A"]
     assert a1.effect_delta == 0.0
     assert a1.tost_p_value == 1.0
-    assert a1.pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    assert a1.pruning_verdict == "INCONCLUSIVE"
 
     # 2. N = 2 paired ties ([0, 0]) -> Clopper-Pearson (1 - 0.02)^2 = 0.9604 -> INCONCLUSIVE
     df_n2 = _make_paired_df({"A": {}}, item_ids=["s0", "s1"], noise_sd=0.0)
     audit_n2 = run_calibrated_attribution_audit(
-        df_n2, ["A"], "score", equivalence_margin=0.02, n_sign_flip=0
+        df_n2,
+        ["A"],
+        "score",
+        equivalence_margin=0.02,
+        bounded_unit_interval=True,
+        n_sign_flip=0,
     )
     a2 = _by_factor(audit_n2)["A"]
     assert a2.tost_p_value == pytest.approx(0.98**2)
-    assert a2.pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    assert a2.pruning_verdict == "INCONCLUSIVE"
 
     # 3. N = 20 bounded ties vs margin = 0.02 -> 0.98^20 = 0.6676 -> INCONCLUSIVE (NOT SAFE_TO_PRUNE)
     ids20 = [f"s_{i:02d}" for i in range(20)]
     df_n20 = _make_paired_df({"A": {}}, item_ids=ids20, noise_sd=0.0)
     audit_n20_tight = run_calibrated_attribution_audit(
-        df_n20, ["A"], "score", equivalence_margin=0.02, n_sign_flip=0
+        df_n20,
+        ["A"],
+        "score",
+        equivalence_margin=0.02,
+        bounded_unit_interval=True,
+        n_sign_flip=0,
     )
     a20_tight = _by_factor(audit_n20_tight)["A"]
     assert a20_tight.tost_p_value == pytest.approx(0.98**20)
-    assert a20_tight.pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    assert a20_tight.pruning_verdict == "INCONCLUSIVE"
 
     # Same N = 20 vs margin = 0.15 -> 0.85^20 = 0.0388 < 0.05 -> SAFE_TO_PRUNE (monotone in margin)
     audit_n20_wide = run_calibrated_attribution_audit(
-        df_n20, ["A"], "score", equivalence_margin=0.15, n_sign_flip=0
+        df_n20,
+        ["A"],
+        "score",
+        equivalence_margin=0.15,
+        bounded_unit_interval=True,
+        n_sign_flip=0,
     )
     a20_wide = _by_factor(audit_n20_wide)["A"]
     assert a20_wide.tost_p_value == pytest.approx(0.85**20)
@@ -1024,10 +1046,7 @@ def test_zero_variance_small_n_and_unbounded_fail_closed():
         bounded_unit_interval=False,
     )
     assert _by_factor(audit_n20_unbounded_flag)["A"].tost_p_value == 1.0
-    assert (
-        _by_factor(audit_n20_unbounded_flag)["A"].pruning_verdict
-        == "INCONCLUSIVE_NEED_MORE_ITEMS"
-    )
+    assert _by_factor(audit_n20_unbounded_flag)["A"].pruning_verdict == "INCONCLUSIVE"
 
     # 4. Targeted NI zero-variance ties at n_T = 20, targeted_margin = 0.05 -> 0.95^20 = 0.3585 -> INCONCLUSIVE
     base160 = [f"b_{i:03d}" for i in range(160)]
@@ -1039,6 +1058,7 @@ def test_zero_variance_small_n_and_unbounded_fail_closed():
         "score",
         coverage={"A": targ20},
         baseline_sample_ids=base160,
+        bounded_unit_interval=True,
         min_targeted_items=20,
         equivalence_margin=0.02,
         targeted_margin=0.05,
@@ -1047,7 +1067,7 @@ def test_zero_variance_small_n_and_unbounded_fail_closed():
     at20 = _by_factor(audit_t20)["A"]
     assert at20.tost_p_value == pytest.approx(0.98**160)
     assert at20.p_noninferiority_targeted == pytest.approx(0.95**20)
-    assert at20.pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    assert at20.pruning_verdict == "INCONCLUSIVE"
 
     # 5. Unbounded continuous metric (latency_ms = 120.0) with zero-variance ties -> p_tost = p_ni_t = 1.0
     df_lat = df_cov.copy()
@@ -1067,7 +1087,7 @@ def test_zero_variance_small_n_and_unbounded_fail_closed():
     alat = _by_factor(audit_lat)["A"]
     assert alat.tost_p_value == 1.0
     assert alat.p_noninferiority_targeted == 1.0
-    assert alat.pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    assert alat.pruning_verdict == "INCONCLUSIVE"
 
 
 def test_data_integrity_nan_factors_inf_targets_bh_and_imbalance_warning():
@@ -1161,7 +1181,9 @@ def test_unpaired_fallback_welch_df_warning_and_zero_var_separation():
         {"sample_id": f"u0_{i}", "A": 0, "score": float(v)} for i, v in enumerate(g0)
     ] + [{"sample_id": f"u1_{i}", "A": 1, "score": float(v)} for i, v in enumerate(g1)]
     df_welch = pd.DataFrame(rows)
-    audit_w = run_calibrated_attribution_audit(df_welch, ["A"], "score", n_sign_flip=0)
+    audit_w = run_calibrated_attribution_audit(
+        df_welch, ["A"], "score", strict_orthogonality=False, n_sign_flip=0
+    )
     aw = _by_factor(audit_w)["A"]
 
     expected_res = scipy_stats.ttest_ind(g1, g0, equal_var=False)
@@ -1232,7 +1254,7 @@ def test_f_hurts_noisy_targeted_benefit_routes_to_conflict_review_and_bh_exclude
     assert res["B"].n_targeted == 5
     assert res["B"].p_value_targeted is not None
     assert res["B"].q_value_bh_targeted is None
-    assert res["B"].pruning_verdict == "INCONCLUSIVE_NEED_MORE_ITEMS"
+    assert res["B"].pruning_verdict == "INCONCLUSIVE"
     # Only A is in the T BH family (m = 1), so q_T(A) == p_T(A) (no dilution from B!)
     assert res["A"].q_value_bh_targeted == pytest.approx(res["A"].p_value_targeted)
 
@@ -1288,6 +1310,7 @@ def test_factor_name_coverage_spec_markdown_headers_sorting_and_footer():
         "score",
         alpha=0.01,
         coverage_spec=spec,
+        overlap_policy="warn",
         min_targeted_items=20,
         n_sign_flip=0,
     )
@@ -1336,6 +1359,7 @@ def test_factor_name_coverage_spec_markdown_headers_sorting_and_footer():
         ["A", "B", "C"],
         "score",
         coverage_spec=spec,
+        overlap_policy="warn",
         factor_name_map={"A": "custom_persona"},
         n_sign_flip=0,
     )
@@ -1344,7 +1368,7 @@ def test_factor_name_coverage_spec_markdown_headers_sorting_and_footer():
 
     # Verify rank order on mixed zero-var insignificant (n=2, p=0.5) vs significant (p << 0.05)
     audit_rank = run_calibrated_attribution_audit(
-        df_rank, ["A", "B"], "score", n_sign_flip=0
+        df_rank, ["A", "B"], "score", strict_orthogonality=False, n_sign_flip=0
     )
     assert audit_rank.factors[0].factor_id == "A"
     assert audit_rank.factors[1].factor_id == "B"
