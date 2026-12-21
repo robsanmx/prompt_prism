@@ -150,7 +150,7 @@ class SQLiteKVCache:
             elif self._conn is not None:
                 try:
                     # self._table is validated with str.isidentifier() in __init__.
-                    query = f"SELECT value_json FROM {self._table} WHERE cache_key = ?"  # nosec B608
+                    query = f"SELECT value_json FROM {self._table} WHERE cache_key = ?"
                     row = self._conn.execute(query, (key,)).fetchone()
                     if row is not None:
                         raw = str(row[0])

@@ -11,7 +11,7 @@ In `--check` mode, verifies that `docs/paper/main.tex` (Tables 4 & 5 plus the
 Table 3 zero-prune identity clarification) and `docs/banking77_benchmark.md`
 match every recomputed `U95_sim` within `1e-4` and every `PASS`/`FAIL` status
 identically (optionally also checking `paper_hf/paper2_pruning_stability.tex`
-when present or requested via `--paper-tex`).
+when explicitly requested via `--paper-tex`).
 
 Usage:
     python research/analysis/regenerate_paper2_tables.py
@@ -563,7 +563,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help=(
             "LaTeX manuscript path(s) to verify in --check mode "
-            "(default: docs/paper/main.tex, plus paper_hf/paper2_pruning_stability.tex if present)"
+            "(default: docs/paper/main.tex; pass --paper-tex explicitly for untracked drafts)"
         ),
     )
     parser.add_argument(
@@ -618,9 +618,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             tex_paths = list(args.paper_tex)
         else:
             tex_paths = [REPO_ROOT / "docs" / "paper" / "main.tex"]
-            legacy_hf = REPO_ROOT / "paper_hf" / "paper2_pruning_stability.tex"
-            if legacy_hf.is_file():
-                tex_paths.append(legacy_hf)
 
         all_errors: List[str] = []
         for tex_p in tex_paths:

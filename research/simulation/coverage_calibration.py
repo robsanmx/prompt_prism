@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Sequence, Set, Tuple
 
@@ -30,10 +31,16 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from prompt_prism.analysis._bounded_bounds import gaffke_p_upper
-from prompt_prism.analysis.diagnostics import run_calibrated_attribution_audit
-from prompt_prism.design.generators import FractionalFactorialGenerator
-from research.simulation.dgp import DGPConfig, SyntheticDGP
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from prompt_prism.analysis._bounded_bounds import gaffke_p_upper  # noqa: E402
+from prompt_prism.analysis.diagnostics import (  # noqa: E402
+    run_calibrated_attribution_audit,
+)
+from prompt_prism.design.generators import FractionalFactorialGenerator  # noqa: E402
+from research.simulation.dgp import DGPConfig, SyntheticDGP  # noqa: E402
 
 OutcomeMode = Literal["continuous", "binary", "both"]
 

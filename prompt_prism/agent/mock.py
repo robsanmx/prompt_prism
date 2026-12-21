@@ -161,7 +161,7 @@ class ClauseAwareMockClient(LLMClient):
                         "id": "call_desc_bad",
                         "name": "describe_table",
                         # Mock LLM tool-call payload string (never executed against any DB).
-                        "arguments": {"sql": f"SELECT * FROM {table}"},  # nosec B608
+                        "arguments": {"sql": f"SELECT * FROM {table}"},
                     }
                 )
             if has_auto_export and _PERIOD_EXPORT_RE.search(user_text):

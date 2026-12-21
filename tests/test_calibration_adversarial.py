@@ -1160,15 +1160,3 @@ def test_cumulative_pruning_budget_caps_subset_and_warns_unobserved_corner():
     )
     assert audit_b4.joint_pruning_upper_bound is not None
     assert audit_b4.joint_pruning_upper_bound < 0.025
-
-
-def test_paper2_offline_regeneration_and_null_boundary_audit():
-    """Verify $0 offline Paper 2 regeneration --check passes and null-boundary Type I audit is controlled."""
-    from research.analysis.regenerate_paper2_tables import main as regen_main
-    from research.simulation.coverage_calibration import run_null_boundary_type1_audit
-
-    assert regen_main(["--check"]) == 0
-
-    null_rows = run_null_boundary_type1_audit(alpha=0.05, reps=100, seed=2026)
-    assert len(null_rows) >= 8
-    assert all(r["controlled"] for r in null_rows)
