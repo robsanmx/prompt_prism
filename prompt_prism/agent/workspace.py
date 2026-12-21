@@ -227,7 +227,8 @@ def _tool_parts(entry: dict[str, Any]) -> tuple[dict[str, Any], str]:
 
 
 def _find_ranges(text: str, needle: str) -> list[tuple[int, int]]:
-    out, pos = [], 0
+    out: list[tuple[int, int]] = []
+    pos = 0
     while (idx := text.find(needle, pos)) != -1:
         out.append((idx, idx + len(needle)))
         pos = idx + 1
@@ -405,7 +406,7 @@ def _slice_mcp(
     text: str,
     used: set[str],
     *,
-    mcp_granularity: Literal["tool", "tail", "sentence"] = "tool",
+    mcp_granularity: Literal["tool", "tail", "sentence"] = "tail",
     extra_lock_res: Sequence[Any] = (),
     max_tail_factors: int | None = _MAX_TAIL_FACTORS,
 ) -> tuple[list[FactorSpec], list[ImmutableSpan]]:
@@ -596,7 +597,7 @@ def auto_slice_campaign(
     surface_type: SurfaceType | None = None,
     model_id: str = "gemini/gemini-2.5-flash",
     extra_lock_patterns: Sequence[str] | None = None,
-    mcp_granularity: Literal["tool", "tail", "sentence"] = "tool",
+    mcp_granularity: Literal["tool", "tail", "sentence"] = "tail",
 ) -> CampaignSpecV1:
     """Auto-slice Markdown, YAML frontmatter, and MCP tool JSON into a ``CampaignSpecV1``."""
     if not artifact_paths:
@@ -610,7 +611,11 @@ def auto_slice_campaign(
             "Expected one of 'tool', 'tail', or 'sentence'.",
         )
     extra_lock_res = _compile_extra_lock_patterns(extra_lock_patterns)
-    norm_paths, factors, locks, used, primary = [], [], [], set(), None
+    norm_paths: list[str] = []
+    factors: list[FactorSpec] = []
+    locks: list[ImmutableSpan] = []
+    used: set[str] = set()
+    primary: SurfaceType | None = None
     for raw_path in artifact_paths:
         rel, text = read_repo_file(repo_root, raw_path)
         file_surface = (
@@ -868,6 +873,99 @@ def splice_campaign(
     return {p: modified[p] for p in campaign.artifact_paths}
 
 
+def _extract_markdown_drift_markers(
+    text: str,
+) -> tuple[str | None, str | None, list[str]]:
+    """Extract identifying YAML frontmatter ``name``, top-level H1, and H2 headings from Markdown."""
+    fm_name: str | None = None
+    body_start = 0
+    if fm_match := _FM_BLOCK_RE.match(text):
+        body_start = fm_match.end()
+        try:
+            parsed = yaml.safe_load(fm_match.group(1))
+        except yaml.YAMLError:
+            parsed = None
+        if isinstance(parsed, dict):
+            raw_name = parsed.get("name")
+            if isinstance(raw_name, str) and raw_name.strip():
+                fm_name = raw_name.strip()
+
+    h1_title: str | None = None
+    h2_titles: list[str] = []
+    fence: str | None = None
+    for line in text[body_start:].splitlines():
+        if fm := _FENCE_RE.match(line):
+            fence = (
+                None
+                if fence == fm.group(1)[0]
+                else (fm.group(1)[0] if fence is None else fence)
+            )
+            continue
+        if fence is not None:
+            continue
+        if hm := _HEADING_RE.match(line):
+            lvl = len(hm.group(1))
+            title = hm.group(2).strip()
+            if lvl == 1 and h1_title is None and title:
+                h1_title = title
+            elif lvl == 2 and title:
+                h2_titles.append(title)
+    return fm_name, h1_title, h2_titles
+
+
+def _find_stale_markdown_match(
+    messages: Sequence[Mapping[str, Any]],
+    ref_text: str,
+) -> tuple[str, str] | None:
+    """Return ``(role, marker)`` if a system/tool message already contains a drifted Markdown copy."""
+    fm_name, h1_title, h2_titles = _extract_markdown_drift_markers(ref_text)
+    fm_re = (
+        re.compile(
+            rf"(?m)^name\s*:\s*['\"]?{re.escape(fm_name)}['\"]?\s*$",
+        )
+        if fm_name is not None
+        else None
+    )
+    h1_re = (
+        re.compile(rf"(?m)^#\s+{re.escape(h1_title)}\s*$")
+        if h1_title is not None
+        else None
+    )
+    h2_res = (
+        [re.compile(rf"(?m)^##\s+{re.escape(title)}\s*$") for title in h2_titles]
+        if (fm_name is None and h1_title is None and len(h2_titles) >= 2)
+        else []
+    )
+
+    for role in ("system", "tool"):
+        for msg in messages:
+            if msg.get("role") != role or not isinstance(msg.get("content"), str):
+                continue
+            content = msg["content"]
+            if fm_re is not None and fm_re.search(content):
+                return role, f"frontmatter:name={fm_name}"
+            if h1_re is not None and h1_re.search(content):
+                return role, f"heading:# {h1_title}"
+            if h2_res and all(pat.search(content) for pat in h2_res):
+                return role, f"headings:{h2_titles[:2]}"
+    return None
+
+
+def _extract_mcp_desc_map(rel: str, raw_json: str) -> dict[str, str]:
+    try:
+        doc = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA, f"Invalid JSON in {rel!r}: {exc}"
+        ) from exc
+    out: dict[str, str] = {}
+    for entry in _tool_list(doc):
+        target, name = _tool_parts(entry)
+        if name and isinstance(target.get("description"), str):
+            out[name] = target["description"]
+    return out
+
+
 def build_arm_payload(
     campaign: CampaignSpecV1,
     checkpoint: CheckpointRecordV1,
@@ -879,6 +977,7 @@ def build_arm_payload(
         checkpoint.tools
     )
     desc_map: dict[str, str] = {}
+    base_desc_map: dict[str, tuple[str, str]] = {}
     mcp_defs: list[dict[str, Any]] = []
     unplaced: list[str] = []
 
@@ -893,6 +992,11 @@ def build_arm_payload(
                 raise AgentHarnessError.from_code(
                     ErrorCode.INVALID_SCHEMA, f"Invalid JSON in {rel!r}: {exc}"
                 ) from exc
+            if base_files is not None and rel in base_files:
+                for b_name, b_desc in _extract_mcp_desc_map(
+                    rel, base_files[rel]
+                ).items():
+                    base_desc_map[b_name] = (rel, b_desc)
             for entry in _tool_list(doc):
                 target, name = _tool_parts(entry)
                 if name and isinstance(target.get("description"), str):
@@ -929,6 +1033,15 @@ def build_arm_payload(
                 if replaced:
                     break
         if not replaced:
+            stale = _find_stale_markdown_match(messages, base if base else mod)
+            if stale is not None:
+                stale_role, marker = stale
+                raise AgentHarnessError.from_code(
+                    ErrorCode.SPAN_NOT_FOUND,
+                    f"Stale or drifted artifact {rel!r} already present in {stale_role!r} "
+                    f"message ({marker}) without verbatim base match; refusing to append duplicate.",
+                    {"file_path": rel, "role": stale_role, "marker": marker},
+                )
             unplaced.append(mod)
 
     if unplaced:
@@ -955,6 +1068,16 @@ def build_arm_payload(
             for entry in tools:
                 target, name = _tool_parts(entry)
                 if name in desc_map:
+                    if name in base_desc_map:
+                        rel_src, expected_base_desc = base_desc_map[name]
+                        existing_desc = target.get("description")
+                        if existing_desc != expected_base_desc:
+                            raise AgentHarnessError.from_code(
+                                ErrorCode.SPAN_NOT_FOUND,
+                                f"Stale or drifted MCP tool description for {name!r} in checkpoint "
+                                f"tools (does not match verbatim base in {rel_src!r}).",
+                                {"file_path": rel_src, "tool_name": name},
+                            )
                     target["description"] = desc_map[name]
     return messages, tools
 

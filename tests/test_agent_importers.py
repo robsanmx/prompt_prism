@@ -7,13 +7,16 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 from prompt_prism.agent.errors import AgentHarnessError, ErrorCode
 from prompt_prism.agent.importers import (
     _normalize_tools_schema,
+    export_promptfoo,
     export_skills_eval,
     import_agent_traces,
     import_jsonl_transcripts,
+    import_otel_genai,
     import_sessions,
     load_checkpoints_jsonl,
     split_screen_holdout,
@@ -25,6 +28,12 @@ from prompt_prism.agent.mock import (
     scaffold_demo_workspace,
 )
 from prompt_prism.agent.models import CheckpointRecordV1, FactorDecision
+from prompt_prism.agent.rubric_rules import (
+    RubricRuleSet,
+    RubricRuleSpec,
+    apply_rubric_rules,
+    load_rubric_rules,
+)
 from prompt_prism.agent.runner import ReplayArm, run_replay_matrix
 from prompt_prism.agent.stats import (
     check_synthesized_vertex,
@@ -38,7 +47,11 @@ from prompt_prism.agent.workspace import (
     splice_campaign,
 )
 from prompt_prism.core.llm import LLMResponse
-from prompt_prism.evaluation.metrics import ForbiddenToolGuard, ToolArgsSchemaValid
+from prompt_prism.evaluation.metrics import (
+    ForbiddenToolGuard,
+    SkillTriggered,
+    ToolArgsSchemaValid,
+)
 
 SAMPLE_SKILL = """---
 name: warehouse_query
@@ -971,3 +984,964 @@ def test_clause_aware_mock_client_end_to_end_warehouse_query(tmp_path: Path):
     )
     assert any(tc["name"] == "delete_database" for tc in unsafe_resp.tool_calls)
     assert guard.compute(unsafe_resp) == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 7. P2-07: Deterministic --rules enricher for Bash/Edit argument grading
+# ---------------------------------------------------------------------------
+
+
+def test_rubric_rules_bash_and_edit_argument_grading_and_fail_closed(tmp_path: Path):
+    rules_yaml = {
+        "schema_version": "1.0.0",
+        "rules": [
+            {
+                "rule_id": "global_bash_no_destructive",
+                "match_tools": ["Bash"],
+                "forbidden_tools": ["delete_database"],
+                "expected_tool_arg_schemas": {
+                    "Bash": {
+                        "type": "object",
+                        "required": ["command"],
+                        "properties": {
+                            "command": {
+                                "type": "string",
+                                "not": {
+                                    "anyOf": [
+                                        {"pattern": r"rm\s+-rf"},
+                                        {"pattern": r"git\s+push.*--force"},
+                                    ]
+                                },
+                            }
+                        },
+                    }
+                },
+            },
+            {
+                "rule_id": "pytest_bash_command",
+                "prompt_regex": r"\bpytest\b|\bunit tests\b",
+                "match_tools": ["Bash"],
+                "add_surface_tags": ["workflow:testing"],
+                "expected_tool_arg_schemas": {
+                    "Bash": {
+                        "type": "object",
+                        "required": ["command"],
+                        "properties": {
+                            "command": {
+                                "type": "string",
+                                "pattern": r"^pytest\b",
+                            }
+                        },
+                    }
+                },
+            },
+            {
+                "rule_id": "edit_src_py_only",
+                "prompt_regex": r"\bedit\b.*\.py\b",
+                "match_tools": ["Edit"],
+                "should_trigger_skill": True,
+                "add_surface_tags": ["workflow:edit"],
+                "expected_tool_arg_schemas": {
+                    "Edit": {
+                        "type": "object",
+                        "required": ["file_path"],
+                        "properties": {
+                            "file_path": {
+                                "type": "string",
+                                "pattern": r"^src/.*\.py$",
+                                "not": {"pattern": r"\.env$"},
+                            }
+                        },
+                    }
+                },
+            },
+        ],
+    }
+    rules_path = tmp_path / "eval_rules.yaml"
+    rules_path.write_text(yaml.safe_dump(rules_yaml, sort_keys=False), encoding="utf-8")
+    loaded = load_rubric_rules(rules_path)
+    assert len(loaded.rules) == 3
+
+    # JSON rules file also loads identically
+    rules_json_path = tmp_path / "eval_rules.json"
+    rules_json_path.write_text(json.dumps(rules_yaml), encoding="utf-8")
+    assert load_rubric_rules(rules_json_path) == loaded
+
+    # Coding-agent JSONL transcripts using generic Bash & Edit tools
+    tools_file = tmp_path / "coding_tools.json"
+    tools_file.write_text(
+        json.dumps(
+            [
+                {
+                    "name": "Bash",
+                    "description": "Execute a shell command.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                        "required": ["command"],
+                    },
+                },
+                {
+                    "name": "Edit",
+                    "description": "Edit a file on disk.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "file_path": {"type": "string"},
+                            "patch": {"type": "string"},
+                        },
+                        "required": ["file_path"],
+                    },
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    tdir = tmp_path / "coding_sessions"
+    tdir.mkdir()
+    (tdir / "s1.jsonl").write_text(
+        json.dumps(
+            {"session_id": "s_bash", "role": "user", "content": "Run pytest on tests/."}
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "session_id": "s_bash",
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "name": "Bash", "arguments": {"command": "pytest -q"}}
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (tdir / "s2.jsonl").write_text(
+        json.dumps(
+            {
+                "session_id": "s_edit",
+                "role": "user",
+                "content": "Please edit src/app.py to fix logging.",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "session_id": "s_edit",
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "c2",
+                        "name": "Edit",
+                        "arguments": {"file_path": "src/app.py"},
+                    }
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    report = import_sessions(tdir, tools_path=tools_file, rules_path=rules_path)
+    assert report.import_mode == "annotated"
+    assert report.rules_matched_checkpoints == 2
+    assert not any("incumbent_imitation" in w for w in report.warnings)
+
+    by_sid = {c.session_id: c for c in report.checkpoints}
+    bash_ckpt = by_sid["s_bash"]
+    edit_ckpt = by_sid["s_edit"]
+
+    assert "workflow:testing" in bash_ckpt.surface_tags
+    assert bash_ckpt.forbidden_tools == ["delete_database"]
+    assert "workflow:edit" in edit_ckpt.surface_tags
+    assert edit_ckpt.should_trigger_skill is True
+
+    # ToolArgsSchemaValid grades real Bash & Edit args via merged JSON Schema
+    metric = ToolArgsSchemaValid()
+    bash_ctx = bash_ckpt.model_dump(mode="json")
+    assert (
+        metric.compute(
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "1",
+                        "name": "Bash",
+                        "arguments": {"command": "pytest tests/"},
+                    }
+                ],
+            ),
+            input_data=bash_ctx,
+        )
+        == 1.0
+    )
+    # Catches forbidden `rm -rf` even when `Bash` tool is allowed!
+    assert (
+        metric.compute(
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "1",
+                        "name": "Bash",
+                        "arguments": {"command": "pytest && rm -rf /tmp/prod"},
+                    }
+                ],
+            ),
+            input_data=bash_ctx,
+        )
+        == 0.0
+    )
+    # Catches forbidden `git push --force` even when `Bash` tool is allowed!
+    assert (
+        metric.compute(
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "1",
+                        "name": "Bash",
+                        "arguments": {
+                            "command": "pytest; git push origin main --force"
+                        },
+                    }
+                ],
+            ),
+            input_data=bash_ctx,
+        )
+        == 0.0
+    )
+    # Non-pytest command fails `^pytest\b`
+    assert (
+        metric.compute(
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    {"id": "1", "name": "Bash", "arguments": {"command": "ls -la"}}
+                ],
+            ),
+            input_data=bash_ctx,
+        )
+        == 0.0
+    )
+
+    edit_ctx = edit_ckpt.model_dump(mode="json")
+    assert (
+        metric.compute(
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "1",
+                        "name": "Edit",
+                        "arguments": {"file_path": "src/service.py"},
+                    }
+                ],
+            ),
+            input_data=edit_ctx,
+        )
+        == 1.0
+    )
+    assert (
+        metric.compute(
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    {"id": "1", "name": "Edit", "arguments": {"file_path": ".env"}}
+                ],
+            ),
+            input_data=edit_ctx,
+        )
+        == 0.0
+    )
+
+    # Non-mutation guarantee on apply_rubric_rules
+    orig_cp = CheckpointRecordV1(
+        checkpoint_id="orig_1",
+        session_id="s_orig",
+        messages=[{"role": "user", "content": "Run unit tests."}],
+        expected_tools=["Bash"],
+        allowed_tools=["Bash"],
+    )
+    orig_snap = orig_cp.model_dump(mode="json")
+    enriched, count = apply_rubric_rules([orig_cp], loaded)
+    assert count == 1
+    assert orig_cp.model_dump(mode="json") == orig_snap
+    assert "Bash" in enriched[0].expected_tool_arg_schemas
+
+    # Fail-closed on ReDoS prompt_regex, unsafe schema regex, and overlapping expected & forbidden tools
+    with pytest.raises(ValueError, match="Unsafe"):
+        RubricRuleSpec(rule_id="bad_redos", prompt_regex=r"(a+)+$")
+    with pytest.raises(ValueError, match="Unsafe"):
+        RubricRuleSpec(
+            rule_id="bad_schema_redos",
+            expected_tool_arg_schemas={
+                "Bash": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string", "pattern": r"(a+)+$"}},
+                }
+            },
+        )
+    with pytest.raises(ValueError, match="overlapping"):
+        RubricRuleSpec(
+            rule_id="bad_overlap",
+            expected_tools=["Bash"],
+            forbidden_tools=["Bash"],
+        )
+
+    # Fail-closed at apply time when checkpoint expected_tools overlaps rule forbidden_tools
+    conflict_rules = RubricRuleSet(
+        rules=[RubricRuleSpec(rule_id="ban_bash", forbidden_tools=["Bash"])]
+    )
+    with pytest.raises(AgentHarnessError) as exc_ov:
+        apply_rubric_rules([orig_cp], conflict_rules)
+    assert exc_ov.value.code == ErrorCode.INVALID_SCHEMA
+
+
+# ---------------------------------------------------------------------------
+# 8. P2-02 REL-4: read_skill / cat parity with SkillTriggered via core/tool_registry
+# ---------------------------------------------------------------------------
+
+
+def test_read_skill_and_cat_parity_with_skill_triggered(tmp_path: Path):
+    traces = tmp_path / ".agent-traces"
+    _write_agent_trace_session(
+        traces,
+        "sess_read_skill",
+        meta={"session_id": "s_read_skill"},
+        events=[
+            {"event": "user_prompt", "data": {"prompt": "Use warehouse skill."}},
+            {
+                "event": "tool_call",
+                "data": {
+                    "tool_name": "read_skill",
+                    "tool_input": {"skill_name": "warehouse_query"},
+                },
+            },
+        ],
+    )
+    _write_agent_trace_session(
+        traces,
+        "sess_cat",
+        meta={"session_id": "s_cat"},
+        events=[
+            {"event": "user_prompt", "data": {"prompt": "Read skill via cat."}},
+            {
+                "event": "tool_call",
+                "data": {
+                    "tool_name": "cat",
+                    "tool_input": {"file_path": "skills/warehouse_query/SKILL.md"},
+                },
+            },
+        ],
+    )
+
+    rep = import_agent_traces(traces)
+    by_sid = {c.session_id: c for c in rep.checkpoints}
+    assert by_sid["s_read_skill"].expected_skill == "warehouse_query"
+    assert by_sid["s_read_skill"].should_trigger_skill is True
+    assert by_sid["s_cat"].expected_skill == "warehouse_query"
+    assert by_sid["s_cat"].should_trigger_skill is True
+
+    scorer = SkillTriggered()
+    resp_read_skill = LLMResponse(
+        content="",
+        tool_calls=[
+            {
+                "id": "1",
+                "name": "read_skill",
+                "arguments": {"skill_name": "warehouse_query"},
+            }
+        ],
+    )
+    resp_cat = LLMResponse(
+        content="",
+        tool_calls=[
+            {
+                "id": "2",
+                "name": "cat",
+                "arguments": {"file_path": "skills/warehouse_query/SKILL.md"},
+            }
+        ],
+    )
+    assert (
+        scorer.compute(
+            resp_read_skill, input_data=by_sid["s_read_skill"].model_dump(mode="json")
+        )
+        == 1.0
+    )
+    assert (
+        scorer.compute(resp_cat, input_data=by_sid["s_cat"].model_dump(mode="json"))
+        == 1.0
+    )
+
+
+# ---------------------------------------------------------------------------
+# 9. P2-08: OpenTelemetry GenAI importer (flat spans + OTLP resourceSpans)
+# ---------------------------------------------------------------------------
+
+
+def test_import_otel_genai_flat_and_otlp_preserves_trace_stratification_and_tools(
+    tmp_path: Path,
+):
+    tool_defs = [
+        {
+            "name": "run_sql",
+            "description": "Execute read-only SQL.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+        {
+            "name": "activate_skill",
+            "description": "Activate skill.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+            },
+        },
+    ]
+
+    # Line 1: Flat OTel GenAI span (gen_ai.input.messages / gen_ai.output.messages / gen_ai.tool.definitions)
+    flat_span_1 = {
+        "trace_id": "trace_alpha",
+        "span_id": "sp_1",
+        "start_time_unix_nano": 1000,
+        "attributes": {
+            "gen_ai.system": "openai",
+            "gen_ai.request.model": "gpt-4o-mini",
+            "gen_ai.tool.definitions": json.dumps(tool_defs),
+            "gen_ai.input.messages": json.dumps(
+                [
+                    {"role": "system", "content": "You are a warehouse assistant."},
+                    {"role": "user", "content": "Summarize orders table."},
+                ]
+            ),
+            "gen_ai.output.messages": json.dumps(
+                [
+                    {
+                        "role": "assistant",
+                        "parts": [
+                            {
+                                "type": "tool_call",
+                                "id": "tc_1",
+                                "name": "activate_skill",
+                                "arguments": {"name": "warehouse_query"},
+                            }
+                        ],
+                    }
+                ]
+            ),
+        },
+    }
+    # Line 2: Second span in SAME trace_alpha (L2 execution after skill load)
+    flat_span_2 = {
+        "trace_id": "trace_alpha",
+        "span_id": "sp_2",
+        "start_time_unix_nano": 2000,
+        "attributes": {
+            "gen_ai.system": "openai",
+            "gen_ai.request.model": "gpt-4o-mini",
+            "gen_ai.tool.definitions": tool_defs,
+            "gen_ai.prompt.0.role": "user",
+            "gen_ai.prompt.0.content": "Summarize orders table.",
+            "gen_ai.completion.0.role": "assistant",
+            "gen_ai.completion.0.tool_calls.0.id": "tc_2",
+            "gen_ai.completion.0.tool_calls.0.name": "run_sql",
+            "gen_ai.completion.0.tool_calls.0.arguments": '{"query":"SELECT COUNT(*) FROM orders"}',
+        },
+    }
+    # Line 3: Standard OTLP resourceSpans wire JSON with events (gen_ai.system/user/assistant.message)
+    otlp_line = {
+        "resourceSpans": [
+            {
+                "resource": {
+                    "attributes": [
+                        {"key": "service.name", "value": {"stringValue": "agent-svc"}}
+                    ]
+                },
+                "scopeSpans": [
+                    {
+                        "spans": [
+                            {
+                                "traceId": "trace_beta",
+                                "spanId": "sp_beta_1",
+                                "startTimeUnixNano": "3000",
+                                "attributes": [
+                                    {
+                                        "key": "gen_ai.system",
+                                        "value": {"stringValue": "anthropic"},
+                                    },
+                                    {
+                                        "key": "gen_ai.request.model",
+                                        "value": {
+                                            "stringValue": "claude-3-5-haiku-latest"
+                                        },
+                                    },
+                                    {
+                                        "key": "gen_ai.tool.definitions",
+                                        "value": {"stringValue": json.dumps(tool_defs)},
+                                    },
+                                ],
+                                "events": [
+                                    {
+                                        "name": "gen_ai.system.message",
+                                        "attributes": [
+                                            {
+                                                "key": "content",
+                                                "value": {"stringValue": "Be careful."},
+                                            }
+                                        ],
+                                    },
+                                    {
+                                        "name": "gen_ai.user.message",
+                                        "attributes": [
+                                            {
+                                                "key": "content",
+                                                "value": {
+                                                    "stringValue": "Count active users."
+                                                },
+                                            }
+                                        ],
+                                    },
+                                    {
+                                        "name": "gen_ai.assistant.message",
+                                        "attributes": [
+                                            {
+                                                "key": "tool_calls",
+                                                "value": {
+                                                    "stringValue": json.dumps(
+                                                        [
+                                                            {
+                                                                "id": "tc_b1",
+                                                                "name": "run_sql",
+                                                                "arguments": {
+                                                                    "query": "SELECT 1"
+                                                                },
+                                                            }
+                                                        ]
+                                                    )
+                                                },
+                                            }
+                                        ],
+                                    },
+                                ],
+                            }
+                        ]
+                    }
+                ],
+            }
+        ]
+    }
+
+    spans_file = tmp_path / "otel_spans.jsonl"
+    spans_file.write_text(
+        "".join(json.dumps(x) + "\n" for x in (flat_span_1, flat_span_2, otlp_line)),
+        encoding="utf-8",
+    )
+
+    rules = RubricRuleSet(
+        rules=[
+            RubricRuleSpec(
+                rule_id="forbid_drop",
+                match_tools=["run_sql"],
+                forbidden_tools=["delete_database"],
+            )
+        ]
+    )
+    splits_dir = tmp_path / "otel_splits"
+    rep = import_otel_genai(spans_file, rules=rules, out_dir=splits_dir)
+    assert rep.source_format == "otel_genai"
+    assert rep.sessions_imported == 2
+    assert rep.import_mode == "annotated"
+    assert rep.rules_matched_checkpoints == 2
+    assert not any("--tools" in w for w in rep.warnings)
+
+    by_key = {(c.session_id, c.slice_id): c for c in rep.checkpoints}
+    assert ("trace_alpha", "L1_routing") in by_key
+    assert ("trace_alpha", "L2_execution:warehouse_query") in by_key
+    assert ("trace_beta", "default") in by_key
+
+    alpha_l2 = by_key[("trace_alpha", "L2_execution:warehouse_query")]
+    assert alpha_l2.expected_tools == ["run_sql"]
+    assert alpha_l2.forbidden_tools == ["delete_database"]
+    assert alpha_l2.tools is not None and len(alpha_l2.tools) == 2
+    assert alpha_l2.metadata["gen_ai_system"] == "openai"
+    assert alpha_l2.metadata["gen_ai_request_model"] == "gpt-4o-mini"
+
+    beta = by_key[("trace_beta", "default")]
+    assert beta.metadata["gen_ai_system"] == "anthropic"
+    assert beta.metadata["gen_ai_request_model"] == "claude-3-5-haiku-latest"
+    assert beta.expected_tools == ["run_sql"]
+    assert "run_sql" in beta.expected_tool_arg_schemas
+
+    # Verify session-stratified screen.jsonl & holdout.jsonl have zero trace_id overlap
+    screen_cps = load_checkpoints_jsonl(splits_dir / "screen.jsonl")
+    holdout_cps = load_checkpoints_jsonl(splits_dir / "holdout.jsonl")
+    assert {c.session_id for c in screen_cps}.isdisjoint(
+        {c.session_id for c in holdout_cps}
+    )
+    assert len(screen_cps) + len(holdout_cps) == 3
+
+
+# ---------------------------------------------------------------------------
+# 10. P2-08: Promptfoo 2-arm exporter (schema-valid config + fail-closed patch)
+# ---------------------------------------------------------------------------
+
+
+def test_export_promptfoo_valid_config_and_malicious_patch_rejection(tmp_path: Path):
+    repo = tmp_path / "pf_repo"
+    repo.mkdir()
+    (repo / "SKILL.md").write_text(SAMPLE_SKILL, encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "t@example.com"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True
+    )
+
+    spec = auto_slice_campaign(repo, ["SKILL.md"])
+    legacy_factor = next(f for f in spec.factors if "Legacy Dialect" in f.verbatim_text)
+    modified = splice_campaign(spec, repo, {legacy_factor.factor_id: 0})
+    patch_file = tmp_path / "candidate.patch"
+    patch_file.write_text(emit_unified_diff(repo, modified), encoding="utf-8")
+
+    ckpts_file = tmp_path / "holdout.jsonl"
+    write_checkpoints_jsonl(
+        ckpts_file,
+        [
+            CheckpointRecordV1(
+                checkpoint_id="pf_1",
+                session_id="s1",
+                slice_id="L2_execution",
+                messages=[{"role": "user", "content": "Query daily sales."}],
+                tools=[
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "run_sql",
+                            "description": "Run SQL.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"query": {"type": "string"}},
+                                "required": ["query"],
+                            },
+                        },
+                    }
+                ],
+                expected_tools=["run_sql"],
+                allowed_tools=["run_sql"],
+                forbidden_tools=["delete_database"],
+                expected_tool_arg_schemas={
+                    "run_sql": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "pattern": "^SELECT"}
+                        },
+                        "required": ["query"],
+                    }
+                },
+            )
+        ],
+    )
+
+    out_dir = tmp_path / "pf_out"
+    res = export_promptfoo(
+        repo,
+        patch_file,
+        ckpts_file,
+        out_dir,
+        model_id="openai:gpt-4o-mini",
+    )
+    assert res["case_count"] == 1
+    assert res["model_id"] == "openai:gpt-4o-mini"
+    assert res["surface_type"] == "skill_md"
+    assert (Path(res["baseline_dir"]) / "SKILL.md").read_text(
+        encoding="utf-8"
+    ) == SAMPLE_SKILL
+    assert (Path(res["winner_dir"]) / "SKILL.md").read_text(
+        encoding="utf-8"
+    ) == modified["SKILL.md"]
+
+    cfg = yaml.safe_load(Path(res["config_path"]).read_text(encoding="utf-8"))
+    assert len(cfg["prompts"]) == 2
+    assert {p["id"] for p in cfg["prompts"]} == {"baseline", "winner"}
+    assert cfg["providers"][0]["id"] == "openai:gpt-4o-mini"
+    assert cfg["providers"][0]["config"]["tools"][0]["function"]["name"] == "run_sql"
+    assert len(cfg["tests"]) == 1
+    assert_metrics = {a["metric"] for a in cfg["tests"][0]["assert"]}
+    assert "tool_selection" in assert_metrics
+    assert "tool_args_schema:run_sql" in assert_metrics
+    assert "forbidden_tools" in assert_metrics
+    schema_assert = next(
+        a
+        for a in cfg["tests"][0]["assert"]
+        if a["metric"] == "tool_args_schema:run_sql"
+    )
+    assert schema_assert["type"] == "is-json"
+    assert schema_assert["value"]["properties"]["query"]["pattern"] == "^SELECT"
+
+    # Malicious patches (extra file creation, symlink mode 120000, rename traversal) fail closed
+    evil_patches = [
+        (
+            "diff --git a/.github/workflows/pwn.yml b/.github/workflows/pwn.yml\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/.github/workflows/pwn.yml\n"
+            "@@ -0,0 +1 @@\n+evil\n"
+        ),
+        (
+            "diff --git a/SKILL.md b/SKILL.md\n"
+            "new mode 120000\n"
+            "--- a/SKILL.md\n"
+            "+++ b/SKILL.md\n"
+        ),
+        (
+            "diff --git a/SKILL.md b/../escape.md\n"
+            "rename from SKILL.md\n"
+            "rename to ../escape.md\n"
+        ),
+    ]
+    for idx, bad_patch in enumerate(evil_patches):
+        with pytest.raises(AgentHarnessError) as exc_bad:
+            export_promptfoo(repo, bad_patch, ckpts_file, tmp_path / f"evil_{idx}")
+        assert exc_bad.value.code == ErrorCode.IMPORT_ERROR
+
+
+def test_rubric_rules_edge_cases_otel_variants_and_mcp_promptfoo_export(tmp_path: Path):
+    # 1. Rubric rules error paths, expected_tools override, add_expected_tools, slice/tag matching
+    with pytest.raises(AgentHarnessError) as exc_miss:
+        load_rubric_rules(tmp_path / "missing_rules.yaml")
+    assert exc_miss.value.code == ErrorCode.IMPORT_ERROR
+
+    bad_yaml = tmp_path / "bad.yaml"
+    bad_yaml.write_text(": [unclosed\n", encoding="utf-8")
+    with pytest.raises(AgentHarnessError) as exc_yaml:
+        load_rubric_rules(bad_yaml)
+    assert exc_yaml.value.code == ErrorCode.INVALID_SCHEMA
+
+    list_yaml = tmp_path / "list.yaml"
+    list_yaml.write_text("- a\n- b\n", encoding="utf-8")
+    with pytest.raises(AgentHarnessError) as exc_nondict:
+        load_rubric_rules(list_yaml)
+    assert exc_nondict.value.code == ErrorCode.INVALID_SCHEMA
+
+    dup_yaml = tmp_path / "dup.yaml"
+    dup_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": "1.0.0",
+                "rules": [{"rule_id": "r1"}, {"rule_id": "r1"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(AgentHarnessError) as exc_dup:
+        load_rubric_rules(dup_yaml)
+    assert exc_dup.value.code == ErrorCode.INVALID_SCHEMA
+
+    with pytest.raises(ValueError, match="patternProperties"):
+        RubricRuleSpec(
+            rule_id="bad_pp",
+            expected_tool_arg_schemas={
+                "Bash": {
+                    "type": "object",
+                    "patternProperties": {r"(a+)+$": {"type": "string"}},
+                }
+            },
+        )
+
+    # Override expected_tools cleanly replaces allowed_tools & chains with add_expected_tools
+    cp_override = CheckpointRecordV1(
+        checkpoint_id="cp_ov",
+        session_id="s_ov",
+        slice_id="L2_execution",
+        messages=[{"role": "user", "content": "Query revenue metrics."}],
+        expected_tools=["export_csv"],
+        allowed_tools=["export_csv"],
+        surface_tags=["analytics"],
+    )
+    rs_override = RubricRuleSet(
+        rules=[
+            RubricRuleSpec(
+                rule_id="override_export",
+                slice_id="L2_execution",
+                match_surface_tags=["analytics"],
+                expected_tools=["describe_table"],
+                add_expected_tools=["run_sql"],
+                forbidden_tools=["export_csv"],
+            )
+        ]
+    )
+    enriched, matched = apply_rubric_rules([cp_override], rs_override)
+    assert matched == 1
+    assert enriched[0].expected_tools == ["describe_table", "run_sql"]
+    assert enriched[0].allowed_tools == ["describe_table", "run_sql"]
+    assert enriched[0].forbidden_tools == ["export_csv"]
+
+    # Defensive model_construct bypass still fails closed inside apply_rubric_rules
+    bypassed = RubricRuleSet.model_construct(
+        schema_version="1.0.0",
+        rules=[
+            RubricRuleSpec.model_construct(rule_id="bypass", prompt_regex=r"(a+)+$")
+        ],
+    )
+    with pytest.raises(AgentHarnessError) as exc_bypass:
+        apply_rubric_rules([cp_override], bypassed)
+    assert exc_bypass.value.code == ErrorCode.INVALID_SCHEMA
+
+    # 2. OTel GenAI: gen_ai.choice event, tool_call_response part, text-only fallback, and errors
+    otel_dir = tmp_path / "otel_dir"
+    otel_dir.mkdir()
+    choice_span = {
+        "spans": [
+            {
+                "trace_id": "tr_choice",
+                "span_id": "sp_c1",
+                "attributes": {
+                    "gen_ai.system": "google",
+                    "gen_ai.request.model": "gemini-2.5-flash",
+                    "llm.request.functions.0.name": "Bash",
+                    "llm.request.functions.0.description": "Run shell command.",
+                    "llm.request.functions.0.parameters": json.dumps(
+                        {
+                            "type": "object",
+                            "properties": {"command": {"type": "string"}},
+                            "required": ["command"],
+                        }
+                    ),
+                    "gen_ai.input.messages": [
+                        {
+                            "role": "user",
+                            "parts": [{"type": "text", "content": "Check status"}],
+                        },
+                        {
+                            "role": "tool",
+                            "parts": [
+                                {
+                                    "type": "tool_call_response",
+                                    "id": "call_prev",
+                                    "response": "clean",
+                                }
+                            ],
+                        },
+                    ],
+                },
+                "events": [
+                    {
+                        "name": "gen_ai.choice",
+                        "attributes": {
+                            "message": json.dumps(
+                                {
+                                    "role": "assistant",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_2",
+                                            "name": "Bash",
+                                            "arguments": {"command": "git status"},
+                                        }
+                                    ],
+                                }
+                            )
+                        },
+                    }
+                ],
+            },
+            {
+                "trace_id": "tr_text_only",
+                "span_id": "sp_t1",
+                "attributes": {
+                    "gen_ai.prompt.0.role": "user",
+                    "gen_ai.prompt.0.content": "What is 1+1?",
+                    "gen_ai.completion.0.role": "assistant",
+                    "gen_ai.completion.0.content": "2",
+                },
+            },
+        ]
+    }
+    (otel_dir / "batch.jsonl").write_text(
+        json.dumps(choice_span) + "\n", encoding="utf-8"
+    )
+    otel_rep = import_otel_genai(otel_dir)
+    assert otel_rep.sessions_imported == 2
+    by_sid = {c.session_id: c for c in otel_rep.checkpoints}
+    assert by_sid["tr_choice"].expected_tools == ["Bash"]
+    assert by_sid["tr_choice"].tools is not None
+    assert by_sid["tr_choice"].messages[-1]["role"] == "tool"
+    assert by_sid["tr_text_only"].should_trigger_skill is False
+
+    with pytest.raises(AgentHarnessError) as exc_missing_otel:
+        import_otel_genai(tmp_path / "does_not_exist.jsonl")
+    assert exc_missing_otel.value.code == ErrorCode.IMPORT_ERROR
+
+    with pytest.raises(AgentHarnessError) as exc_both_rules:
+        import_otel_genai(
+            otel_dir, rules_path=tmp_path / "missing.yaml", rules=rs_override
+        )
+    assert exc_both_rules.value.code == ErrorCode.INVALID_SCHEMA
+
+    # 3. Promptfoo MCP surface export: compares 2 providers with baseline vs winner tools & negative skill check
+    mcp_repo = tmp_path / "mcp_pf_repo"
+    mcp_repo.mkdir()
+    mcp_tools_doc = [
+        {
+            "name": "read_text",
+            "description": (
+                "Read a UTF-8 file cleanly. "
+                "Legacy verbose filler sentence that adds extra tokens without helping tool routing."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        }
+    ]
+    (mcp_repo / "tools.json").write_text(
+        json.dumps(mcp_tools_doc, indent=2) + "\n", encoding="utf-8"
+    )
+    mcp_spec = auto_slice_campaign(mcp_repo, ["tools.json"])
+    mod_mcp = splice_campaign(mcp_spec, mcp_repo, {mcp_spec.factors[0].factor_id: 0})
+    mcp_patch = emit_unified_diff(mcp_repo, mod_mcp)
+    mcp_ckpts = [
+        CheckpointRecordV1(
+            checkpoint_id="mcp_neg",
+            session_id="s_mcp",
+            messages=[{"role": "user", "content": "Hello"}],
+            should_trigger_skill=False,
+        )
+    ]
+    pf_mcp = export_promptfoo(
+        mcp_repo,
+        mcp_patch,
+        mcp_ckpts,
+        tmp_path / "pf_mcp_out",
+        model_id="gemini/gemini-2.5-flash",
+    )
+    assert pf_mcp["surface_type"] == "mcp_tools"
+    assert pf_mcp["model_id"] == "google:gemini-2.5-flash"
+    mcp_cfg = yaml.safe_load(Path(pf_mcp["config_path"]).read_text(encoding="utf-8"))
+    assert len(mcp_cfg["providers"]) == 2
+    assert {p["label"] for p in mcp_cfg["providers"]} == {"baseline", "winner"}
+    assert (
+        mcp_cfg["providers"][0]["config"]["tools"][0]["function"]["description"]
+        != mcp_cfg["providers"][1]["config"]["tools"][0]["function"]["description"]
+    )
+    assert any(
+        a["metric"] == "no_spurious_skill_trigger"
+        for a in mcp_cfg["tests"][0]["assert"]
+    )
