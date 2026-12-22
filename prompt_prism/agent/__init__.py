@@ -109,6 +109,16 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ClauseAwareMockClient": (".mock", "ClauseAwareMockClient"),
     "get_warehouse_query_fixture_dir": (".mock", "get_warehouse_query_fixture_dir"),
     "scaffold_demo_workspace": (".mock", "scaffold_demo_workspace"),
+    # business_impact.py
+    "BusinessImpactReport": (".business_impact", "BusinessImpactReport"),
+    "ClauseBusinessImpact": (".business_impact", "ClauseBusinessImpact"),
+    "CostProjection": (".business_impact", "CostProjection"),
+    "RiskProtectionSummary": (".business_impact", "RiskProtectionSummary"),
+    "PortfolioBusinessImpact": (".business_impact", "PortfolioBusinessImpact"),
+    "analyze_business_impact": (".business_impact", "analyze_business_impact"),
+    "analyze_business_portfolio": (".business_impact", "analyze_business_portfolio"),
+    "render_business_markdown": (".business_impact", "render_business_markdown"),
+    "render_business_text": (".business_impact", "render_business_text"),
 }
 
 if TYPE_CHECKING:
@@ -117,6 +127,17 @@ if TYPE_CHECKING:
         AgentPlanResult,
         AgentScreenResult,
         AgentVerifyResult,
+    )
+    from .business_impact import (
+        BusinessImpactReport,
+        ClauseBusinessImpact,
+        CostProjection,
+        PortfolioBusinessImpact,
+        RiskProtectionSummary,
+        analyze_business_impact,
+        analyze_business_portfolio,
+        render_business_markdown,
+        render_business_text,
     )
     from .importers import (
         ImportReport,
@@ -291,6 +312,16 @@ __all__ = [
     "ClauseAwareMockClient",
     "get_warehouse_query_fixture_dir",
     "scaffold_demo_workspace",
+    # business_impact.py
+    "BusinessImpactReport",
+    "ClauseBusinessImpact",
+    "CostProjection",
+    "RiskProtectionSummary",
+    "PortfolioBusinessImpact",
+    "analyze_business_impact",
+    "analyze_business_portfolio",
+    "render_business_markdown",
+    "render_business_text",
 ]
 
 

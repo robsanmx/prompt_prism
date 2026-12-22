@@ -160,6 +160,8 @@ plan = audit.plan(repo / "screen.jsonl", holdout=repo / "holdout.jsonl")
 scr = audit.screen(repo / "screen.jsonl", mock=True, out_dir=repo / "audit")
 verdict = audit.confirm(repo / "holdout.jsonl", patch=scr.patch, mock=True, screen=repo / "screen.jsonl", out_dir=repo / "audit")
 verified = audit.verify_promotion(verdict, scr.patch)
+impact = audit.business_impact(verdict, summary=scr.summary, monthly_requests=250_000)
+print(impact.headline)
 ```
 
 Capture real coding-agent transcripts from `.agent-traces/` v1 session directories, Claude Code / Codex JSONL logs, or OpenTelemetry GenAI spans (`--from-otel`), enrich them deterministically with `--rules eval_rules.yaml` (grading `Bash`/`Edit` tool args with JSON Schema without custom Python builders), export 2-arm Promptfoo or `skills eval` bundles, or inspect Draft 2020-12 contract schemas (see [`docs/agent_api.md`](docs/agent_api.md) and [`docs/integrations.md`](docs/integrations.md)):
@@ -176,7 +178,11 @@ prompt-prism agent import --from-otel otel_spans.jsonl --rules eval_rules.yaml -
 prompt-prism agent export --format promptfoo --repo examples/agent_skill_audit --patch audit/candidate.patch --checkpoints examples/agent_skill_audit/holdout.jsonl --out-dir audit/promptfoo_eval --model openai:gpt-4o-mini
 prompt-prism agent export --format skills-eval --repo examples/agent_skill_audit --patch audit/candidate.patch --checkpoints examples/agent_skill_audit/holdout.jsonl --out-dir audit/skills_eval
 
-# Emit Draft 2020-12 Pydantic JSON Schema for any agent contract (campaign|checkpoint|round_summary|verdict)
+# Translate a verdict (or full benchmark directory) into plain-English ROI & risk-protection reports
+prompt-prism agent business-impact --verdict audit/verdict.json --summary audit/round_summary.json --campaign audit/campaign.yaml --monthly-requests 250000
+prompt-prism agent business-impact --results-dir benchmarks/real_agent_audit --format markdown
+
+# Emit Draft 2020-12 Pydantic JSON Schema for any agent contract (campaign|checkpoint|round_summary|verdict|business_impact|business_portfolio)
 prompt-prism agent schema campaign
 ```
 
@@ -229,7 +235,8 @@ Antigravity discovers [`skills/prompt-prism/SKILL.md`](skills/prompt-prism/SKILL
 | `prompt-prism agent verify-promotion` | Offline zero-LLM CI gate verifying `verdict.json`, mandatory `campaign.yaml` locklist, strict patch file-set & SHA-256, and `git show` base closure | `--repo`, `--base-ref`, `--verdict`, `--patch`, `--campaign`, `--min-tier {contract-verified,smoke-no-regression,confirmation-validated,stability-certified}` |
 | `prompt-prism agent import` | Import `.agent-traces/` v1 sessions, JSONL transcripts, or OTel GenAI spans into session-disjoint `screen.jsonl` & `holdout.jsonl` with optional `--rules` enrichment | `--from-agent-trace <dir>` \| `--from-jsonl <path>` \| `--from-otel <path>`, `--tools <path>`, `--rules <path>`, `--out-dir`, `--slice-id`, `--holdout-fraction`, `--seed`, `--no-deduplicate` |
 | `prompt-prism agent export` | Export 2-arm (`baseline/` vs. `winner/`) eval bundles in Promptfoo (`promptfooconfig.yaml`) or `skills-eval` (`cases.json`) format (backward-compat alias: `export-skills-eval`) | `--format {promptfoo,skills-eval}`, `--repo`, `--patch`, `--checkpoints`, `--out-dir`, `--model`, `--skill-name`, `--surface` |
-| `prompt-prism agent schema` | Emit Draft 2020-12 Pydantic JSON Schema for agent contracts to stdout | `<campaign\|checkpoint\|round_summary\|verdict>` |
+| `prompt-prism agent business-impact` | Translate a single `verdict.json` or multi-audit `--results-dir` portfolio into plain-English ROI, token/cost savings, payback, and risk-protection reports | `--verdict <path>` \| `--results-dir <dir>`, `--summary`, `--campaign`, `--monthly-requests`, `--input-price-per-1m`, `--cache-hit-rate`, `--cache-read-discount`, `--format {markdown,text,json}`, `--json`, `--out` |
+| `prompt-prism agent schema` | Emit Draft 2020-12 Pydantic JSON Schema for agent contracts to stdout | `<campaign\|checkpoint\|round_summary\|verdict\|business_impact\|business_portfolio>` |
 
 ---
 

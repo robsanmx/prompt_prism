@@ -142,11 +142,24 @@ prism agent verify-promotion \
   --min-tier confirmation-validated
 ```
 
-### 6. (Optional) Export 2-Arm Eval Bundles (`export` / `export-skills-eval`) & Contract Schemas (`schema`)
+### 6. (Optional) Business Impact & ROI Reports (`business-impact`), Eval Exports (`export`), and Schemas (`schema`)
 
-Export unmodified `baseline/` vs. patched `winner/` fixtures for Promptfoo (`promptfooconfig.yaml`) or `agent-strace skills eval` (`cases.json`), or emit Draft 2020-12 JSON Schema for `campaign`, `checkpoint`, `round_summary`, or `verdict`:
+Translate a single `verdict.json` (with optional `--summary` / `--campaign`) or an entire `--results-dir` portfolio into jargon-free Markdown, plain text, or JSON executive ROI and risk-protection reports (zero savings fabricated when `promotable=False`), export 2-arm Promptfoo / `skills eval` bundles, or emit Draft 2020-12 JSON Schema (`campaign`, `checkpoint`, `round_summary`, `verdict`, `business_impact`, `business_portfolio`):
 
 ```bash
+prism agent business-impact \
+  --verdict /tmp/prism_audit/verdict.json \
+  --summary /tmp/prism_audit/round_summary.json \
+  --campaign /tmp/prism_audit/campaign.yaml \
+  --monthly-requests 100000 \
+  --format markdown \
+  --out /tmp/prism_audit/business_impact.md
+
+prism agent business-impact \
+  --results-dir /tmp/prism_audits \
+  --cache-hit-rate 0.5 \
+  --json
+
 prism agent export \
   --format promptfoo \
   --repo . \
@@ -162,7 +175,7 @@ prism agent export-skills-eval \
   --out-dir /tmp/prism_audit/skills_eval \
   --skill-name my-skill
 
-prism agent schema campaign
+prism agent schema business_impact
 ```
 
 ## Unified CLI Exit Codes (`ExitCode` — Zero Exit `1`)

@@ -48,6 +48,7 @@ from .workspace import (
 if TYPE_CHECKING:
     from ..core.llm import LLMClient
     from ..core.models import DesignMatrix
+    from .business_impact import BusinessImpactReport
     from .runner import CostEstimate, ReplayArm, ReplayCellResult
     from .stats import (
         ScreeningAttributionResult,
@@ -1400,6 +1401,37 @@ class AgentAudit:
             candidate_bundle_sha256=actual_cand_bundle,
             candidate_patch_sha256=actual_patch_sha,
             llm_calls=0,
+        )
+
+    def business_impact(
+        self,
+        verdict: VerdictV1 | Path | str,
+        summary: RoundSummaryV1 | Path | str | None = None,
+        *,
+        monthly_requests: int = 100_000,
+        input_price_per_1m_usd: float | None = None,
+        cache_hit_rate: float = 0.0,
+        cache_read_discount: float = 0.75,
+    ) -> BusinessImpactReport:
+        """Translate a confirmation verdict into plain-English ROI and risk-protection metrics."""
+        from .business_impact import analyze_business_impact
+
+        eff_summary: RoundSummaryV1 | Path | str | None = summary
+        if (
+            eff_summary is None
+            and self._last_screen is not None
+            and isinstance(verdict, VerdictV1)
+            and verdict.spec_sha256 == self._last_screen.summary.spec_sha256
+        ):
+            eff_summary = self._last_screen.summary
+        return analyze_business_impact(
+            verdict,
+            summary=eff_summary,
+            campaign=self.campaign,
+            monthly_requests=monthly_requests,
+            input_price_per_1m_usd=input_price_per_1m_usd,
+            cache_hit_rate=cache_hit_rate,
+            cache_read_discount=cache_read_discount,
         )
 
 

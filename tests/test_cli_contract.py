@@ -165,6 +165,7 @@ def test_all_non_agent_subcommands_register_json_flag_with_help() -> None:
         ("tests", "review", "import"),
         ("tests", "freeze"),
         ("tests", "stats"),
+        ("agent", "business-impact"),
     )
     for path in required_paths:
         assert path in found_json, f"Subcommand {path} is missing --json flag"
@@ -585,10 +586,13 @@ def test_unified_exit_codes_agent_handler_all_six_buckets(
     """``agent *`` handlers map all error families onto unified ``ExitCode`` {0,2,3,4,5,6}."""
     from prompt_prism.cli.agent.common import _run_handler
 
-    # Exit 0 happy path via `agent schema campaign`
-    rc_ok, out_ok, err_ok = _run_cli(capsys, ["agent", "schema", "campaign"])
-    assert rc_ok == int(ExitCode.OK) == 0, err_ok
-    assert json.loads(out_ok)["$schema"].startswith("https://json-schema.org/")
+    # Exit 0 happy path via `agent schema` models (including business_impact & business_portfolio)
+    for model_name in ("campaign", "business_impact", "business_portfolio"):
+        rc_ok, out_ok, err_ok = _run_cli(capsys, ["agent", "schema", model_name])
+        assert rc_ok == int(ExitCode.OK) == 0, err_ok
+        parsed_schema = json.loads(out_ok)
+        assert parsed_schema["$schema"].startswith("https://json-schema.org/")
+        assert "properties" in parsed_schema
 
     def _failing_handler(_args: argparse.Namespace) -> tuple[Dict[str, Any], int]:
         raise AgentHarnessError.from_code(error_code, f"synthetic {error_code.value}")
@@ -609,6 +613,7 @@ def test_cli_module_size_invariant_zero_exit_1_and_facade_exports() -> None:
     """All CLI modules are <= 650 LOC, facade <= 250 LOC, and zero legacy ``sys.exit(1)`` exist."""
     expected_agent_files = {
         "__init__.py",
+        "business.py",
         "common.py",
         "init_plan.py",
         "screen_confirm.py",
@@ -711,6 +716,7 @@ sys.modules["prompt_prism"] = pkg
 FORBIDDEN = ("pandas", "numpy", "scipy", "statsmodels", "matplotlib", "litellm", "deepeval")
 import prompt_prism.cli.cmd_agent
 import prompt_prism.cli.agent
+import prompt_prism.cli.agent.business
 import prompt_prism.cli.agent.common
 import prompt_prism.cli.agent.init_plan
 import prompt_prism.cli.agent.screen_confirm

@@ -255,6 +255,7 @@ def _handle_plan(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
 
 
 def _handle_schema(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+    from ...agent.business_impact import BusinessImpactReport, PortfolioBusinessImpact
     from ...agent.models import (
         CampaignSpecV1,
         CheckpointRecordV1,
@@ -267,6 +268,8 @@ def _handle_schema(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         "checkpoint": CheckpointRecordV1,
         "round_summary": RoundSummaryV1,
         "verdict": VerdictV1,
+        "business_impact": BusinessImpactReport,
+        "business_portfolio": PortfolioBusinessImpact,
     }
     model_cls = model_map[args.model]
     raw_schema: Dict[str, Any] = model_cls.model_json_schema()
@@ -438,8 +441,18 @@ def register_init_plan_subcommands(
     p_schema.add_argument(
         "model",
         type=str,
-        choices=("campaign", "checkpoint", "round_summary", "verdict"),
-        help="Agent contract model name to emit JSON Schema for (choices: campaign, checkpoint, round_summary, verdict)",
+        choices=(
+            "campaign",
+            "checkpoint",
+            "round_summary",
+            "verdict",
+            "business_impact",
+            "business_portfolio",
+        ),
+        help=(
+            "Agent contract model name to emit JSON Schema for "
+            "(choices: campaign, checkpoint, round_summary, verdict, business_impact, business_portfolio)"
+        ),
     )
     p_schema.set_defaults(_handler=lambda a: _run_handler(_handle_schema, a))
 

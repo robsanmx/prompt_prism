@@ -113,8 +113,29 @@ def test_agent_package_all_lazy_exports_and_type_checking_parity():
         "RubricRuleSet",
         "load_rubric_rules",
         "apply_rubric_rules",
+        "BusinessImpactReport",
+        "ClauseBusinessImpact",
+        "CostProjection",
+        "RiskProtectionSummary",
+        "PortfolioBusinessImpact",
+        "analyze_business_impact",
+        "analyze_business_portfolio",
+        "render_business_markdown",
+        "render_business_text",
     }
     assert expected_v230_symbols.issubset(all_set)
+    for biz_sym in (
+        "BusinessImpactReport",
+        "ClauseBusinessImpact",
+        "CostProjection",
+        "RiskProtectionSummary",
+        "PortfolioBusinessImpact",
+        "analyze_business_impact",
+        "analyze_business_portfolio",
+        "render_business_markdown",
+        "render_business_text",
+    ):
+        assert getattr(prompt_prism, biz_sym) is getattr(agent_pkg, biz_sym)
     for name in sorted(all_set):
         assert hasattr(agent_pkg, name), f"prompt_prism.agent missing {name!r}"
     assert set(dir(agent_pkg)) >= all_set

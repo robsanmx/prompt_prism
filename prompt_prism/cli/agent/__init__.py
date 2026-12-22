@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .business import _handle_business_impact, register_business_subcommands
 from .common import (
     _COMMIT_SHA_RE,
     _emit_json,
@@ -44,7 +45,7 @@ from .verify import (
 
 
 def register_subcommands(subparsers: Any) -> None:
-    """Register ``prism agent {demo, init, plan, screen, confirm, verify-promotion, import, export, export-skills-eval, schema}``."""
+    """Register ``prism agent {demo, init, plan, screen, confirm, verify-promotion, import, export, export-skills-eval, business-impact, schema}``."""
     from ...agent.models import EvidenceTier
 
     tier_choices = [t.value for t in EvidenceTier]
@@ -67,6 +68,7 @@ def register_subcommands(subparsers: Any) -> None:
         agent_sub, tier_choices=tier_choices, default_tier=default_tier
     )
     register_import_export_subcommands(agent_sub)
+    register_business_subcommands(agent_sub)
 
 
 __all__ = [
@@ -75,6 +77,7 @@ __all__ = [
     "_emit_json",
     "_git_run",
     "_git_show_file",
+    "_handle_business_impact",
     "_handle_confirm",
     "_handle_demo",
     "_handle_export",

@@ -20,7 +20,8 @@ plan = audit.plan(screen, holdout=holdout)
 scr = audit.screen(screen, mock=True)
 verdict = audit.confirm(holdout, patch=scr.patch, mock=True, screen=screen)
 verified = audit.verify_promotion(verdict, scr.patch)
-print(plan.design_plan_id, verdict.token_delta, verdict.promotable, verified.verified, verified.evidence_tier.value)
+impact = audit.business_impact(verdict, summary=scr.summary, monthly_requests=250_000)
+print(plan.design_plan_id, verdict.token_delta, verdict.promotable, verified.verified, impact.headline)
 ```
 
 > **Why `allow_uncovered_pruning=True` in the demo:** v3.0.0 defaults to fail-closed `allow_uncovered_pruning=False`, which holds uncovered neutral clauses (such as `f_conversational_tone` in the demo fixture) as `UNTESTED`. Passing `allow_uncovered_pruning=True` enables incumbent-fidelity bloat pruning so both `f_aggressive_auto_export` (`REMOVE_HARMFUL`) and `f_conversational_tone` (`SAFE_TO_PRUNE`) are pruned (`token_delta=-92`, `promotable=True`, `verified=True`).
@@ -72,6 +73,8 @@ verified = audit.verify_promotion(verdict, scr.patch, base_ref="HEAD")
   Verifies a clean git working tree against `base_ref`, validates `patch` and locklist invariants in an isolated workspace, enforces strict `session_id` independence + zero leakage against `screen`, acquires an idempotent `HoldoutLease`, runs paired holdout confirmation, and returns a hash-bound `VerdictV1`.
 - **`.verify_promotion(verdict, patch, *, base_ref="HEAD", min_tier=EvidenceTier.CONFIRMATION_VALIDATED) -> AgentVerifyResult`**
   Zero-LLM offline verification suitable for CI merge gates. Recomputes base & candidate bundle SHA-256 hashes from git `base_ref`, validates unified patch safety (`validate_unified_patch`, `verify_patch_with_git_apply`, `verify_workspace_tree_post_apply`), enforces `validate_locklist()`, checks safety/quality/tier gates, and binds any embedded `PromptStabilityCertificate` envelope. Returns `AgentVerifyResult(verified=True, verdict_id=..., campaign_id=..., base_ref=..., base_commit_sha=..., evidence_tier=..., min_tier=..., candidate_bundle_sha256=..., candidate_patch_sha256=..., llm_calls=0)`.
+- **`.business_impact(verdict, summary=None, *, monthly_requests=100_000, input_price_per_1m_usd=None, cache_hit_rate=0.0, cache_read_discount=0.75) -> BusinessImpactReport`**
+  Translates a `VerdictV1` (or `verdict.json` path) into a plain-English `BusinessImpactReport` with monthly/annual USD savings, cache-aware effective token pricing, payback/ROI multiples, locked guardrail counts from `self.campaign`, and zero fabricated savings for blocked patches (`promotable=False` always yields `$0.00`). Pair with `render_business_markdown(report)`, `render_business_text(report)`, or `analyze_business_portfolio(results_dir)` (lazily exported from `prompt_prism` and `prompt_prism.agent`).
 
 ## Return Models & Errors
 
@@ -80,6 +83,7 @@ All public result models are strictly typed Pydantic v2 models exported from `pr
 - `AgentPlanResult`
 - `AgentScreenResult`
 - `AgentVerifyResult`
+- `BusinessImpactReport`, `PortfolioBusinessImpact`, `ClauseBusinessImpact`, `CostProjection`, `RiskProtectionSummary`
 - `VerdictV1`, `RoundSummaryV1`, `CampaignSpecV1`, `EvidenceTier`
 
 Fail-closed violations raise `AgentHarnessError` with a structured `ErrorCode` (for example `SPAN_NOT_FOUND`, `LOCKLIST_VIOLATION`, `STALE_BASE_REF`, `ARTIFACT_HASH_MISMATCH`, `SPLIT_LEAKAGE`, `SAFETY_REGRESSION`, `TIER_BELOW_MINIMUM`) and deterministic CLI `exit_code`.

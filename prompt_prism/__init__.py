@@ -20,6 +20,17 @@ from ._version import __version__
 if TYPE_CHECKING:
     from . import agent as agent
     from .agent.audit import AgentAudit
+    from .agent.business_impact import (
+        BusinessImpactReport,
+        ClauseBusinessImpact,
+        CostProjection,
+        PortfolioBusinessImpact,
+        RiskProtectionSummary,
+        analyze_business_impact,
+        analyze_business_portfolio,
+        render_business_markdown,
+        render_business_text,
+    )
     from .analysis.diagnostics import (
         CalibratedAttributionAudit,
         CalibratedFactorDiagnostic,
@@ -90,6 +101,15 @@ __all__ = [
     "__version__",
     "agent",
     "AgentAudit",
+    "BusinessImpactReport",
+    "ClauseBusinessImpact",
+    "CostProjection",
+    "RiskProtectionSummary",
+    "PortfolioBusinessImpact",
+    "analyze_business_impact",
+    "analyze_business_portfolio",
+    "render_business_markdown",
+    "render_business_text",
     # Core & Contracts
     "ExitCode",
     "PruningVerdict",
@@ -168,8 +188,20 @@ __all__ = [
 ]
 
 _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
-    # Agent Audit Orchestrator
+    # Agent Audit Orchestrator & Business Impact Translator
     "AgentAudit": (".agent.audit", "AgentAudit"),
+    "BusinessImpactReport": (".agent.business_impact", "BusinessImpactReport"),
+    "ClauseBusinessImpact": (".agent.business_impact", "ClauseBusinessImpact"),
+    "CostProjection": (".agent.business_impact", "CostProjection"),
+    "RiskProtectionSummary": (".agent.business_impact", "RiskProtectionSummary"),
+    "PortfolioBusinessImpact": (".agent.business_impact", "PortfolioBusinessImpact"),
+    "analyze_business_impact": (".agent.business_impact", "analyze_business_impact"),
+    "analyze_business_portfolio": (
+        ".agent.business_impact",
+        "analyze_business_portfolio",
+    ),
+    "render_business_markdown": (".agent.business_impact", "render_business_markdown"),
+    "render_business_text": (".agent.business_impact", "render_business_text"),
     # Core & Contracts
     "ExitCode": (".core.exit_codes", "ExitCode"),
     "PruningVerdict": (".core.verdicts", "PruningVerdict"),
