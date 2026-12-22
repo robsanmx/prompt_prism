@@ -445,3 +445,65 @@ def test_agent_subpackage_packaged_and_lazy_exports():
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_codegraph_gitignored_and_rejected_by_release_check(tmp_path: Path):
+    """Ensure ``.codegraph/`` is gitignored and blocked from built wheels & sdists."""
+    import importlib.util
+    import tarfile
+    import zipfile
+
+    gitignore_lines = [
+        line.strip()
+        for line in (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    ]
+    assert ".codegraph/" in gitignore_lines
+    assert "graphify-out/" in gitignore_lines
+
+    spec = importlib.util.spec_from_file_location(
+        "prompt_prism_release_check_pkg_test",
+        REPO_ROOT / "scripts" / "release_check.py",
+    )
+    assert spec is not None and spec.loader is not None
+    rc_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rc_mod)
+
+    assert ".codegraph" in rc_mod.FORBIDDEN_SEGMENTS
+
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+
+    bad_whl = dist_dir / "prompt_prism-3.2.0-py3-none-any.whl"
+    with zipfile.ZipFile(bad_whl, "w") as zf:
+        for member in rc_mod.WHEEL_REQUIRED_PATHS:
+            zf.writestr(member, "ok")
+        zf.writestr(".codegraph/index.json", "{}")
+        zf.writestr("prompt_prism/.codegraph/cache.meta", "bad")
+
+    bad_sdist = dist_dir / "prompt_prism-3.2.0.tar.gz"
+    with tarfile.open(bad_sdist, "w:gz") as tf:
+        tmp_f = tmp_path / "member.txt"
+        tmp_f.write_text("ok", encoding="utf-8")
+        for member in rc_mod.SDIST_REQUIRED_PATHS:
+            tf.add(tmp_f, arcname=f"prompt_prism-3.2.0/{member}")
+        tf.add(tmp_f, arcname="prompt_prism-3.2.0/.codegraph/symbols.json")
+
+    res = rc_mod.check_dist(dist_dir)
+    assert res["ok"] is False
+    by_kind = {a["kind"]: a for a in res["artifacts"]}
+    assert by_kind["wheel"]["ok"] is False
+    assert {c["path"] for c in by_kind["wheel"]["contaminated"]} == {
+        ".codegraph/index.json",
+        "prompt_prism/.codegraph/cache.meta",
+    }
+    assert all(
+        c["reason"] == "forbidden directory '.codegraph'"
+        for c in by_kind["wheel"]["contaminated"]
+    )
+    assert by_kind["sdist"]["ok"] is False
+    assert by_kind["sdist"]["contaminated"] == [
+        {
+            "path": ".codegraph/symbols.json",
+            "reason": "forbidden directory '.codegraph'",
+        }
+    ]

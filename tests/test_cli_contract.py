@@ -732,3 +732,112 @@ assert not leaked, f"cli.agent submodules leaked heavy modules: {leaked}"
         text=True,
     )
     assert res_pkg.returncode == 0, res_pkg.stderr + res_pkg.stdout
+
+
+def test_cli_agent_single_source_on_agent_audit_and_zero_duplicate_git_helpers() -> (
+    None
+):
+    """CLI agent handlers delegate to ``AgentAudit`` and share canonical git/patch helpers."""
+    from prompt_prism.agent import _audit_verify, audit
+    from prompt_prism.cli import cmd_agent
+
+    # 1. Exact object identity across _audit_verify, audit, and cli.cmd_agent re-exports
+    assert cmd_agent._git_run is audit._git_run is _audit_verify._git_run
+    assert (
+        cmd_agent._resolve_git_context
+        is audit._resolve_git_context
+        is _audit_verify._resolve_git_context
+    )
+    assert (
+        cmd_agent._git_show_file is audit._git_show_file is _audit_verify._git_show_file
+    )
+    assert (
+        cmd_agent._apply_patch_in_temp_dir
+        is audit._apply_patch_in_temp_dir
+        is _audit_verify._apply_patch_in_temp_dir
+    )
+    assert cmd_agent._load_campaign_yaml is _audit_verify.load_campaign_yaml
+
+    # 2. AST guard: canonical git/patch helper defs exist ONLY in prompt_prism/agent/_audit_verify.py
+    canonical_file = "prompt_prism/agent/_audit_verify.py"
+    canonical_helpers = {
+        "_git_run",
+        "_resolve_git_context",
+        "_git_show_file",
+        "_apply_patch_in_temp_dir",
+    }
+    pkg_root = REPO_ROOT / "prompt_prism"
+    duplicates: List[tuple[str, int, str]] = []
+    found_canonical: set[str] = set()
+    for py_file in sorted(pkg_root.rglob("*.py")):
+        rel = py_file.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name in canonical_helpers
+            ):
+                if rel == canonical_file:
+                    found_canonical.add(node.name)
+                else:
+                    duplicates.append((rel, node.lineno, node.name))
+    assert found_canonical == canonical_helpers
+    assert (
+        duplicates == []
+    ), f"Duplicate git/patch helper definitions outside {canonical_file}: {duplicates}"
+
+    # 3. AST guard: _handle_{plan,screen,confirm,verify_promotion} delegate to AgentAudit
+    #    instead of duplicating lower-level orchestration calls.
+    forbidden_callees = {
+        "run_replay_matrix",
+        "evaluate_confirmation",
+        "check_synthesized_vertex",
+        "validate_locklist",
+        "estimate_run_cost",
+        "select_screening_design",
+        "acquire_holdout_lease",
+        "splice_campaign",
+        "emit_unified_diff",
+        "run_screening_attribution",
+        "build_round_summary",
+    }
+    handler_targets = (
+        (AGENT_CLI_DIR / "init_plan.py", "_handle_plan"),
+        (AGENT_CLI_DIR / "screen_confirm.py", "_handle_screen"),
+        (AGENT_CLI_DIR / "screen_confirm.py", "_handle_confirm"),
+        (AGENT_CLI_DIR / "verify.py", "_handle_verify_promotion"),
+    )
+    for mod_path, fn_name in handler_targets:
+        tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
+        fn_node = next(
+            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_name
+        )
+        referenced_names: set[str] = set()
+        for sub in ast.walk(fn_node):
+            if isinstance(sub, ast.Name):
+                referenced_names.add(sub.id)
+            elif isinstance(sub, ast.Attribute):
+                referenced_names.add(sub.attr)
+            elif isinstance(sub, ast.ImportFrom):
+                for alias in sub.names:
+                    referenced_names.add(alias.name)
+        assert (
+            "AgentAudit" in referenced_names
+        ), f"{mod_path.name}:{fn_name} must delegate to AgentAudit"
+        leaked_callees = sorted(referenced_names & forbidden_callees)
+        assert (
+            leaked_callees == []
+        ), f"{mod_path.name}:{fn_name} duplicates lower-level orchestration: {leaked_callees}"
+
+    # 4. Analysis modules also stay <= 650 LOC
+    analysis_oversized = [
+        (
+            p.relative_to(REPO_ROOT).as_posix(),
+            len(p.read_text(encoding="utf-8").splitlines()),
+        )
+        for p in sorted((pkg_root / "analysis").glob("*.py"))
+        if len(p.read_text(encoding="utf-8").splitlines()) > 650
+    ]
+    assert (
+        analysis_oversized == []
+    ), f"Analysis modules exceeding 650 LOC: {analysis_oversized}"

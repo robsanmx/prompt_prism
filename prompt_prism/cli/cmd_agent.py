@@ -1,7 +1,7 @@
 """Thin facade for ``prism agent`` / ``prompt-prism agent`` CLI subcommands.
 
 Implementation lives in the modular :mod:`prompt_prism.cli.agent` subpackage
-(all top-level imports remain strictly stdlib so CLI cold-start stays pure).
+(zero heavy scientific/provider top-level imports so CLI cold-start stays pure).
 """
 
 from __future__ import annotations

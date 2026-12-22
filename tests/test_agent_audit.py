@@ -462,3 +462,293 @@ def test_agent_audit_mcp_json_hand_edited_patch_and_verify_guards(tmp_path: Path
             verdict, hand_patch
         )
     assert exc_ng.value.code == ErrorCode.STALE_BASE_REF
+
+
+def test_cli_and_agent_audit_parity_across_plan_screen_confirm_and_verify(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    """CLI ``agent {plan, screen, confirm, verify-promotion}`` matches ``AgentAudit`` bit-for-bit."""
+    import json
+
+    from prompt_prism.agent.models import RoundSummaryV1, VerdictV1
+    from prompt_prism.cli.main import main as cli_main
+
+    def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+        capsys.readouterr()
+        rc = 0
+        try:
+            cli_main(argv)
+        except SystemExit as exc:
+            rc = int(exc.code) if isinstance(exc.code, int) else 1
+        captured = capsys.readouterr()
+        return rc, captured.out, captured.err
+
+    repo = scaffold_demo_workspace(tmp_path / "parity_repo")
+    screen = repo / "screen.jsonl"
+    holdout = repo / "holdout.jsonl"
+    cli_dir = tmp_path / "cli_out"
+    api_dir = tmp_path / "api_out"
+    camp_path = cli_dir / "campaign.yaml"
+
+    rc_init, _, err_init = _run_cli(
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(repo),
+            "--artifacts",
+            "SKILL.md",
+            "--screen",
+            str(screen),
+            "--holdout",
+            str(holdout),
+            "--equivalence-margin",
+            "0.10",
+            "--allow-uncovered-pruning",
+            "--out",
+            str(camp_path),
+        ]
+    )
+    assert rc_init == 0, err_init
+
+    audit = AgentAudit.from_campaign(repo, camp_path)
+
+    # 1. plan parity
+    rc_plan, out_plan, err_plan = _run_cli(
+        ["agent", "plan", "--campaign", str(camp_path), "--repo", str(repo)]
+    )
+    assert rc_plan == 0, err_plan
+    cli_plan = json.loads(out_plan)
+    api_plan = audit.plan(screen, holdout=holdout)
+
+    assert set(cli_plan.keys()) == {
+        "ok",
+        "command",
+        "campaign_id",
+        "spec_sha256",
+        "design_plan_id",
+        "design_resolution",
+        "num_factors",
+        "num_arms",
+        "n_screen_checkpoints",
+        "n_screen_sessions",
+        "deduplicated_screen_ids",
+        "dropped_checkpoint_ids",
+        "screen_cost_estimate",
+        "holdout_cost_estimate",
+        "n_holdout_sessions",
+        "target_evidence_tier",
+        "attainable_tier",
+        "meets_target_tier",
+        "within_budget",
+    }
+    assert cli_plan["ok"] is True
+    assert cli_plan["command"] == "plan"
+    assert cli_plan["campaign_id"] == api_plan.campaign_id
+    assert cli_plan["spec_sha256"] == api_plan.spec_sha256
+    assert cli_plan["design_plan_id"] == api_plan.design_plan_id
+    assert cli_plan["num_factors"] == api_plan.num_factors
+    assert cli_plan["num_arms"] == api_plan.num_arms
+    assert cli_plan["n_screen_checkpoints"] == api_plan.n_screen_checkpoints
+    assert cli_plan["n_screen_sessions"] == api_plan.n_screen_sessions
+    assert cli_plan["n_holdout_sessions"] == api_plan.n_holdout_sessions
+    assert cli_plan["target_evidence_tier"] == api_plan.target_evidence_tier.value
+    assert cli_plan["attainable_tier"] == (
+        api_plan.attainable_tier.value if api_plan.attainable_tier else None
+    )
+    assert cli_plan["meets_target_tier"] == api_plan.meets_target_tier
+    assert cli_plan["within_budget"] == api_plan.within_budget
+    assert cli_plan["screen_cost_estimate"] == api_plan.screen_cost_estimate.model_dump(
+        mode="json"
+    )
+    assert api_plan.holdout_cost_estimate is not None
+    assert cli_plan[
+        "holdout_cost_estimate"
+    ] == api_plan.holdout_cost_estimate.model_dump(mode="json")
+
+    # 2. screen parity
+    rc_scr, out_scr, err_scr = _run_cli(
+        [
+            "agent",
+            "screen",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--out-dir",
+            str(cli_dir),
+            "--mock",
+            "--n-sign-flip",
+            "50",
+            "--seed",
+            "42",
+            "--max-workers",
+            "1",
+        ]
+    )
+    assert rc_scr == 0, err_scr
+    cli_summary = RoundSummaryV1.model_validate_json(out_scr)
+    api_scr = audit.screen(
+        screen,
+        mock=True,
+        out_dir=api_dir,
+        n_sign_flip=50,
+        seed=42,
+        max_workers=1,
+    )
+    assert cli_summary.synthesized_levels == api_scr.summary.synthesized_levels
+    assert cli_summary.vertex_status == api_scr.summary.vertex_status
+    assert {f.factor_id: f.decision for f in cli_summary.factors} == {
+        f.factor_id: f.decision for f in api_scr.summary.factors
+    }
+    assert (cli_dir / "candidate.patch").read_text(encoding="utf-8") == api_scr.patch
+
+    # 3. confirm parity (CLI vs AgentAudit.confirm(summary=...))
+    rc_conf, out_conf, err_conf = _run_cli(
+        [
+            "agent",
+            "confirm",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--out-dir",
+            str(cli_dir),
+            "--mock",
+            "--max-workers",
+            "1",
+        ]
+    )
+    assert rc_conf == 0, err_conf
+    cli_conf_payload = json.loads(out_conf)
+    assert set(cli_conf_payload.keys()) == {
+        "ok",
+        "command",
+        "verdict_path",
+        "candidate_patch_path",
+        "verdict",
+    }
+    cli_verdict = VerdictV1.model_validate(cli_conf_payload["verdict"])
+
+    fresh_audit = AgentAudit.from_campaign(repo, camp_path)
+    api_verdict = fresh_audit.confirm(
+        holdout,
+        summary=api_dir / "round_summary.json",
+        mock=True,
+        screen=screen,
+        out_dir=api_dir,
+        max_workers=1,
+    )
+    assert cli_verdict.promotable is api_verdict.promotable is True
+    assert cli_verdict.evidence_tier == api_verdict.evidence_tier
+    assert cli_verdict.base_commit_sha == api_verdict.base_commit_sha
+    assert cli_verdict.base_bundle_sha256 == api_verdict.base_bundle_sha256
+    assert cli_verdict.candidate_bundle_sha256 == api_verdict.candidate_bundle_sha256
+    assert cli_verdict.candidate_patch_sha256 == api_verdict.candidate_patch_sha256
+    assert cli_verdict.selected_levels == api_verdict.selected_levels
+    assert cli_verdict.factor_decisions == api_verdict.factor_decisions
+    assert cli_verdict.quality_delta == pytest.approx(api_verdict.quality_delta)
+    assert cli_verdict.token_delta == api_verdict.token_delta
+    assert cli_verdict.noise_floor_rms == pytest.approx(api_verdict.noise_floor_rms)
+
+    # AgentAudit.confirm edge guards: mutual exclusion, missing candidate, missing summary, selected_levels + summary
+    with pytest.raises(AgentHarnessError) as exc_both:
+        fresh_audit.confirm(
+            holdout,
+            patch=api_scr.patch,
+            selected_levels=api_scr.summary.synthesized_levels,
+            mock=True,
+        )
+    assert exc_both.value.code == ErrorCode.INVALID_SCHEMA
+
+    with pytest.raises(AgentHarnessError) as exc_none:
+        fresh_audit.confirm(holdout, mock=True)
+    assert exc_none.value.code == ErrorCode.INVALID_SCHEMA
+
+    with pytest.raises(AgentHarnessError) as exc_miss_sum:
+        fresh_audit.confirm(
+            holdout, summary=tmp_path / "missing_summary.json", mock=True
+        )
+    assert exc_miss_sum.value.code == ErrorCode.SPAN_NOT_FOUND
+
+    # selected_levels + summary preserves summary.noise_floor_rms without overriding selected_levels
+    lvls_verdict = fresh_audit.confirm(
+        holdout,
+        selected_levels=api_scr.summary.synthesized_levels,
+        summary=api_scr.summary,
+        mock=True,
+        screen=screen,
+        max_workers=1,
+    )
+    assert lvls_verdict.noise_floor_rms == pytest.approx(
+        api_scr.summary.noise_floor_rms
+    )
+    assert lvls_verdict.factor_decisions == {}
+
+    # 4. verify-promotion parity (pass + fail-closed error codes)
+    rc_ver, out_ver, err_ver = _run_cli(
+        [
+            "agent",
+            "verify-promotion",
+            "--repo",
+            str(repo),
+            "--base-ref",
+            "HEAD",
+            "--verdict",
+            str(cli_dir / "verdict.json"),
+            "--campaign",
+            str(camp_path),
+        ]
+    )
+    assert rc_ver == 0, err_ver
+    cli_ver = json.loads(out_ver)
+    api_ver = fresh_audit.verify_promotion(
+        cli_dir / "verdict.json",
+        cli_dir / "candidate.patch",
+        base_ref="HEAD",
+    )
+    assert set(cli_ver.keys()) == {
+        "ok",
+        "command",
+        "verified",
+        "campaign_id",
+        "base_ref",
+        "base_commit_sha",
+        "evidence_tier",
+        "min_tier",
+        "verdict_sha256",
+        "candidate_patch_sha256",
+        "llm_calls",
+    }
+    assert cli_ver["verified"] is api_ver.verified is True
+    assert cli_ver["campaign_id"] == api_ver.campaign_id
+    assert cli_ver["base_commit_sha"] == api_ver.base_commit_sha
+    assert cli_ver["evidence_tier"] == api_ver.evidence_tier.value
+    assert cli_ver["min_tier"] == api_ver.min_tier.value
+    assert cli_ver["verdict_sha256"] == api_ver.verdict_id
+    assert cli_ver["candidate_patch_sha256"] == api_ver.candidate_patch_sha256
+    assert cli_ver["llm_calls"] == api_ver.llm_calls == 0
+
+    # Fail-closed error parity on tampered patch
+    bad_patch = tmp_path / "tampered.patch"
+    bad_patch.write_text(api_scr.patch + "\n# tamper\n", encoding="utf-8")
+    rc_bad, out_bad, _ = _run_cli(
+        [
+            "agent",
+            "verify-promotion",
+            "--repo",
+            str(repo),
+            "--base-ref",
+            "HEAD",
+            "--verdict",
+            str(cli_dir / "verdict.json"),
+            "--patch",
+            str(bad_patch),
+            "--campaign",
+            str(camp_path),
+        ]
+    )
+    with pytest.raises(AgentHarnessError) as exc_api_bad:
+        fresh_audit.verify_promotion(cli_dir / "verdict.json", bad_patch)
+    assert rc_bad == exc_api_bad.value.exit_code
+    assert json.loads(out_bad)["error"]["code"] == exc_api_bad.value.code.value

@@ -13,7 +13,7 @@ Verifies:
    - ``prompt_prism/__main__.py``
    - ``prompt_prism/agent/fixtures/warehouse_query/{SKILL.md,screen.jsonl,holdout.jsonl}``
    - Canonical ``skills/prompt-prism/SKILL.md`` (in sdist ``.tar.gz``)
-   - ZERO ``.db`` / ``.sqlite`` / ``.sqlite3`` / ``.png`` / ``graphify-out`` / ``.env`` contamination
+   - ZERO ``.db`` / ``.sqlite`` / ``.sqlite3`` / ``.png`` / ``graphify-out`` / ``.codegraph`` / ``.env`` contamination
 3. Optional ``--verify-benchmarks`` invoking ``benchmarks/real_agent_audit/verify_all.py``
    offline with all provider API keys stripped.
 
@@ -57,7 +57,7 @@ SDIST_REQUIRED_PATHS: Tuple[str, ...] = (
 )
 
 FORBIDDEN_SUFFIXES: Tuple[str, ...] = (".db", ".sqlite", ".sqlite3", ".png")
-FORBIDDEN_SEGMENTS: Tuple[str, ...] = ("graphify-out",)
+FORBIDDEN_SEGMENTS: Tuple[str, ...] = ("graphify-out", ".codegraph")
 
 
 def _normalize_member_path(member_path: str) -> str:

@@ -1,4 +1,4 @@
-"""Modular CLI subcommand package for ``prompt-prism agent`` (stdlib-only top-level imports)."""
+"""Modular CLI subcommand package for ``prompt-prism agent`` (zero heavy top-level imports)."""
 
 from __future__ import annotations
 

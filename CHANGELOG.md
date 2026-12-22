@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.2.0] - 2026-12-22
+
+### Changed
+- **Single-Source CLI → `AgentAudit` Orchestration Unification (`prompt_prism/agent/_audit_verify.py`, `prompt_prism/agent/audit.py`, `prompt_prism/cli/agent/{common,init_plan,screen_confirm,verify}.py`):**
+  - Unified all four duplicated CLI/API orchestration paths (`plan`, `screen`, `confirm`, and `verify-promotion`) onto `AgentAudit` as the single source of truth, extending `AgentAudit.confirm()` with optional `selected_levels`, `summary` (`RoundSummaryV1 | Path | str`), `on_progress`, and campaign-default `max_workers: int | None = None` while preserving 100% of existing Python API signatures, CLI flags, JSON stdout contracts, stderr logs, and unified `ExitCode` mappings.
+  - Extracted canonical git, unified-patch, campaign-YAML, and offline promotion verification helpers (`_git_run`, `_resolve_git_context`, `_git_show_file`, `_apply_patch_in_temp_dir`, `load_campaign_yaml`, `verify_promotion_artifacts`) into `prompt_prism/agent/_audit_verify.py` and re-exported them directly in `agent/audit.py`, `cli/agent/`, and `cli/cmd_agent.py` (eliminating duplicate helper implementations and cutting 791 net LOC across `cli/agent/` — 592 net LOC across `cli/agent/` + `agent/` — while keeping `prompt-prism --version` and `cli.agent` free of heavy scientific/provider imports).
+
+### Added
+- **CodeGraph Hygiene & Packaging Contamination Guard (`.gitignore`, `scripts/release_check.py`, `tests/test_packaging.py`):** Added `.codegraph/` to `.gitignore` and `".codegraph"` to `FORBIDDEN_SEGMENTS` in `scripts/release_check.py` so local CodeGraph indexes can never contaminate built `.whl` or `.tar.gz` distributions.
+- **CLI ↔ `AgentAudit` Parity & Single-Source Invariant Tests (`tests/test_agent_audit.py`, `tests/test_cli_contract.py`):** Added end-to-end parity tests across `plan`, `screen`, `confirm`, and `verify-promotion` (happy paths and fail-closed gates) plus AST/identity guards preventing duplicate git/patch helper definitions or CLI orchestration drift.
+
+---
+
 ## [3.1.0] - 2026-12-21
 
 ### Added

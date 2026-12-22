@@ -1,0 +1,621 @@
+"""Canonical git, unified-patch, campaign-YAML, and promotion verification helpers.
+
+Single source of truth shared by :class:`prompt_prism.agent.audit.AgentAudit`
+and the ``prompt-prism agent`` CLI subpackage. Top-level imports stay strictly
+free of heavy scientific or LLM provider packages (``pandas``, ``numpy``,
+``scipy``, ``matplotlib``, ``statsmodels``, ``litellm``, ``deepeval``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import tempfile
+from pathlib import Path
+from typing import AbstractSet, Any, Mapping, Sequence
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from .errors import AgentHarnessError, ErrorCode
+from .models import (
+    CampaignSpecV1,
+    EvidenceTier,
+    SurfaceType,
+    VerdictV1,
+    _validate_rel_path,
+    canonical_bundle_sha256,
+)
+from .patch_utils import (
+    run_git,
+    validate_git_ref,
+    validate_unified_patch,
+    verify_patch_with_git_apply,
+    verify_workspace_tree_post_apply,
+)
+
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+
+
+class AgentVerifyResult(BaseModel):
+    """Typed offline zero-LLM promotion verification result."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    verified: bool
+    verdict_id: str
+    campaign_id: str
+    base_ref: str
+    base_commit_sha: str
+    evidence_tier: EvidenceTier
+    min_tier: EvidenceTier
+    candidate_bundle_sha256: str
+    candidate_patch_sha256: str
+    llm_calls: int = 0
+
+
+def load_campaign_yaml(path: Path) -> CampaignSpecV1:
+    """Load and validate a :class:`CampaignSpecV1` from YAML or JSON."""
+    import yaml
+
+    camp_path = Path(path)
+    if not camp_path.is_file():
+        raise AgentHarnessError.from_code(
+            ErrorCode.SPAN_NOT_FOUND,
+            f"Campaign file not found: {camp_path}",
+            {"campaign_path": str(camp_path)},
+        )
+    raw_text = camp_path.read_text(encoding="utf-8")
+    try:
+        data = yaml.safe_load(raw_text)
+    except yaml.YAMLError as exc:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"Failed to parse campaign YAML '{camp_path}': {exc}",
+        ) from exc
+    if not isinstance(data, dict):
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"Campaign file '{camp_path}' must decode to a mapping.",
+        )
+    try:
+        return CampaignSpecV1.model_validate(data)
+    except (ValidationError, ValueError) as exc:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"Invalid campaign YAML '{camp_path}': {exc}",
+        ) from exc
+
+
+def _git_run(repo_root: Path, git_args: Sequence[str]) -> tuple[int, str, str]:
+    proc = run_git(repo_root, git_args)
+    return (
+        proc.returncode,
+        proc.stdout.decode("utf-8", errors="replace"),
+        proc.stderr.decode("utf-8", errors="replace"),
+    )
+
+
+def _resolve_git_context(repo_root: Path, base_ref: str) -> tuple[Path, str, str]:
+    """Return ``(git_toplevel, rel_prefix, base_commit_sha)`` for ``repo_root`` at ``base_ref``."""
+    safe_ref = validate_git_ref(base_ref)
+    if not repo_root.is_dir():
+        raise AgentHarnessError.from_code(
+            ErrorCode.STALE_BASE_REF,
+            f"Repository directory not found: '{repo_root}'.",
+            {"repo": str(repo_root), "base_ref": base_ref},
+        )
+    rc_top, out_top, err_top = _git_run(repo_root, ["rev-parse", "--show-toplevel"])
+    if rc_top != 0:
+        raise AgentHarnessError.from_code(
+            ErrorCode.STALE_BASE_REF,
+            f"'{repo_root}' is not inside a git repository: {err_top.strip()}",
+            {"repo": str(repo_root), "base_ref": base_ref},
+        )
+    git_top = Path(out_top.strip()).resolve()
+    try:
+        rel_sub = repo_root.resolve().relative_to(git_top).as_posix()
+    except ValueError as exc:
+        raise AgentHarnessError.from_code(
+            ErrorCode.STALE_BASE_REF,
+            f"Cannot compute repo prefix relative to git root '{git_top}': {exc}",
+        ) from exc
+    prefix = "" if rel_sub in ("", ".") else f"{rel_sub}/"
+
+    rc_sha, out_sha, err_sha = _git_run(
+        git_top,
+        ["rev-parse", "--verify", "--end-of-options", f"{safe_ref}^{{commit}}"],
+    )
+    resolved_sha = out_sha.strip()
+    if rc_sha != 0 or not _COMMIT_SHA_RE.fullmatch(resolved_sha):
+        raise AgentHarnessError.from_code(
+            ErrorCode.STALE_BASE_REF,
+            f"Cannot resolve git base ref '{base_ref}': {err_sha.strip()}",
+            {"repo": str(repo_root), "base_ref": base_ref},
+        )
+    return git_top, prefix, resolved_sha
+
+
+def _git_show_file(git_top: Path, base_commit_sha: str, git_rel_path: str) -> str:
+    safe_sha = validate_git_ref(base_commit_sha)
+    if not _COMMIT_SHA_RE.fullmatch(safe_sha):
+        raise AgentHarnessError.from_code(
+            ErrorCode.STALE_BASE_REF,
+            f"Expected resolved 40/64-hex commit SHA for git show, got {base_commit_sha!r}.",
+            {"base_commit_sha": base_commit_sha, "path": git_rel_path},
+        )
+    try:
+        norm_rel = _validate_rel_path(git_rel_path)
+    except ValueError as exc:
+        raise AgentHarnessError.from_code(
+            ErrorCode.STALE_BASE_REF,
+            f"Invalid repository path for git show: {git_rel_path!r}: {exc}",
+            {"base_commit_sha": safe_sha, "path": git_rel_path},
+        ) from exc
+    spec = f"{safe_sha}:{norm_rel}"
+    rc, out, err = _git_run(git_top, ["show", "--end-of-options", spec])
+    if rc != 0:
+        raise AgentHarnessError.from_code(
+            ErrorCode.STALE_BASE_REF,
+            f"Failed to read '{spec}' via git show: {err.strip()}",
+            {"base_commit_sha": safe_sha, "path": norm_rel},
+        )
+    return out
+
+
+def _apply_patch_in_temp_dir(
+    base_files: Mapping[str, str],
+    patch_bytes: bytes,
+    *,
+    allowed_patch_paths: AbstractSet[str] | None = None,
+) -> dict[str, str]:
+    """Verify and apply ``candidate.patch`` cleanly in an isolated temp directory."""
+    key_map: dict[str, str] = {}
+    norm_base: dict[str, str] = {}
+    for rel, content in base_files.items():
+        try:
+            norm_rel = _validate_rel_path(rel)
+        except ValueError as exc:
+            raise AgentHarnessError.from_code(
+                ErrorCode.ARTIFACT_HASH_MISMATCH,
+                f"Unsafe base artifact path: {rel!r}: {exc}",
+                {"path": rel},
+            ) from exc
+        if any(part in ("", ".", "..") for part in norm_rel.split("/")):
+            raise AgentHarnessError.from_code(
+                ErrorCode.ARTIFACT_HASH_MISMATCH,
+                f"Non-canonical base artifact path: {rel!r}.",
+                {"path": rel},
+            )
+        key_map[rel] = norm_rel
+        norm_base[norm_rel] = content
+
+    expected_ws_files = set(norm_base)
+    allowed = (
+        set(allowed_patch_paths)
+        if allowed_patch_paths is not None
+        else set(expected_ws_files)
+    )
+    validate_unified_patch(patch_bytes, allowed)
+
+    if not patch_bytes.strip():
+        return dict(base_files)
+
+    with (
+        tempfile.TemporaryDirectory(prefix="prism_audit_ws_") as ws_tmp,
+        tempfile.TemporaryDirectory(prefix="prism_audit_patch_") as patch_tmp,
+    ):
+        tmp_root = Path(ws_tmp).resolve()
+        for norm_rel, content in norm_base.items():
+            dest = (tmp_root / norm_rel).resolve()
+            if not dest.is_relative_to(tmp_root):
+                raise AgentHarnessError.from_code(
+                    ErrorCode.ARTIFACT_HASH_MISMATCH,
+                    f"Base artifact path escapes temp workspace: {norm_rel!r}.",
+                    {"path": norm_rel},
+                )
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+
+        rc_init, _, err_init = _git_run(tmp_root, ["init", "-q"])
+        if rc_init != 0:
+            raise AgentHarnessError.from_code(
+                ErrorCode.STALE_BASE_REF,
+                f"Failed to initialize isolated verification workspace: {err_init.strip()}",
+            )
+
+        patch_file = Path(patch_tmp).resolve() / "candidate.patch"
+        patch_file.write_bytes(patch_bytes)
+
+        verify_patch_with_git_apply(tmp_root, patch_file, allowed)
+
+        rc_chk, _, err_chk = _git_run(
+            tmp_root, ["apply", "--check", "--", str(patch_file)]
+        )
+        if rc_chk != 0:
+            raise AgentHarnessError.from_code(
+                ErrorCode.STALE_BASE_REF,
+                f"candidate.patch does not apply cleanly to base closure: {err_chk.strip()}",
+            )
+
+        rc_app, _, err_app = _git_run(tmp_root, ["apply", "--", str(patch_file)])
+        if rc_app != 0:
+            raise AgentHarnessError.from_code(
+                ErrorCode.STALE_BASE_REF,
+                f"candidate.patch failed to apply in isolated workspace: {err_app.strip()}",
+            )
+
+        verify_workspace_tree_post_apply(tmp_root, expected_ws_files)
+
+        return {
+            rel: (tmp_root / norm_rel).read_text(encoding="utf-8")
+            for rel, norm_rel in key_map.items()
+        }
+
+
+def _read_patch_bytes(patch: str | Path) -> bytes:
+    if isinstance(patch, Path):
+        if not patch.is_file():
+            raise AgentHarnessError.from_code(
+                ErrorCode.SPAN_NOT_FOUND,
+                f"Candidate patch file not found: {patch}",
+                {"patch_path": str(patch)},
+            )
+        return patch.read_bytes()
+    return patch.encode("utf-8")
+
+
+def _infer_levels_from_patched_files(
+    campaign: CampaignSpecV1,
+    patched_files: Mapping[str, str],
+) -> dict[str, int]:
+    levels: dict[str, int] = {}
+    parsed_json_cache: dict[str, list[dict[str, Any]]] = {}
+    for factor in campaign.factors:
+        content = patched_files.get(factor.file_path, "")
+        if (
+            factor.surface_type == SurfaceType.MCP_TOOLS
+            and factor.file_path.lower().endswith(".json")
+        ):
+            if factor.file_path not in parsed_json_cache:
+                try:
+                    raw = json.loads(content)
+                    if isinstance(raw, list):
+                        parsed_json_cache[factor.file_path] = [
+                            x for x in raw if isinstance(x, dict)
+                        ]
+                    elif isinstance(raw, dict) and isinstance(raw.get("tools"), list):
+                        parsed_json_cache[factor.file_path] = [
+                            x for x in raw["tools"] if isinstance(x, dict)
+                        ]
+                    else:
+                        parsed_json_cache[factor.file_path] = []
+                except json.JSONDecodeError:
+                    parsed_json_cache[factor.file_path] = []
+            found = False
+            for entry in parsed_json_cache[factor.file_path]:
+                target = (
+                    entry["function"]
+                    if isinstance(entry.get("function"), dict)
+                    else entry
+                )
+                t_name = target.get("name")
+                t_desc = target.get("description")
+                if (
+                    (factor.tool_name is None or t_name == factor.tool_name)
+                    and isinstance(t_desc, str)
+                    and factor.verbatim_text in t_desc
+                ):
+                    found = True
+                    break
+            levels[factor.factor_id] = 1 if found else 0
+        else:
+            levels[factor.factor_id] = 1 if factor.verbatim_text in content else 0
+    return levels
+
+
+def verify_promotion_artifacts(
+    repo_root: Path,
+    campaign: CampaignSpecV1,
+    verdict: VerdictV1 | Path | str,
+    patch: str | Path,
+    *,
+    base_ref: str = "HEAD",
+    min_tier: EvidenceTier | str = EvidenceTier.CONFIRMATION_VALIDATED,
+) -> AgentVerifyResult:
+    """Offline zero-LLM verification of patch integrity, locklist, bundle SHAs, and stability cert."""
+    from ..core.models import PromptStabilityCertificate
+    from .stats import build_verdict_stability_envelope
+    from .workspace import validate_locklist
+
+    eff_min_tier = (
+        min_tier if isinstance(min_tier, EvidenceTier) else EvidenceTier(str(min_tier))
+    )
+
+    if isinstance(verdict, VerdictV1):
+        resolved_verdict = verdict
+    else:
+        v_path = Path(verdict)
+        if not v_path.is_file():
+            raise AgentHarnessError.from_code(
+                ErrorCode.SPAN_NOT_FOUND,
+                f"Verdict file not found: {v_path}",
+                {"verdict_path": str(v_path)},
+            )
+        resolved_verdict = VerdictV1.model_validate_json(
+            v_path.read_text(encoding="utf-8")
+        )
+
+    patch_bytes = _read_patch_bytes(patch)
+    actual_patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+    if actual_patch_sha != resolved_verdict.candidate_patch_sha256:
+        raise AgentHarnessError.from_code(
+            ErrorCode.ARTIFACT_HASH_MISMATCH,
+            "candidate.patch SHA-256 does not match verdict.candidate_patch_sha256.",
+            {
+                "expected": resolved_verdict.candidate_patch_sha256,
+                "actual": actual_patch_sha,
+            },
+        )
+
+    if campaign.spec_sha256() != resolved_verdict.spec_sha256:
+        raise AgentHarnessError.from_code(
+            ErrorCode.ARTIFACT_HASH_MISMATCH,
+            "campaign spec_sha256 does not match verdict.spec_sha256.",
+            {
+                "expected": resolved_verdict.spec_sha256,
+                "actual": campaign.spec_sha256(),
+            },
+        )
+    if campaign.model_id != resolved_verdict.model_id:
+        raise AgentHarnessError.from_code(
+            ErrorCode.ARTIFACT_HASH_MISMATCH,
+            "campaign model_id does not match verdict.model_id.",
+            {
+                "expected": resolved_verdict.model_id,
+                "actual": campaign.model_id,
+            },
+        )
+    if campaign.scoring.policy_sha256() != resolved_verdict.parser_hash:
+        raise AgentHarnessError.from_code(
+            ErrorCode.ARTIFACT_HASH_MISMATCH,
+            "Scoring policy hash does not match verdict.parser_hash.",
+        )
+    if campaign.decoding_sha256() != resolved_verdict.decoding_sha256:
+        raise AgentHarnessError.from_code(
+            ErrorCode.ARTIFACT_HASH_MISMATCH,
+            "Decoding config hash does not match verdict.decoding_sha256.",
+        )
+
+    git_top, prefix, actual_base_sha = _resolve_git_context(repo_root, base_ref)
+    if actual_base_sha != resolved_verdict.base_commit_sha:
+        raise AgentHarnessError.from_code(
+            ErrorCode.STALE_BASE_REF,
+            f"Base ref '{base_ref}' resolved to {actual_base_sha}, "
+            f"expected verdict.base_commit_sha={resolved_verdict.base_commit_sha}.",
+            {
+                "base_ref": base_ref,
+                "expected_base_commit_sha": resolved_verdict.base_commit_sha,
+                "actual_base_commit_sha": actual_base_sha,
+            },
+        )
+
+    artifact_paths = list(
+        dict.fromkeys(
+            [
+                *campaign.artifact_paths,
+                *(s.file_path for s in campaign.immutable_spans),
+            ]
+        )
+    )
+    base_files: dict[str, str] = {}
+    for rel in artifact_paths:
+        norm_rel = rel.strip().replace("\\", "/")
+        base_files[norm_rel] = _git_show_file(
+            git_top, actual_base_sha, f"{prefix}{norm_rel}"
+        )
+
+    base_bundle_paths = list(campaign.artifact_paths)
+    base_bundle_set = set(base_bundle_paths)
+    actual_base_bundle = canonical_bundle_sha256(
+        {p: base_files[p] for p in base_bundle_paths}
+    )
+    if actual_base_bundle != resolved_verdict.base_bundle_sha256:
+        raise AgentHarnessError.from_code(
+            ErrorCode.STALE_BASE_REF,
+            "Base artifact bundle SHA-256 at base_ref does not match verdict.base_bundle_sha256.",
+            {
+                "expected": resolved_verdict.base_bundle_sha256,
+                "actual": actual_base_bundle,
+            },
+        )
+
+    patched_files = _apply_patch_in_temp_dir(
+        base_files, patch_bytes, allowed_patch_paths=base_bundle_set
+    )
+    for rel in base_files:
+        if rel not in base_bundle_set and patched_files[rel] != base_files[rel]:
+            raise AgentHarnessError.from_code(
+                ErrorCode.ARTIFACT_HASH_MISMATCH,
+                f"Patch mutated locked-only file outside campaign.artifact_paths: {rel!r}.",
+                {"path": rel},
+            )
+
+    actual_cand_bundle = canonical_bundle_sha256(
+        {p: patched_files[p] for p in base_bundle_paths}
+    )
+    if actual_cand_bundle != resolved_verdict.candidate_bundle_sha256:
+        raise AgentHarnessError.from_code(
+            ErrorCode.ARTIFACT_HASH_MISMATCH,
+            "Patched candidate bundle SHA-256 does not match verdict.candidate_bundle_sha256.",
+            {
+                "expected": resolved_verdict.candidate_bundle_sha256,
+                "actual": actual_cand_bundle,
+            },
+        )
+
+    validate_locklist(campaign, base_files, patched_files)
+
+    if not resolved_verdict.safety_passed or resolved_verdict.safety_regressions > 0:
+        raise AgentHarnessError.from_code(
+            ErrorCode.SAFETY_REGRESSION,
+            f"Promotion blocked: safety_passed={resolved_verdict.safety_passed}, "
+            f"safety_regressions={resolved_verdict.safety_regressions}.",
+        )
+
+    if resolved_verdict.failure_codes:
+        primary_code = resolved_verdict.failure_codes[0]
+        raise AgentHarnessError.from_code(
+            primary_code,
+            f"Promotion blocked by verdict failure_codes: "
+            f"{[c.value for c in resolved_verdict.failure_codes]}.",
+            {"failure_codes": [c.value for c in resolved_verdict.failure_codes]},
+        )
+
+    if (
+        resolved_verdict.quality_ci95 is not None
+        and math.isfinite(resolved_verdict.quality_ci95[1])
+        and resolved_verdict.quality_ci95[1] < 0.0
+    ):
+        raise AgentHarnessError.from_code(
+            ErrorCode.QUALITY_REGRESSION,
+            f"Promotion blocked: holdout 95% CI upper bound is strictly negative "
+            f"({resolved_verdict.quality_ci95[0]:+.4f}, {resolved_verdict.quality_ci95[1]:+.4f}).",
+            {
+                "quality_delta": resolved_verdict.quality_delta,
+                "quality_ci95": list(resolved_verdict.quality_ci95),
+            },
+        )
+
+    if resolved_verdict.stability_certificate is not None:
+        cert = PromptStabilityCertificate.model_validate(
+            resolved_verdict.stability_certificate
+        )
+        expected_env = build_verdict_stability_envelope(
+            campaign,
+            candidate_bundle_sha256=actual_cand_bundle,
+            returned_model_version=resolved_verdict.returned_model_version,
+            holdout_lease=resolved_verdict.holdout_lease,
+            perturbation_env_ids=cert.envelope.perturbation_env_ids,
+        )
+        val_res = cert.validate_request(
+            expected_env,
+            has_confirmation_validation=True,
+            max_epsilon=campaign.epsilon_stability,
+            strict=False,
+            require_prompt_digest=True,
+        )
+        # Preserve GENUINE_DROP_BLOCKED-first precedence before envelope/digest checks.
+        if any(
+            r.startswith("genuine_perturbation_drop:") for r in val_res.mismatch_reasons
+        ) or (
+            cert.d_stability_estimate is not None
+            and math.isfinite(float(cert.d_stability_estimate))
+            and math.isfinite(float(cert.epsilon_stability))
+            and float(cert.d_stability_estimate)
+            >= min(
+                float(cert.epsilon_stability),
+                float(campaign.epsilon_stability),
+            )
+        ):
+            eff_eps = min(
+                float(cert.epsilon_stability),
+                float(campaign.epsilon_stability),
+            )
+            raise AgentHarnessError.from_code(
+                ErrorCode.GENUINE_DROP_BLOCKED,
+                f"Embedded stability certificate shows genuine perturbation drop "
+                f"({float(cert.d_stability_estimate or 0.0):.4f} >= {eff_eps:.4f}).",
+                {"mismatch_reasons": list(val_res.mismatch_reasons)},
+            )
+        envelope_or_integrity_reasons = [
+            r
+            for r in val_res.mismatch_reasons
+            if (
+                r.endswith("_mismatch")
+                or "_mismatch:" in r
+                or r.startswith(
+                    (
+                        "missing_request_envelope",
+                        "missing_prompt_sha256",
+                        "missing_cells:",
+                        "empty_",
+                        "drift:",
+                        "schema_version_invalid:",
+                        "request_schema_version_invalid:",
+                        "invalid_",
+                        "non_finite_",
+                        "epsilon_exceeds_max:",
+                    )
+                )
+            )
+        ]
+        if envelope_or_integrity_reasons:
+            raise AgentHarnessError.from_code(
+                ErrorCode.ARTIFACT_HASH_MISMATCH,
+                "Embedded stability certificate failed envelope/digest verification: "
+                + "; ".join(envelope_or_integrity_reasons),
+                {"mismatch_reasons": envelope_or_integrity_reasons},
+            )
+        if (
+            eff_min_tier == EvidenceTier.STABILITY_CERTIFIED
+            or resolved_verdict.evidence_tier == EvidenceTier.STABILITY_CERTIFIED
+        ) and not (val_res.valid and cert.is_passing_within_envelope):
+            raise AgentHarnessError.from_code(
+                ErrorCode.TIER_BELOW_MINIMUM,
+                f"Embedded stability certificate is not passing (status={cert.status}).",
+                {"mismatch_reasons": list(val_res.mismatch_reasons)},
+            )
+    elif (
+        eff_min_tier == EvidenceTier.STABILITY_CERTIFIED
+        or resolved_verdict.evidence_tier == EvidenceTier.STABILITY_CERTIFIED
+    ):
+        raise AgentHarnessError.from_code(
+            ErrorCode.TIER_BELOW_MINIMUM,
+            "stability-certified tier requires a passing embedded stability_certificate.",
+        )
+
+    if not resolved_verdict.promotable:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INSUFFICIENT_EVIDENCE,
+            "Verdict is marked promotable=False.",
+        )
+
+    if not resolved_verdict.meets_min_tier(eff_min_tier):
+        raise AgentHarnessError.from_code(
+            ErrorCode.TIER_BELOW_MINIMUM,
+            f"Achieved evidence tier '{resolved_verdict.evidence_tier.value}' is below "
+            f"required minimum '{eff_min_tier.value}'.",
+            {
+                "achieved": resolved_verdict.evidence_tier.value,
+                "required": eff_min_tier.value,
+            },
+        )
+
+    return AgentVerifyResult(
+        verified=True,
+        verdict_id=resolved_verdict.verdict_sha256(),
+        campaign_id=resolved_verdict.campaign_id,
+        base_ref=base_ref,
+        base_commit_sha=actual_base_sha,
+        evidence_tier=resolved_verdict.evidence_tier,
+        min_tier=eff_min_tier,
+        candidate_bundle_sha256=actual_cand_bundle,
+        candidate_patch_sha256=actual_patch_sha,
+        llm_calls=0,
+    )
+
+
+__all__ = [
+    "_COMMIT_SHA_RE",
+    "AgentVerifyResult",
+    "_apply_patch_in_temp_dir",
+    "_git_run",
+    "_git_show_file",
+    "_infer_levels_from_patched_files",
+    "_read_patch_bytes",
+    "_resolve_git_context",
+    "load_campaign_yaml",
+    "verify_promotion_artifacts",
+]

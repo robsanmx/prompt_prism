@@ -130,16 +130,7 @@ def _handle_init(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
 
 
 def _handle_plan(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
-    from ...agent.errors import AgentHarnessError, ErrorCode
-    from ...agent.importers import load_checkpoints_jsonl
-    from ...agent.runner import (
-        ReplayArm,
-        env_id_screen_control,
-        estimate_run_cost,
-        filter_eligible_checkpoints,
-        make_default_payload_builder,
-    )
-    from ...agent.stats import enforce_session_independence, select_screening_design
+    from ...agent.audit import AgentAudit
 
     camp_path = Path(args.campaign).resolve()
     repo_root = Path(args.repo).resolve()
@@ -152,37 +143,7 @@ def _handle_plan(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         repo_root=repo_root,
         label="screen",
     )
-    raw_screen = load_checkpoints_jsonl(screen_path)
-    screen_cps, dropped_dups = enforce_session_independence(raw_screen, strict=False)
-    design, arms = select_screening_design(campaign)
-
-    _builder = make_default_payload_builder(campaign, repo_root)
-
-    eligible_screen, dropped_incompat = filter_eligible_checkpoints(
-        screen_cps, arms=arms, arm_payload_builder=_builder
-    )
-    cache_path = Path(args.cache_db) if args.cache_db else None
-    if cache_path is not None and not cache_path.is_file():
-        cache_path = None
-
-    screen_cost = estimate_run_cost(
-        campaign,
-        arms,
-        eligible_screen,
-        repeats=1,
-        env_id=env_id_screen_control(campaign.campaign_id, args.round_id),
-        cache_path=cache_path,
-        repo_root=repo_root,
-        arm_payload_builder=_builder,
-        max_spend_usd=args.max_spend_usd,
-        enforce_budget=False,
-    )
-
-    n_holdout_sessions: int | None = None
-    attainable_tier: str | None = None
-    meets_target: bool | None = None
-    holdout_cost_dict: Dict[str, Any] | None = None
-
+    holdout_path: Path | None = None
     if args.holdout or campaign.holdout_path:
         holdout_path = _resolve_split_path(
             args.holdout,
@@ -191,64 +152,48 @@ def _handle_plan(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             repo_root=repo_root,
             label="holdout",
         )
-        holdout_cps = load_checkpoints_jsonl(holdout_path)
-        screen_sids = {cp.session_id for cp in eligible_screen}
-        holdout_sids = {cp.session_id for cp in holdout_cps}
-        if overlap := sorted(screen_sids & holdout_sids):
-            raise AgentHarnessError.from_code(
-                ErrorCode.SPLIT_LEAKAGE,
-                f"Screen and holdout splits share {len(overlap)} session_id(s): {overlap[:5]}",
-                {"overlap_sessions": overlap[:10]},
-            )
-        n_holdout_sessions = len(holdout_sids)
-        attainable_tier = campaign.attainable_tier(n_holdout_sessions).value
-        meets_target = campaign.meets_target_tier(n_holdout_sessions)
-        inc_arm = ReplayArm(
-            arm_id="incumbent", levels={f.factor_id: 1 for f in campaign.factors}
-        )
-        cand_arm = ReplayArm(
-            arm_id="candidate", levels={f.factor_id: 0 for f in campaign.factors}
-        )
-        holdout_cost = estimate_run_cost(
-            campaign,
-            [inc_arm, cand_arm],
-            holdout_cps,
-            repeats=campaign.confirm_repeats,
-            env_id="holdout:plan_preview",
-            cache_path=cache_path,
-            repo_root=repo_root,
-            arm_payload_builder=_builder,
-            max_spend_usd=args.max_spend_usd,
-            enforce_budget=False,
-        )
-        holdout_cost_dict = holdout_cost.model_dump(mode="json")
+
+    audit = AgentAudit(repo_root=repo_root, campaign=campaign)
+    plan = audit.plan(
+        screen_path,
+        holdout=holdout_path,
+        cache_db=args.cache_db,
+        round_id=args.round_id,
+        max_spend_usd=args.max_spend_usd,
+    )
 
     _log(
-        f"Planned '{campaign.campaign_id}': design={design.plan_id} ({len(arms)} arms) x "
-        f"{len(eligible_screen)} screen checkpoints, est_usd=${screen_cost.est_usd:.4f} "
-        f"(within_budget={screen_cost.within_budget})."
+        f"Planned '{plan.campaign_id}': design={plan.design_plan_id} ({plan.num_arms} arms) x "
+        f"{plan.n_screen_checkpoints} screen checkpoints, est_usd=${plan.screen_cost_estimate.est_usd:.4f} "
+        f"(within_budget={plan.within_budget})."
     )
     return (
         {
             "ok": True,
             "command": "plan",
-            "campaign_id": campaign.campaign_id,
-            "spec_sha256": campaign.spec_sha256(),
-            "design_plan_id": design.plan_id,
-            "design_resolution": design.resolution,
-            "num_factors": len(campaign.factors),
-            "num_arms": len(arms),
-            "n_screen_checkpoints": len(eligible_screen),
-            "n_screen_sessions": len({cp.session_id for cp in eligible_screen}),
-            "deduplicated_screen_ids": dropped_dups,
-            "dropped_checkpoint_ids": dropped_incompat,
-            "screen_cost_estimate": screen_cost.model_dump(mode="json"),
-            "holdout_cost_estimate": holdout_cost_dict,
-            "n_holdout_sessions": n_holdout_sessions,
-            "target_evidence_tier": campaign.target_evidence_tier.value,
-            "attainable_tier": attainable_tier,
-            "meets_target_tier": meets_target,
-            "within_budget": screen_cost.within_budget,
+            "campaign_id": plan.campaign_id,
+            "spec_sha256": plan.spec_sha256,
+            "design_plan_id": plan.design_plan_id,
+            "design_resolution": plan.design_resolution,
+            "num_factors": plan.num_factors,
+            "num_arms": plan.num_arms,
+            "n_screen_checkpoints": plan.n_screen_checkpoints,
+            "n_screen_sessions": plan.n_screen_sessions,
+            "deduplicated_screen_ids": plan.deduplicated_screen_ids,
+            "dropped_checkpoint_ids": plan.dropped_checkpoint_ids,
+            "screen_cost_estimate": plan.screen_cost_estimate.model_dump(mode="json"),
+            "holdout_cost_estimate": (
+                plan.holdout_cost_estimate.model_dump(mode="json")
+                if plan.holdout_cost_estimate is not None
+                else None
+            ),
+            "n_holdout_sessions": plan.n_holdout_sessions,
+            "target_evidence_tier": plan.target_evidence_tier.value,
+            "attainable_tier": (
+                plan.attainable_tier.value if plan.attainable_tier is not None else None
+            ),
+            "meets_target_tier": plan.meets_target_tier,
+            "within_budget": plan.within_budget,
         },
         int(ExitCode.OK),
     )
