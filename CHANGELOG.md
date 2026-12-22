@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.1.0] - 2026-12-21
+
+### Added
+- **Built-in Business Impact Translator (`prompt_prism/agent/business_impact.py`, `prompt_prism/agent/_business_copy.py`, `prompt_prism/cli/agent/business.py`):**
+  - Translates single-audit artifacts (`VerdictV1`, optional `RoundSummaryV1` and `CampaignSpecV1`) and multi-run results directories (`analyze_business_impact`, `analyze_business_portfolio`, `render_business_markdown`, `render_business_text`) into plain-English executive impact reports (`APPROVED_TO_SHIP`, `BLOCKED_RISK_PREVENTED`, `NO_CHANGE_RECOMMENDED`), clause-by-clause plain labels for all 7 verdicts, locked-guardrail & incident-prevention summaries, and transparent monthly/annual ROI & payback projections (with prompt-cache discount modeling and `$0` fabricated savings on blocked runs).
+  - Added `AgentAudit.business_impact()`, top-level lazy exports (`BusinessImpactReport`, `ClauseBusinessImpact`, `CostProjection`, `RiskProtectionSummary`, `PortfolioBusinessImpact`, `analyze_business_impact`, `analyze_business_portfolio`, `render_business_markdown`, `render_business_text`), CLI `prism agent business-impact` (`--verdict | --results-dir`, `--format {markdown,text,json}`, `--json`, `--out`), and Draft 2020-12 JSON Schemas via `prism agent schema {business_impact,business_portfolio}`.
+
+### Fixed
+- **CI/CD Hardening & Full Git History Checkout (`.github/workflows/{ci,publish,live-providers}.yml`, `.github/dependabot.yml`):** Set `fetch-depth: 0` on `actions/checkout` in `benchmarks-verify` (`ci.yml`) and `build` (`publish.yml`) so offline `verify-promotion` checks against historical `base_commit_sha` snapshots resolve cleanly on GitHub-hosted runners; upgraded all SHA-pinned GitHub Actions to Node.js 24–native releases (`checkout` v7.0.1, `setup-python` v7.1.0, `upload-artifact` v7.0.2, `download-artifact` v8.0.2); added least-privilege top-level `permissions: contents: read`, PR `concurrency` cancellation, and explicit `timeout-minutes` across CI/publish jobs; grouped weekly Dependabot Actions updates.
+
+---
+
 ## [3.0.0] - 2026-12-21
 
 ### Breaking Changes — Gen-1 Legacy Retirement
