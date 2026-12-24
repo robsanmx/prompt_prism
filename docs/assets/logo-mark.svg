@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="PromptPrism Logo Mark">
+  <title>PromptPrism</title>
+  <defs>
+    <linearGradient id="pm-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#090D16"/>
+    </linearGradient>
+    <linearGradient id="pm-border" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#475569" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#1E293B" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.48"/>
+    </linearGradient>
+    <radialGradient id="pm-glow" cx="62%" cy="48%" r="52%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#6366F1" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#090D16" stop-opacity="0"/>
+    </radialGradient>
+    
+    <linearGradient id="pm-in" x1="4.5" y1="57.5" x2="26.595000000000002" y2="50.835" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#64748B" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#F8FAFC" stop-opacity="1"/>
+    </linearGradient>
+    <linearGradient id="pm-glass" x1="22" y1="16" x2="68" y2="76" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B" stop-opacity="0.94"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.84"/>
+    </linearGradient>
+    <linearGradient id="pm-r1" x1="56.095" y1="40.665" x2="95.5" y2="32.3" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="pm-r2" x1="61.11" y1="50.269999999999996" x2="95.5" y2="50.3" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="pm-r3" x1="66.125" y1="59.875" x2="95.5" y2="68.3" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB7185"/>
+      <stop offset="100%" stop-color="#F43F5E"/>
+    </linearGradient>
+    <clipPath id="pm-clip">
+      <path d="M 46.13 21.58 Q 44.00 17.50 41.87 21.58 L 16.63 69.92 Q 14.50 74.00 19.10 74.00 L 68.90 74.00 Q 73.50 74.00 71.37 69.92 Z"/>
+    </clipPath>
+    
+  </defs>
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#pm-bg)" stroke="url(#pm-border)" stroke-width="2"/>
+  <rect x="3" y="3" width="122" height="122" rx="27" fill="url(#pm-glow)"/>
+  
+    <g transform="translate(10.5, 14) scale(1.07)">
+      <!-- Incoming raw context beam -->
+      <line x1="4.5" y1="57.5" x2="26.6" y2="50.8"
+            stroke="url(#pm-in)" stroke-width="4.5" stroke-linecap="round"/>
+
+      <!-- Exiting calibrated spectral rays: Locked Safety (Indigo), Keep (Emerald), Prune (Rose) -->
+      <line x1="54.9" y1="41.0" x2="95.5" y2="32.3"
+            stroke="url(#pm-r1)" stroke-width="4.5" stroke-linecap="round"/>
+      <line x1="59.9" y1="50.3" x2="95.5" y2="50.3"
+            stroke="url(#pm-r2)" stroke-width="4.7" stroke-linecap="round"/>
+      <line x1="64.9" y1="59.6" x2="95.5" y2="68.3"
+            stroke="url(#pm-r3)" stroke-width="4.5" stroke-linecap="round"/>
+
+      <!-- Optical prism body -->
+      <path d="M 46.13 21.58 Q 44.00 17.50 41.87 21.58 L 16.63 69.92 Q 14.50 74.00 19.10 74.00 L 68.90 74.00 Q 73.50 74.00 71.37 69.92 Z" fill="url(#pm-glass)"/>
+
+      <!-- Internal faceted crystal geometry & dispersion fan (clipped to prism) -->
+      <g clip-path="url(#pm-clip)">
+        <polygon points="44.0,17.5 73.5,74.0 44.0,52.0"
+                 fill="#334155" fill-opacity="0.50"/>
+        <polygon points="26.6,49.5 56.1,38.3 61.1,50.3 26.6,51.3"
+                 fill="#818CF8" fill-opacity="0.44"/>
+        <polygon points="26.6,50.3 61.1,47.9 61.1,52.7 26.6,51.6"
+                 fill="#34D399" fill-opacity="0.44"/>
+        <polygon points="26.6,51.0 61.1,51.8 66.1,62.3 26.6,52.4"
+                 fill="#FB7185" fill-opacity="0.44"/>
+        <!-- Subtle inner specular facet ridges -->
+        <line x1="44.0" y1="20.5" x2="44.0" y2="52.0"
+              stroke="#94A3B8" stroke-opacity="0.34" stroke-width="1.25"/>
+        <line x1="42.2" y1="22.5" x2="19.0" y2="71.0"
+              stroke="#94A3B8" stroke-opacity="0.34" stroke-width="1.0"/>
+        <!-- Entry point refraction node -->
+        <circle cx="26.6" cy="50.8" r="2.3" fill="#FFFFFF" fill-opacity="0.88"/>
+      </g>
+
+      <!-- Outer crisp geometric prism frame -->
+      <path d="M 46.13 21.58 Q 44.00 17.50 41.87 21.58 L 16.63 69.92 Q 14.50 74.00 19.10 74.00 L 68.90 74.00 Q 73.50 74.00 71.37 69.92 Z" fill="none" stroke="#F1F5F9" stroke-width="3.4" stroke-linejoin="round"/>
+    </g>
+    
+</svg>

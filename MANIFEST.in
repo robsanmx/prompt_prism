@@ -1,5 +1,6 @@
 include LICENSE
 include README.md
+include docs/pypi_readme.md
 include CHANGELOG.md
 include SECURITY.md
 include pyproject.toml

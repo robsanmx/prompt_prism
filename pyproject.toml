@@ -4,9 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "prompt-prism"
-version = "3.2.0"
+version = "3.2.1"
 description = "Prompt diagnostics, clause attribution, safe prompt pruning, and agent context-rot auditing (SKILL.md, CLAUDE.md, MCP tools) for LLMs."
-readme = "README.md"
+readme = "docs/pypi_readme.md"
 requires-python = ">=3.11"
 authors = [
     { name = "Roberto Sanchez" },
@@ -18,13 +18,20 @@ keywords = ["prompt-engineering", "prompt-diagnostics", "token-pruning", "design
 license = "MIT"
 license-files = ["LICENSE"]
 classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
-    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3 :: Only",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Scientific/Engineering :: Information Analysis",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+    "Typing :: Typed",
 ]
 dependencies = [
     "pandas>=1.5.0,<3",
@@ -81,9 +88,12 @@ deepeval = [
 
 [project.urls]
 Homepage = "https://github.com/robsanmx/prompt_prism"
-Repository = "https://github.com/robsanmx/prompt_prism.git"
-Issues = "https://github.com/robsanmx/prompt_prism/issues"
+Documentation = "https://github.com/robsanmx/prompt_prism/blob/main/docs/agent_api.md"
+Repository = "https://github.com/robsanmx/prompt_prism"
 Changelog = "https://github.com/robsanmx/prompt_prism/blob/main/CHANGELOG.md"
+Issues = "https://github.com/robsanmx/prompt_prism/issues"
+Paper = "https://github.com/robsanmx/prompt_prism/blob/main/docs/paper/Auditing_Pruning_and_Stabilizing_Compiled_Prompts.pdf"
+Benchmarks = "https://github.com/robsanmx/prompt_prism/blob/main/benchmarks/real_agent_audit/REPORT.md"
 
 [project.scripts]
 prompt-prism = "prompt_prism.cli.main:main"

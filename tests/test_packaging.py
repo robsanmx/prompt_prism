@@ -507,3 +507,50 @@ def test_codegraph_gitignored_and_rejected_by_release_check(tmp_path: Path):
             "reason": "forbidden directory '.codegraph'",
         }
     ]
+
+
+def test_pypi_readme_packaged_and_sanitizer_safe():
+    """Ensure PyPI uses docs/pypi_readme.md with zero relative links or stripped tags."""
+    pyproject = _load_pyproject()
+    assert pyproject["project"]["readme"] == "docs/pypi_readme.md"
+
+    pypi_readme = REPO_ROOT / "docs" / "pypi_readme.md"
+    assert pypi_readme.is_file()
+
+    manifest_text = (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8")
+    assert "include docs/pypi_readme.md" in manifest_text
+
+    text = pypi_readme.read_text(encoding="utf-8")
+    # PyPI strips <picture>/<source> and does not render Mermaid
+    assert "<picture" not in text.lower()
+    assert "<source" not in text.lower()
+    assert "```mermaid" not in text.lower()
+
+    # Every Markdown link or image outside fenced code blocks must use an absolute https:// URL
+    in_fence = False
+    link_re = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)\)")
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        for match in link_re.finditer(line):
+            url = match.group(1)
+            assert url.startswith(
+                "https://"
+            ), f"docs/pypi_readme.md:{lineno} contains non-absolute URL: {url!r}"
+
+    # Sidebar URLs and Trove classifiers configured for rich PyPI metadata
+    urls = pyproject["project"]["urls"]
+    for key in (
+        "Homepage",
+        "Documentation",
+        "Repository",
+        "Changelog",
+        "Issues",
+        "Paper",
+        "Benchmarks",
+    ):
+        assert key in urls and urls[key].startswith("https://")
+    assert "Typing :: Typed" in pyproject["project"]["classifiers"]

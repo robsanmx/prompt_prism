@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.2.1] - 2026-12-24
+
+### Added
+- **Optical-Prism Brand Identity & 5-Stage Pipeline Assets (`docs/assets/`):** Added OS-independent vector logos (`logo-light.svg`, `logo-dark.svg`, `logo-mark.svg`), a Retina light-mode PyPI/social hero banner (`logo-banner.png`), and 5-stage causal audit pipeline diagrams (`pipeline-light.svg`, `pipeline-dark.svg`, `pipeline.png`).
+- **Dedicated PyPI-Optimized README (`docs/pypi_readme.md`, `MANIFEST.in`, `tests/test_packaging.py`):** Added a PyPI-safe CommonMark/GFM project page with absolute GitHub/raw URLs, zero relative links or stripped HTML tags, light-mode Retina hero & pipeline visuals, and a regression test (`test_pypi_readme_packaged_and_sanitizer_safe`) guarding sanitizer safety and sidebar metadata.
+
+### Changed
+- **GitHub README Redesign (`README.md`):** Redesigned the repository landing page with adaptive light/dark `<picture>` hero and pipeline visuals, palette-harmonized badges, quick navigation jump links, comparison highlights, and collapsible `<details>` reference sections while preserving all verified benchmark metrics and statistical disclosures.
+- **Enriched PyPI Sidebar Metadata (`pyproject.toml`):** Pointed `readme` to `docs/pypi_readme.md`, expanded official PyPI Trove classifiers (`Development Status :: 5 - Production/Stable`, `Intended Audience`, `Programming Language :: Python :: 3 :: Only`, `Software Development :: Testing`/`Quality Assurance`, `Typing :: Typed`), and added PyPI sidebar `[project.urls]` (`Homepage`, `Documentation`, `Repository`, `Changelog`, `Issues`, `Paper`, `Benchmarks`).
+
+---
+
 ## [3.2.0] - 2026-12-22
 
 ### Changed
