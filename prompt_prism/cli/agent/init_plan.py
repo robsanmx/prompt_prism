@@ -248,7 +248,7 @@ def register_init_plan_subcommands(
     # agent init
     p_init = agent_sub.add_parser(
         "init",
-        help="Auto-slice SKILL.md, CLAUDE.md/AGENTS.md, or tools.json into campaign.yaml",
+        help="Auto-slice SKILL.md, CLAUDE.md/AGENTS.md, tools.json, or framework memory/XML surfaces into campaign.yaml",
     )
     p_init.add_argument(
         "--repo", type=str, default=".", help="Target repository root (default: .)"
@@ -271,7 +271,14 @@ def register_init_plan_subcommands(
     p_init.add_argument(
         "--surface",
         type=str,
-        choices=("skill_md", "instructions_md", "mcp_tools"),
+        choices=(
+            "skill_md",
+            "instructions_md",
+            "mcp_tools",
+            "adk_memory_json",
+            "langmem_store_json",
+            "agentforce_xml",
+        ),
         default=None,
         help="Optional explicit surface type (auto-detected if omitted)",
     )

@@ -11,6 +11,7 @@ from .common import _log, _run_handler
 
 
 def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+    from ...agent.adapters.base import resolve_trace_adapter
     from ...agent.errors import AgentHarnessError, ErrorCode
     from ...agent.importers import (
         import_agent_traces,
@@ -19,21 +20,65 @@ def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         split_screen_holdout,
     )
 
+    from_adk = getattr(args, "from_adk_session", None)
+    from_langsmith = getattr(args, "from_langsmith", None)
+    from_af = getattr(args, "from_agentforce_stdm", None)
+    adapter_opt = getattr(args, "adapter", None)
+
     sources = [
         bool(args.from_agent_trace),
         bool(args.from_jsonl),
         bool(args.from_otel),
+        bool(from_adk),
+        bool(from_langsmith),
+        bool(from_af),
     ]
     if sum(sources) != 1:
         raise AgentHarnessError.from_code(
             ErrorCode.INVALID_SCHEMA,
-            "Specify exactly one of --from-agent-trace <dir>, --from-jsonl <path>, or --from-otel <path>.",
+            "Specify exactly one of --from-agent-trace, --from-jsonl, --from-otel, "
+            "--from-adk-session, --from-langsmith, or --from-agentforce-stdm.",
         )
+
+    implied_adapter: str | None = None
+    source_path_str = ""
+    if from_adk:
+        implied_adapter, source_path_str = "adk", str(from_adk)
+    elif from_langsmith:
+        implied_adapter, source_path_str = "langgraph", str(from_langsmith)
+    elif from_af:
+        implied_adapter, source_path_str = "agentforce", str(from_af)
+    elif args.from_agent_trace:
+        source_path_str = str(args.from_agent_trace)
+    elif args.from_otel:
+        source_path_str = str(args.from_otel)
+    else:
+        source_path_str = str(args.from_jsonl)
+
+    if implied_adapter and adapter_opt and adapter_opt != implied_adapter:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"Conflicting --adapter={adapter_opt!r} with source implying adapter {implied_adapter!r}.",
+        )
+    eff_adapter = implied_adapter or adapter_opt
 
     dedupe = not bool(args.no_deduplicate)
     tools_path = Path(args.tools) if args.tools else None
     rules_path = Path(args.rules) if args.rules else None
-    if args.from_agent_trace:
+    if eff_adapter:
+        _log(f"Importing traces via '{eff_adapter}' adapter from {source_path_str}...")
+        adapter = resolve_trace_adapter(eff_adapter)
+        report = adapter.import_traces(
+            Path(source_path_str),
+            tools_path=tools_path,
+            rules_path=rules_path,
+            slice_id=args.slice_id,
+            deduplicate=dedupe,
+            out_dir=None,
+            holdout_fraction=float(args.holdout_fraction),
+            seed=int(args.seed),
+        )
+    elif args.from_agent_trace:
         _log(f"Importing agent-trace v1 sessions from {args.from_agent_trace}...")
         report = import_agent_traces(
             Path(args.from_agent_trace),
@@ -108,7 +153,23 @@ def _handle_export(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     )
 
     checkpoints = load_checkpoints_jsonl(Path(args.checkpoints))
-    if args.format == "promptfoo":
+    if args.format == "agentforce-test":
+        from ...agent.adapters.agentforce import export_agentforce_testing_center
+
+        _log(
+            f"Exporting Agentforce Testing Center bundle ({len(checkpoints)} cases) to {args.out_dir}..."
+        )
+        exported = export_agentforce_testing_center(
+            repo_root=Path(args.repo),
+            patch_path=Path(args.patch),
+            checkpoints_path=Path(args.checkpoints),
+            out_dir=Path(args.out_dir),
+            agent_name=getattr(args, "agent_name", None),
+        )
+        _log(
+            f"Exported Agentforce Testing Center spec ({exported.get('case_count', len(checkpoints))} cases), baseline/, and winner/."
+        )
+    elif args.format == "promptfoo":
         _log(
             f"Exporting 2-arm Promptfoo bundle ({len(checkpoints)} cases) to {args.out_dir}..."
         )
@@ -189,6 +250,31 @@ def register_import_export_subcommands(agent_sub: Any) -> None:
         help="Path to OpenTelemetry GenAI semantic convention JSONL/JSON span file or directory (default: none)",
     )
     p_imp.add_argument(
+        "--from-adk-session",
+        type=str,
+        default=None,
+        help="Path to Google ADK .evalset.json, Session JSON/JSONL, or ADK OTel spans (default: none)",
+    )
+    p_imp.add_argument(
+        "--from-langsmith",
+        type=str,
+        default=None,
+        help="Path to LangSmith run-tree JSONL/JSON or LangGraph OTel spans (default: none)",
+    )
+    p_imp.add_argument(
+        "--from-agentforce-stdm",
+        type=str,
+        default=None,
+        help="Path to Salesforce Data Cloud STDM JSONL/CSV export (default: none)",
+    )
+    p_imp.add_argument(
+        "--adapter",
+        type=str,
+        choices=("adk", "langgraph", "agentforce"),
+        default=None,
+        help="Optional trace adapter override (adk, langgraph, agentforce) for --from-otel/--from-jsonl (default: none)",
+    )
+    p_imp.add_argument(
         "--tools",
         type=str,
         default=None,
@@ -234,14 +320,14 @@ def register_import_export_subcommands(agent_sub: Any) -> None:
     # agent export (unified exporter: promptfoo or skills-eval)
     p_export = agent_sub.add_parser(
         "export",
-        help="Export 2-arm (baseline vs winner) eval bundles in Promptfoo or skills-eval format",
+        help="Export 2-arm (baseline vs winner) eval bundles in Promptfoo, skills-eval, or Agentforce Testing Center format",
     )
     p_export.add_argument(
         "--format",
         type=str,
-        choices=("promptfoo", "skills-eval"),
+        choices=("promptfoo", "skills-eval", "agentforce-test"),
         required=True,
-        help="Target 2-arm export format: promptfoo or skills-eval",
+        help="Target 2-arm export format: promptfoo, skills-eval, or agentforce-test",
     )
     p_export.add_argument(
         "--repo",
@@ -274,9 +360,22 @@ def register_import_export_subcommands(agent_sub: Any) -> None:
         help="Optional default skill_name metadata for skills-eval export (default: inferred per checkpoint)",
     )
     p_export.add_argument(
+        "--agent-name",
+        type=str,
+        default=None,
+        help="Optional agent name metadata for agentforce-test export (default: inferred)",
+    )
+    p_export.add_argument(
         "--surface",
         type=str,
-        choices=("skill_md", "instructions_md", "mcp_tools"),
+        choices=(
+            "skill_md",
+            "instructions_md",
+            "mcp_tools",
+            "adk_memory_json",
+            "langmem_store_json",
+            "agentforce_xml",
+        ),
         default=None,
         help="Optional explicit surface type for promptfoo export (default: auto-detected)",
     )
