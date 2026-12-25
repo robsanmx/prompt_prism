@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, AbstractSet, Any, Callable, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -48,6 +48,8 @@ if TYPE_CHECKING:
     from ..core.llm import LLMClient
     from ..core.models import DesignMatrix
     from .business_impact import BusinessImpactReport
+    from .distill import DistillConfig, DistillResult
+    from .epochs import AlphaSpendingPolicy, EpochPlan, EpochRecordV1
     from .runner import CostEstimate, ReplayArm, ReplayCellResult
     from .stats import (
         ScreeningAttributionResult,
@@ -142,6 +144,80 @@ class AgentScreenResult(BaseModel):
 
         def __init__(self, **data: Any) -> None:
             _ensure_screen_result_rebuilt()
+            super().__init__(**data)
+
+
+def _ensure_distill_result_rebuilt() -> None:
+    if AgentDistillResult.__pydantic_complete__:
+        return
+    from .distill import DistillResult
+
+    AgentDistillResult.model_rebuild(
+        _types_namespace={"DistillResult": DistillResult}
+    )
+
+
+def _ensure_consolidate_result_rebuilt() -> None:
+    if AgentConsolidateResult.__pydantic_complete__:
+        return
+    from .epochs import EpochPlan, EpochRecordV1
+
+    _ensure_distill_result_rebuilt()
+    _ensure_screen_result_rebuilt()
+    AgentConsolidateResult.model_rebuild(
+        _types_namespace={
+            "EpochPlan": EpochPlan,
+            "EpochRecordV1": EpochRecordV1,
+            "AgentDistillResult": AgentDistillResult,
+            "AgentScreenResult": AgentScreenResult,
+        }
+    )
+
+
+class AgentDistillResult(BaseModel):
+    """Typed upstream distillation result returned by ``AgentAudit.distill()``."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
+
+    distill_result: DistillResult
+    campaign: CampaignSpecV1
+    campaign_path: Path | None = None
+    accepted_count: int = Field(default=0, ge=0)
+    rejected_count: int = Field(default=0, ge=0)
+    estimated_added_tokens: int = Field(default=0, ge=0)
+    warnings: list[str] = Field(default_factory=list)
+
+    if not TYPE_CHECKING:
+
+        def __init__(self, **data: Any) -> None:
+            _ensure_distill_result_rebuilt()
+            super().__init__(**data)
+
+
+class AgentConsolidateResult(BaseModel):
+    """Typed single-epoch sleep-time consolidation result returned by ``AgentAudit.consolidate()``."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
+
+    epoch_plan: EpochPlan
+    epoch_record: EpochRecordV1
+    campaign: CampaignSpecV1
+    distill: AgentDistillResult | None = None
+    screen: AgentScreenResult
+    verdict: VerdictV1
+    verification: AgentVerifyResult | None = None
+    campaign_path: Path | None = None
+    patch_path: Path | None = None
+    summary_path: Path | None = None
+    verdict_path: Path | None = None
+    epoch_ledger_path: Path
+    promotable: bool = False
+    verified: bool = False
+
+    if not TYPE_CHECKING:
+
+        def __init__(self, **data: Any) -> None:
+            _ensure_consolidate_result_rebuilt()
             super().__init__(**data)
 
 
@@ -346,13 +422,14 @@ class AgentAudit:
             n_holdout_sessions = len(holdout_sids)
             attainable_tier = self.campaign.attainable_tier(n_holdout_sessions)
             meets_target = self.campaign.meets_target_tier(n_holdout_sessions)
+            inc_levels = self.campaign.incumbent_levels()
             inc_arm = ReplayArm(
                 arm_id="incumbent",
-                levels={f.factor_id: 1 for f in self.campaign.factors},
+                levels=inc_levels,
             )
             cand_arm = ReplayArm(
                 arm_id="candidate",
-                levels={f.factor_id: 0 for f in self.campaign.factors},
+                levels={fid: 1 - lvl for fid, lvl in inc_levels.items()},
             )
             holdout_cost = estimate_run_cost(
                 self.campaign,
@@ -443,7 +520,7 @@ class AgentAudit:
             cache_path = None
 
         design, arms = select_screening_design(self.campaign)
-        inc_levels = {f.factor_id: 1 for f in self.campaign.factors}
+        inc_levels = self.campaign.incumbent_levels()
         inc_arm = ReplayArm(arm_id="incumbent", levels=inc_levels)
 
         total_cost = 0.0
@@ -516,7 +593,7 @@ class AgentAudit:
         if synth_levels == inc_levels:
             vertex = VertexCheckResult(
                 status="SKIPPED",
-                reason="Synthesized levels match incumbent; no clauses pruned.",
+                reason="Synthesized levels match incumbent; no changes applied.",
             )
         else:
             if inc_control_cells is None:
@@ -844,28 +921,35 @@ class AgentAudit:
         else:
             cache_path = None
 
-        inc_levels = {f.factor_id: 1 for f in self.campaign.factors}
+        inc_levels = self.campaign.incumbent_levels()
         inc_arm = ReplayArm(arm_id="incumbent", levels=inc_levels)
         cand_arm = ReplayArm(arm_id="candidate", levels=eff_levels)
+        cand_matches_inc = all(
+            int(eff_levels.get(f.factor_id, inc_levels[f.factor_id]))
+            == inc_levels[f.factor_id]
+            for f in self.campaign.factors
+        )
 
         def _confirm_payload_builder(
             cp: CheckpointRecordV1, levels: Mapping[str, int]
         ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
             is_incumbent = all(
-                int(levels.get(f.factor_id, 1)) == 1 for f in self.campaign.factors
-            ) and (eff_levels != inc_levels or cand_bundle == base_bundle)
+                int(levels.get(f.factor_id, inc_levels[f.factor_id]))
+                == inc_levels[f.factor_id]
+                for f in self.campaign.factors
+            ) and (not cand_matches_inc or cand_bundle == base_bundle)
             surface_files = base_bundle if is_incumbent else cand_bundle
             return build_arm_payload(
                 self.campaign, cp, surface_files, base_files=base_bundle
             )
 
-        # If eff_levels == inc_levels but patch was non-empty (e.g. hand-edited patch),
+        # If eff_levels matches inc_levels but patch was non-empty (e.g. hand-edited patch),
         # dispatch explicitly per arm by running incumbent and candidate against exact bundles.
         eff_confirm_budget = float(
             self.campaign.max_spend_usd if max_spend_usd is None else max_spend_usd
         )
         confirm_tracker = SpendTracker(budget_usd=eff_confirm_budget)
-        if eff_levels == inc_levels and cand_bundle != base_bundle:
+        if cand_matches_inc and cand_bundle != base_bundle:
             inc_run = run_replay_matrix(
                 self.campaign,
                 [inc_arm],
@@ -956,6 +1040,321 @@ class AgentAudit:
             )
         return verdict
 
+    def distill(
+        self,
+        screen_checkpoints: CheckpointInput,
+        *,
+        client: LLMClient | None = None,
+        mock: bool = False,
+        config: DistillConfig | None = None,
+        incumbent_cells: Sequence[ReplayCellResult] | None = None,
+        forbidden_holdout_session_ids: AbstractSet[str] | None = None,
+        forbidden_holdout_sha256: str | None = None,
+        out_campaign_path: Path | str | None = None,
+    ) -> AgentDistillResult:
+        """Screen-only upstream distillation producing pre-validated candidate factors (holdout-firewalled)."""
+        import yaml
+
+        from .distill import distill_candidates
+
+        _ensure_distill_result_rebuilt()
+
+        if mock and client is not None:
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                "mock=True and client are mutually exclusive.",
+            )
+
+        resolved_screen_path: Path | None = None
+        screen_arg: Path | Sequence[CheckpointRecordV1]
+        if isinstance(screen_checkpoints, (str, Path)):
+            cand = Path(screen_checkpoints)
+            if not cand.is_file():
+                rel_cand = self.repo_root / cand
+                if rel_cand.is_file():
+                    cand = rel_cand
+            resolved_screen_path = cand
+            screen_arg = cand
+        else:
+            screen_arg = list(screen_checkpoints)
+
+        eff_forbidden_ids: set[str] = set(forbidden_holdout_session_ids or ())
+        eff_forbidden_sha: str | None = forbidden_holdout_sha256
+
+        if self.campaign.holdout_path:
+            holdout_cand = Path(self.campaign.holdout_path)
+            if not holdout_cand.is_file():
+                rel_h = self.repo_root / holdout_cand
+                if rel_h.is_file():
+                    holdout_cand = rel_h
+            if (
+                resolved_screen_path is not None
+                and resolved_screen_path.resolve() == holdout_cand.resolve()
+            ):
+                raise AgentHarnessError.from_code(
+                    ErrorCode.SPLIT_LEAKAGE,
+                    "Holdout firewall blocked distill(): screen_checkpoints matches campaign.holdout_path.",
+                    {"holdout_path": str(holdout_cand)},
+                )
+            if holdout_cand.is_file():
+                h_cps = self._load_checkpoints(holdout_cand)
+                eff_forbidden_ids.update(cp.session_id for cp in h_cps)
+                if eff_forbidden_sha is None:
+                    eff_forbidden_sha = canonical_partition_sha256(h_cps)
+
+        distill_res = distill_candidates(
+            self.campaign,
+            self.repo_root,
+            screen_arg,
+            client=client,
+            mock=mock,
+            config=config,
+            incumbent_cells=incumbent_cells,
+            screen_path=resolved_screen_path,
+            forbidden_holdout_session_ids=eff_forbidden_ids or None,
+            forbidden_holdout_sha256=eff_forbidden_sha,
+        )
+
+        saved_path: Path | None = None
+        if out_campaign_path is not None:
+            saved_path = Path(out_campaign_path).resolve()
+            if saved_path.exists() and saved_path.is_dir():
+                raise AgentHarnessError.from_code(
+                    ErrorCode.INVALID_SCHEMA,
+                    f"out_campaign_path '{saved_path}' is a directory; expected a file path.",
+                )
+            saved_path.parent.mkdir(parents=True, exist_ok=True)
+            saved_path.write_text(
+                yaml.safe_dump(
+                    distill_res.campaign.model_dump(mode="json"),
+                    sort_keys=False,
+                    allow_unicode=True,
+                ),
+                encoding="utf-8",
+            )
+
+        return AgentDistillResult(
+            distill_result=distill_res,
+            campaign=distill_res.campaign,
+            campaign_path=saved_path,
+            accepted_count=len(distill_res.accepted_factors),
+            rejected_count=len(distill_res.rejected_proposals),
+            estimated_added_tokens=distill_res.estimated_added_tokens,
+            warnings=list(distill_res.warnings),
+        )
+
+    def consolidate(
+        self,
+        incoming_checkpoints: CheckpointInput | None = None,
+        *,
+        epoch_ledger_path: Path | str,
+        out_dir: Path | str,
+        base_ref: str = "HEAD",
+        distill: bool = True,
+        distill_config: DistillConfig | None = None,
+        base_alpha: float | None = None,
+        holdout_fraction: float = 0.5,
+        min_holdout_sessions: int = 1,
+        max_replay_sessions: int | None = None,
+        alpha_policy: AlphaSpendingPolicy | str = "fresh_only",
+        max_reuse_budget: int = 1,
+        seed: int = 42,
+        client: LLMClient | None = None,
+        distill_client: LLMClient | None = None,
+        mock: bool = False,
+        cache_db: Path | str | None = None,
+        n_sign_flip: int = 2000,
+        max_spend_usd: float | None = None,
+        max_workers: int | None = None,
+        skip_triage: bool = False,
+        verify: bool = True,
+        min_verify_tier: EvidenceTier | str | None = None,
+        active_holdout_checkpoints: CheckpointInput | None = None,
+        previous_holdout_checkpoints: CheckpointInput | None = None,
+        on_progress: Callable[[str], None] | None = None,
+    ) -> AgentConsolidateResult:
+        """Execute one full sleep-time consolidation epoch without mutating live repository files."""
+        import yaml
+
+        from .epochs import AlphaSpendingPolicy, EpochHoldoutManager
+
+        _ensure_consolidate_result_rebuilt()
+
+        if mock and client is not None:
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                "mock=True and client are mutually exclusive.",
+            )
+
+        out_path = Path(out_dir).resolve()
+        out_path.mkdir(parents=True, exist_ok=True)
+        ledger_p = Path(epoch_ledger_path).resolve()
+
+        incoming_cps: list[CheckpointRecordV1] = (
+            self._load_checkpoints(incoming_checkpoints)
+            if incoming_checkpoints is not None
+            else []
+        )
+        active_h_cps: list[CheckpointRecordV1] | None = (
+            self._load_checkpoints(active_holdout_checkpoints)
+            if active_holdout_checkpoints is not None
+            else None
+        )
+        prev_h_cps: list[CheckpointRecordV1] | None = (
+            self._load_checkpoints(previous_holdout_checkpoints)
+            if previous_holdout_checkpoints is not None
+            else None
+        )
+
+        eff_policy = (
+            alpha_policy
+            if isinstance(alpha_policy, AlphaSpendingPolicy)
+            else AlphaSpendingPolicy(str(alpha_policy))
+        )
+        eff_base_alpha = float(
+            self.campaign.alpha if base_alpha is None else base_alpha
+        )
+
+        manager = EpochHoldoutManager(ledger_p)
+        if on_progress is not None:
+            on_progress(
+                f"Preparing consolidation epoch (policy={eff_policy.value}, incoming={len(incoming_cps)})..."
+            )
+        epoch_plan = manager.prepare_epoch(
+            incoming_cps,
+            base_alpha=eff_base_alpha,
+            holdout_fraction=float(holdout_fraction),
+            min_holdout_sessions=int(min_holdout_sessions),
+            max_replay_sessions=max_replay_sessions,
+            alpha_policy=eff_policy,
+            max_reuse_budget=int(max_reuse_budget),
+            seed=int(seed),
+            out_dir=out_path,
+            active_holdout_checkpoints=active_h_cps,
+            previous_holdout_checkpoints=prev_h_cps,
+        )
+
+        camp_updates: dict[str, Any] = {}
+        if abs(epoch_plan.effective_alpha - self.campaign.alpha) > 1e-15:
+            camp_updates["alpha"] = float(epoch_plan.effective_alpha)
+            camp_updates["min_confirm_sessions"] = None
+        if (
+            eff_policy != AlphaSpendingPolicy.FRESH_ONLY
+            and int(max_reuse_budget) > self.campaign.max_holdout_reads
+        ):
+            camp_updates["max_holdout_reads"] = int(max_reuse_budget)
+        if epoch_plan.screen_path is not None:
+            camp_updates["screen_path"] = str(epoch_plan.screen_path)
+        if epoch_plan.holdout_path is not None:
+            camp_updates["holdout_path"] = str(epoch_plan.holdout_path)
+
+        if camp_updates:
+            merged_camp = self.campaign.model_dump(mode="json")
+            merged_camp.update(camp_updates)
+            epoch_campaign = CampaignSpecV1.model_validate(merged_camp)
+        else:
+            epoch_campaign = self.campaign
+
+        campaign_path = out_path / "campaign.yaml"
+        epoch_audit = AgentAudit(repo_root=self.repo_root, campaign=epoch_campaign)
+        distill_out: AgentDistillResult | None = None
+
+        if distill:
+            if on_progress is not None:
+                on_progress(
+                    f"Distilling candidate rules on {len(epoch_plan.screen_checkpoints)} screen checkpoints..."
+                )
+            eff_distill_client = distill_client if distill_client is not None else client
+            eff_distill_mock = bool(mock and distill_client is None)
+            distill_out = epoch_audit.distill(
+                epoch_plan.screen_checkpoints,
+                client=None if eff_distill_mock else eff_distill_client,
+                mock=eff_distill_mock,
+                config=distill_config,
+                forbidden_holdout_session_ids=set(
+                    epoch_plan.epoch_record.holdout_session_ids
+                ),
+                forbidden_holdout_sha256=epoch_plan.epoch_record.holdout_partition_sha256,
+                out_campaign_path=campaign_path,
+            )
+            epoch_campaign = distill_out.campaign
+            epoch_audit = AgentAudit(repo_root=self.repo_root, campaign=epoch_campaign)
+        else:
+            campaign_path.write_text(
+                yaml.safe_dump(
+                    epoch_campaign.model_dump(mode="json"),
+                    sort_keys=False,
+                    allow_unicode=True,
+                ),
+                encoding="utf-8",
+            )
+
+        screen_res = epoch_audit.screen(
+            epoch_plan.screen_checkpoints,
+            client=client,
+            mock=mock,
+            out_dir=out_path,
+            cache_db=cache_db,
+            n_sign_flip=int(n_sign_flip),
+            max_workers=max_workers,
+            round_id=epoch_plan.epoch_record.epoch_id,
+            skip_triage=skip_triage,
+            seed=int(seed),
+            max_spend_usd=max_spend_usd,
+            on_progress=on_progress,
+        )
+
+        verdict = epoch_audit.confirm(
+            epoch_plan.holdout_checkpoints,
+            patch=screen_res.patch,
+            base_ref=base_ref,
+            client=client,
+            mock=mock,
+            screen=epoch_plan.screen_checkpoints,
+            out_dir=out_path,
+            cache_db=cache_db,
+            max_workers=max_workers,
+            max_spend_usd=max_spend_usd,
+            on_progress=on_progress,
+        )
+
+        updated_record = manager.record_epoch_outcome(
+            epoch_plan.epoch_record.epoch_id,
+            promoted=verdict.promotable,
+            verdict_sha256=verdict.verdict_sha256(),
+        )
+
+        verification: AgentVerifyResult | None = None
+        if verify and verdict.promotable:
+            eff_min_tier: EvidenceTier | str = (
+                min_verify_tier
+                if min_verify_tier is not None
+                else epoch_campaign.target_evidence_tier
+            )
+            verification = epoch_audit.verify_promotion(
+                verdict,
+                screen_res.patch,
+                base_ref=base_ref,
+                min_tier=eff_min_tier,
+            )
+
+        return AgentConsolidateResult(
+            epoch_plan=epoch_plan,
+            epoch_record=updated_record,
+            campaign=epoch_campaign,
+            distill=distill_out,
+            screen=screen_res,
+            verdict=verdict,
+            verification=verification,
+            campaign_path=campaign_path,
+            patch_path=out_path / "candidate.patch",
+            summary_path=out_path / "round_summary.json",
+            verdict_path=out_path / "verdict.json",
+            epoch_ledger_path=ledger_p,
+            promotable=verdict.promotable,
+            verified=bool(verification is not None and verification.verified),
+        )
+
     def verify_promotion(
         self,
         verdict: VerdictV1 | Path | str,
@@ -1009,6 +1408,8 @@ class AgentAudit:
 __all__ = [
     "AgentPlanResult",
     "AgentScreenResult",
+    "AgentDistillResult",
+    "AgentConsolidateResult",
     "AgentVerifyResult",
     "AgentAudit",
     "_COMMIT_SHA_RE",

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## Unreleased
+
+### Added
+- **ADR-0002 & Joint Consolidation Engine (`docs/adr/0002-sleep-time-consolidation-and-adapters.md`, `prompt_prism/agent/{models,workspace,stats,_audit_verify}.py`):**
+  - Generalized `FactorSpec` from prune-only factors to joint `PRUNE` / `ADD` / `REPLACE` consolidation via `FactorOperation`, auto-resolved `incumbent_level` (`1` for `PRUNE`, `0` for `ADD`/`REPLACE`), `anchor_text` / `anchor_position`, and `CampaignSpecV1.incumbent_levels()`, while preserving native `0 = absent` / `1 = present` contrast polarity and bit-exact legacy `CampaignSpecV1.spec_sha256()` digest parity for existing v2.2/v3.0 campaigns.
+  - Extended `splice_campaign()`, `emit_unified_diff()`, `validate_locklist()`, and offline `_infer_levels_from_patched_files()` to handle mixed `PRUNE` + `ADD` + `REPLACE` edits under fail-closed `ImmutableSpan` enforcement and 100% offline zero-LLM `verify-promotion`.
+  - Implemented the **Asymmetric Selection Rule** in `run_screening_attribution()` (`SAFE_TO_PRUNE` prunes existing clauses while rejecting neutral `ADD`/`REPLACE` bloat; `ADD`/`REPLACE` require proven `KEEP`/`KEEP_TARGETED` gains and pass symmetric hard safety guards) with signed `expected_additive_delta`, `expected_additive_se`, and net `token_delta` accounting.
+- **Rolling Holdout Epoch Manager (`prompt_prism/agent/epochs.py`):**
+  - Added `EpochHoldoutManager`, `EpochRecordV1`, `EpochPlan`, and `AlphaSpendingPolicy` (`fresh_only` default fail-closed, plus opt-in `bonferroni` and `geometric` bounded reuse via `compute_effective_alpha()`), persisted atomically with `exclusive_file_lock` + `atomic_write_text`.
+  - Enforces cross-epoch seen-session deduplication (`ErrorCode.SPLIT_LEAKAGE` on overlap) and rolling holdout-to-screen demotion (`max_replay_sessions`) to prevent adaptive holdout overfitting and catastrophic forgetting across continual epochs.
+- **Zero-SDK Multi-Framework Adapters (`prompt_prism/agent/adapters/{base,adk,langgraph,agentforce}.py`, `prompt_prism/cli/agent/{import_export,init_plan}.py`):**
+  - Defined `TraceAdapter` and `SurfaceAdapter` structural protocols and registries (`register_*_adapter`, `resolve_*_adapter`, `list_*_adapters`) inside Layer 3 (`prompt_prism.agent`) with zero new mandatory SDK dependencies.
+  - **Google ADK:** Added `ADKTraceAdapter` / `import_adk_traces` (`--from-adk-session`, `--from-otel --adapter adk` for `.evalset.json`, `Session` events, and ADK OTel spans), `ADKSurfaceAdapter` (`SurfaceType.ADK_MEMORY_JSON` / `--surface adk_memory_json`), and automatic `transfer_to_agent` routing locklists (`lock_adk_routing_spans()`, `ADK_ROUTING_TOOL_NAMES`).
+  - **LangGraph / LangMem:** Added `LangGraphTraceAdapter` / `import_langgraph_traces` (`--from-langsmith`, `--from-otel --adapter langgraph` with `thread_id` → `session_id` and `node_name` → `slice_id` slicing), `LangMemSurfaceAdapter` (`SurfaceType.LANGMEM_STORE_JSON` / `--surface langmem_store_json`), and pure-Python `BaseStore` gating helpers (`export_store_snapshot()`, `apply_verified_store_patch()`).
+  - **Salesforce Agentforce:** Added `AgentforceTraceAdapter` / `import_agentforce_stdm` (`--from-agentforce-stdm` for Data Cloud STDM JSONL/JSON/CSV), XXE-safe byte-exact XML splicing (`SurfaceType.AGENTFORCE_XML` / `--surface agentforce_xml`, `AgentforceXMLSurfaceAdapter`, `validate_agentforce_xml()`), `AgentforceSandboxClient` (`AgentforceSandboxCallable`) for Atlas Reasoning Engine `--client` confirmation, and Agentforce Testing Center 2-arm export (`export_agentforce_testing_center()`, `prism agent export --format agentforce-test`).
+- **Holdout-Firewalled Distiller & Consolidation CLI (`prompt_prism/agent/{distill,audit,__init__}.py`, `prompt_prism/cli/agent/consolidate.py`, `docs/{integrations,agent_api}.md`, `skills/prompt-prism/SKILL.md`):**
+  - Added screen-only `distill.py` (`distill_candidates()`, `cluster_screen_failures()`, `validate_distilled_proposals()`, `DistillConfig`, `DistillResult`) enforcing a strict holdout firewall (`ErrorCode.SPLIT_LEAKAGE` on holdout overlap/SHA/path) and deterministic pre-validation (token/factor caps, locklists, dry-run splicing, XXE checks).
+  - Added `AgentAudit.distill()` (`AgentDistillResult`), `AgentAudit.consolidate()` (`AgentConsolidateResult`), and modular CLI subcommands `prism agent distill` and `prism agent consolidate` with `<= 4 KB` JSON stdout summaries and zero-LLM offline `verify-promotion`.
+
+---
+
 ## [3.2.1] - 2026-12-24
 
 ### Added

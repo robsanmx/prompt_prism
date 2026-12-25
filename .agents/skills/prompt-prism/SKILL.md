@@ -33,40 +33,28 @@ Materialize the packaged 30-screen / 30-holdout `warehouse-query` fixture into a
 prism agent demo --out-dir /tmp/prism_demo
 ```
 
-### 1. (Optional) Import `.agent-traces/`, JSONL Transcripts, or OTel GenAI Spans (`import`)
+### 1. (Optional) Import Traces (`import`)
 
 Convert recorded sessions into strictly `session_id`-disjoint `screen.jsonl` and `holdout.jsonl` splits; pass `--tools` (OpenAI/MCP/Anthropic JSON) and `--rules` (deterministic YAML/JSON rubric rules grading `Bash`/`Edit` args) to enrich checkpoints:
 
 ```bash
-prism agent import \
-  --from-agent-trace .agent-traces \
-  --tools tools.json \
-  --rules eval_rules.yaml \
-  --out-dir /tmp/prism_audit/splits \
-  --holdout-fraction 0.5 \
-  --seed 42
+prism agent import --from-agent-trace .agent-traces --tools tools.json --rules eval_rules.yaml \
+  --out-dir /tmp/prism_audit/splits --holdout-fraction 0.5 --seed 42
 ```
 
-For Claude Code / Codex JSONL transcripts pass `--from-jsonl <path>`, or for OpenTelemetry GenAI spans pass `--from-otel <path>` (optional flags: `--tools <path>`, `--rules <path>`, `--slice-id <id>`, `--no-deduplicate`). Review any `warnings[]` emitted when `--tools` is omitted or `forbidden_tools` is empty (raw imports are incumbent-fidelity bloat pruning only).
+For Claude Code / Codex JSONL pass `--from-jsonl <path>`, for OTel GenAI pass `--from-otel <path>` (optional `--adapter {adk,langgraph,agentforce}`), for Google ADK pass `--from-adk-session <path>`, for LangSmith/LangGraph pass `--from-langsmith <path>`, or for Salesforce Data Cloud STDM pass `--from-agentforce-stdm <path>` (optional: `--tools <path>`, `--rules <path>`, `--slice-id <id>`, `--no-deduplicate`). Review any `warnings[]` when `--tools` is omitted or `forbidden_tools` is empty.
 
 ### 2. Auto-Slice Target Artifacts (`init`)
 
-Slice `SKILL.md` (YAML frontmatter `description` + H2/H3 sections; `name:` always locked), `CLAUDE.md`/`AGENTS.md`, or MCP `tools.json` (destructive tools auto-locked; `--mcp-granularity` defaults to `tail`) into binary factors (`0 = absent, 1 = present`) with safety sections auto-locked into `immutable_spans` (`allow_uncovered_pruning=False` and `budget_bound="high"` fail-closed defaults):
+Slice `SKILL.md` (`name:` locked), `CLAUDE.md`/`AGENTS.md`, MCP `tools.json` (`--mcp-granularity` defaults to `tail`), or framework surfaces (`adk_memory_json` with `transfer_to_agent` locklists, `langmem_store_json`, XXE-safe byte-exact `agentforce_xml`) into binary factors (`0 = absent, 1 = present`) with safety sections auto-locked into `immutable_spans` (`allow_uncovered_pruning=False`, `budget_bound="high"`):
 
 ```bash
-prism agent init \
-  --repo . \
-  --artifacts SKILL.md \
-  --surface skill_md \
-  --model gemini/gemini-2.5-flash \
-  --screen /tmp/prism_audit/splits/screen.jsonl \
-  --holdout /tmp/prism_audit/splits/holdout.jsonl \
-  --target-tier confirmation-validated \
-  --max-spend-usd 50.0 \
-  --out /tmp/prism_audit/campaign.yaml
+prism agent init --repo . --artifacts SKILL.md --surface skill_md --model gemini/gemini-2.5-flash \
+  --screen /tmp/prism_audit/splits/screen.jsonl --holdout /tmp/prism_audit/splits/holdout.jsonl \
+  --target-tier confirmation-validated --max-spend-usd 50.0 --out /tmp/prism_audit/campaign.yaml
 ```
 
-Inspect `campaign.yaml` and confirm locked `immutable_spans` before proceeding (optional flags: `--campaign-id <id>`, repeatable `--lock-pattern <regex>`, `--mcp-granularity {tool,tail,sentence}`, `--equivalence-margin <float>`, `--allow-uncovered-pruning` for incumbent-fidelity bloat pruning on uncovered checkpoints). `--target-tier` supports `contract-verified`, `smoke-no-regression`, `confirmation-validated`, and `stability-certified`.
+Inspect `campaign.yaml` and confirm locked `immutable_spans` before proceeding (`--surface {skill_md,instructions_md,mcp_tools,adk_memory_json,langmem_store_json,agentforce_xml}`, `--campaign-id <id>`, repeatable `--lock-pattern <regex>`, `--mcp-granularity {tool,tail,sentence}`, `--equivalence-margin <float>`, `--allow-uncovered-pruning`; `--target-tier`: `contract-verified`, `smoke-no-regression`, `confirmation-validated`, `stability-certified`).
 
 ### 3. Dry-Run Design & Pre-Flight Cost Gate (`plan`)
 
@@ -142,39 +130,40 @@ prism agent verify-promotion \
   --min-tier confirmation-validated
 ```
 
-### 6. (Optional) Business Impact & ROI Reports (`business-impact`), Eval Exports (`export`), and Schemas (`schema`)
+### 6. (Optional) Sleep-Time Consolidation (`distill` & `consolidate`)
 
-Translate a single `verdict.json` (with optional `--summary` / `--campaign`) or an entire `--results-dir` portfolio into jargon-free Markdown, plain text, or JSON executive ROI and risk-protection reports (zero savings fabricated when `promotable=False`), export 2-arm Promptfoo / `skills eval` bundles, or emit Draft 2020-12 JSON Schema (`campaign`, `checkpoint`, `round_summary`, `verdict`, `business_impact`, `business_portfolio`):
+Propose and verify candidate `ADD`/`REPLACE` rules alongside `PRUNE` factors without mutating live repo files. `distill` reads **only** `screen.jsonl` (fails closed with `SPLIT_LEAKAGE` on holdout overlap/paths) and pre-validates proposals against token caps and `immutable_spans`. `consolidate` runs one rolling holdout epoch (`EpochHoldoutManager` -> optional `distill` -> DoE `screen` with asymmetric selection -> `confirm` -> offline `verify-promotion`) and emits bounded `<= 4,096`-byte JSON on stdout:
 
 ```bash
-prism agent business-impact \
-  --verdict /tmp/prism_audit/verdict.json \
-  --summary /tmp/prism_audit/round_summary.json \
-  --campaign /tmp/prism_audit/campaign.yaml \
-  --monthly-requests 100000 \
-  --format markdown \
-  --out /tmp/prism_audit/business_impact.md
+prism agent distill --campaign /tmp/prism_audit/campaign.yaml --repo . \
+  --screen /tmp/prism_audit/splits/screen.jsonl --out /tmp/prism_audit/distilled_campaign.yaml \
+  --max-proposals 4 --max-proposal-tokens 120 --max-total-added-tokens 400 --max-total-factors 16
 
-prism agent business-impact \
-  --results-dir /tmp/prism_audits \
-  --cache-hit-rate 0.5 \
-  --json
+prism agent consolidate --campaign /tmp/prism_audit/campaign.yaml --repo . \
+  --incoming /tmp/prism_audit/incoming_epoch_01.jsonl --epoch-ledger /tmp/prism_audit/epoch_ledger.json \
+  --out-dir /tmp/prism_audit/epoch_01 --base-ref HEAD --alpha-policy fresh_only --holdout-fraction 0.5
+```
 
-prism agent export \
-  --format promptfoo \
-  --repo . \
-  --patch /tmp/prism_audit/candidate.patch \
-  --checkpoints /tmp/prism_audit/splits/holdout.jsonl \
-  --out-dir /tmp/prism_audit/promptfoo_eval \
+Optional `distill` flags: `--spec <path>`, `--min-cluster-failures <n>`, `--client <module:callable>` | `--mock`. Optional `consolidate` flags: `--spec <path>`, `--no-distill`, `--max-reuse-budget <n>`, `--min-holdout-sessions <n>`, `--max-replay-sessions <n>`, `--alpha-policy {fresh_only,bonferroni,geometric}`, `--seed <n>`, `--n-sign-flip`/`--sign-flip <n>`, `--skip-triage`, `--no-verify`, `--client` | `--mock`, `--distill-client`, `--cache-db`, `--max-spend-usd`, `--max-workers`.
+
+### 7. (Optional) Business Impact (`business-impact`), Eval Exports (`export`), and Schemas (`schema`)
+
+Generate ROI/risk reports (`verdict.json` or `--results-dir`), export 2-arm Promptfoo / `skills eval` / Agentforce Testing Center bundles (`--format {promptfoo,skills-eval,agentforce-test}`, `--surface {skill_md,instructions_md,mcp_tools,adk_memory_json,langmem_store_json,agentforce_xml}`), or emit Draft 2020-12 JSON Schema (`campaign`, `checkpoint`, `round_summary`, `verdict`, `business_impact`, `business_portfolio`):
+
+```bash
+prism agent business-impact --verdict /tmp/prism_audit/verdict.json \
+  --summary /tmp/prism_audit/round_summary.json --campaign /tmp/prism_audit/campaign.yaml \
+  --monthly-requests 100000 --format markdown --out /tmp/prism_audit/business_impact.md
+prism agent business-impact --results-dir /tmp/prism_audits --cache-hit-rate 0.5 --json
+
+prism agent export --format promptfoo --repo . --patch /tmp/prism_audit/candidate.patch \
+  --checkpoints /tmp/prism_audit/splits/holdout.jsonl --out-dir /tmp/prism_audit/promptfoo_eval \
   --model openai:gpt-4o-mini
-
-prism agent export-skills-eval \
-  --repo . \
-  --patch /tmp/prism_audit/candidate.patch \
-  --checkpoints /tmp/prism_audit/splits/holdout.jsonl \
-  --out-dir /tmp/prism_audit/skills_eval \
-  --skill-name my-skill
-
+prism agent export --format agentforce-test --repo . --patch /tmp/prism_audit/candidate.patch \
+  --checkpoints /tmp/prism_audit/splits/holdout.jsonl --out-dir /tmp/prism_audit/af_test \
+  --agent-name Order_Support_Agent
+prism agent export-skills-eval --repo . --patch /tmp/prism_audit/candidate.patch \
+  --checkpoints /tmp/prism_audit/splits/holdout.jsonl --out-dir /tmp/prism_audit/skills_eval --skill-name my-skill
 prism agent schema business_impact
 ```
 

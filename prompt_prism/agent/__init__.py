@@ -24,6 +24,7 @@ from .models import (
     CheckpointRecordV1,
     EvidenceTier,
     FactorDecision,
+    FactorOperation,
     FactorSpec,
     FactorSummary,
     HoldoutLease,
@@ -83,6 +84,56 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "build_round_summary": (".stats", "build_round_summary"),
     "build_verdict_stability_envelope": (".stats", "build_verdict_stability_envelope"),
     "evaluate_confirmation": (".stats", "evaluate_confirmation"),
+    # epochs.py
+    "AlphaSpendingPolicy": (".epochs", "AlphaSpendingPolicy"),
+    "EpochRecordV1": (".epochs", "EpochRecordV1"),
+    "EpochPlan": (".epochs", "EpochPlan"),
+    "compute_effective_alpha": (".epochs", "compute_effective_alpha"),
+    "EpochHoldoutManager": (".epochs", "EpochHoldoutManager"),
+    # distill.py
+    "DistillConfig": (".distill", "DistillConfig"),
+    "FailureCluster": (".distill", "FailureCluster"),
+    "RejectedProposal": (".distill", "RejectedProposal"),
+    "DistillResult": (".distill", "DistillResult"),
+    "cluster_screen_failures": (".distill", "cluster_screen_failures"),
+    "validate_distilled_proposals": (".distill", "validate_distilled_proposals"),
+    "distill_candidates": (".distill", "distill_candidates"),
+    # adapters/base.py
+    "TraceAdapter": (".adapters.base", "TraceAdapter"),
+    "SurfaceAdapter": (".adapters.base", "SurfaceAdapter"),
+    "register_trace_adapter": (".adapters.base", "register_trace_adapter"),
+    "register_surface_adapter": (".adapters.base", "register_surface_adapter"),
+    "resolve_trace_adapter": (".adapters.base", "resolve_trace_adapter"),
+    "resolve_surface_adapter": (".adapters.base", "resolve_surface_adapter"),
+    "list_trace_adapters": (".adapters.base", "list_trace_adapters"),
+    "list_surface_adapters": (".adapters.base", "list_surface_adapters"),
+    # adapters/adk.py
+    "ADK_ROUTING_TOOL_NAMES": (".adapters.adk", "ADK_ROUTING_TOOL_NAMES"),
+    "ADK_TRANSFER_ARG_KEYS": (".adapters.adk", "ADK_TRANSFER_ARG_KEYS"),
+    "ADKTraceAdapter": (".adapters.adk", "ADKTraceAdapter"),
+    "ADKSurfaceAdapter": (".adapters.adk", "ADKSurfaceAdapter"),
+    "import_adk_traces": (".adapters.adk", "import_adk_traces"),
+    "lock_adk_routing_spans": (".adapters.adk", "lock_adk_routing_spans"),
+    # adapters/langgraph.py
+    "LangGraphTraceAdapter": (".adapters.langgraph", "LangGraphTraceAdapter"),
+    "LangMemSurfaceAdapter": (".adapters.langgraph", "LangMemSurfaceAdapter"),
+    "import_langgraph_traces": (".adapters.langgraph", "import_langgraph_traces"),
+    "export_store_snapshot": (".adapters.langgraph", "export_store_snapshot"),
+    "apply_verified_store_patch": (".adapters.langgraph", "apply_verified_store_patch"),
+    # adapters/agentforce.py
+    "AgentforceTraceAdapter": (".adapters.agentforce", "AgentforceTraceAdapter"),
+    "AgentforceXMLSurfaceAdapter": (
+        ".adapters.agentforce",
+        "AgentforceXMLSurfaceAdapter",
+    ),
+    "AgentforceSandboxCallable": (".adapters.agentforce", "AgentforceSandboxCallable"),
+    "AgentforceSandboxClient": (".adapters.agentforce", "AgentforceSandboxClient"),
+    "import_agentforce_stdm": (".adapters.agentforce", "import_agentforce_stdm"),
+    "export_agentforce_testing_center": (
+        ".adapters.agentforce",
+        "export_agentforce_testing_center",
+    ),
+    "validate_agentforce_xml": (".adapters.agentforce", "validate_agentforce_xml"),
     # importers.py
     "ImportReport": (".importers", "ImportReport"),
     "SplitResult": (".importers", "SplitResult"),
@@ -104,6 +155,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AgentAudit": (".audit", "AgentAudit"),
     "AgentPlanResult": (".audit", "AgentPlanResult"),
     "AgentScreenResult": (".audit", "AgentScreenResult"),
+    "AgentDistillResult": (".audit", "AgentDistillResult"),
+    "AgentConsolidateResult": (".audit", "AgentConsolidateResult"),
     "AgentVerifyResult": (".audit", "AgentVerifyResult"),
     # mock.py
     "ClauseAwareMockClient": (".mock", "ClauseAwareMockClient"),
@@ -122,8 +175,44 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 if TYPE_CHECKING:
+    from .adapters.adk import (
+        ADK_ROUTING_TOOL_NAMES,
+        ADK_TRANSFER_ARG_KEYS,
+        ADKSurfaceAdapter,
+        ADKTraceAdapter,
+        import_adk_traces,
+        lock_adk_routing_spans,
+    )
+    from .adapters.agentforce import (
+        AgentforceSandboxCallable,
+        AgentforceSandboxClient,
+        AgentforceTraceAdapter,
+        AgentforceXMLSurfaceAdapter,
+        export_agentforce_testing_center,
+        import_agentforce_stdm,
+        validate_agentforce_xml,
+    )
+    from .adapters.base import (
+        SurfaceAdapter,
+        TraceAdapter,
+        list_surface_adapters,
+        list_trace_adapters,
+        register_surface_adapter,
+        register_trace_adapter,
+        resolve_surface_adapter,
+        resolve_trace_adapter,
+    )
+    from .adapters.langgraph import (
+        LangGraphTraceAdapter,
+        LangMemSurfaceAdapter,
+        apply_verified_store_patch,
+        export_store_snapshot,
+        import_langgraph_traces,
+    )
     from .audit import (
         AgentAudit,
+        AgentConsolidateResult,
+        AgentDistillResult,
         AgentPlanResult,
         AgentScreenResult,
         AgentVerifyResult,
@@ -138,6 +227,22 @@ if TYPE_CHECKING:
         analyze_business_portfolio,
         render_business_markdown,
         render_business_text,
+    )
+    from .distill import (
+        DistillConfig,
+        DistillResult,
+        FailureCluster,
+        RejectedProposal,
+        cluster_screen_failures,
+        distill_candidates,
+        validate_distilled_proposals,
+    )
+    from .epochs import (
+        AlphaSpendingPolicy,
+        EpochHoldoutManager,
+        EpochPlan,
+        EpochRecordV1,
+        compute_effective_alpha,
     )
     from .importers import (
         ImportReport,
@@ -227,6 +332,7 @@ __all__ = [
     "BUILTIN_AGENT_METRICS",
     "AgentMetricName",
     "SurfaceType",
+    "FactorOperation",
     "EvidenceTier",
     "FactorDecision",
     "cert_min_n_zero_flip",
@@ -286,6 +392,50 @@ __all__ = [
     "build_round_summary",
     "build_verdict_stability_envelope",
     "evaluate_confirmation",
+    # epochs.py
+    "AlphaSpendingPolicy",
+    "EpochRecordV1",
+    "EpochPlan",
+    "compute_effective_alpha",
+    "EpochHoldoutManager",
+    # distill.py
+    "DistillConfig",
+    "FailureCluster",
+    "RejectedProposal",
+    "DistillResult",
+    "cluster_screen_failures",
+    "validate_distilled_proposals",
+    "distill_candidates",
+    # adapters/base.py
+    "TraceAdapter",
+    "SurfaceAdapter",
+    "register_trace_adapter",
+    "register_surface_adapter",
+    "resolve_trace_adapter",
+    "resolve_surface_adapter",
+    "list_trace_adapters",
+    "list_surface_adapters",
+    # adapters/adk.py
+    "ADK_ROUTING_TOOL_NAMES",
+    "ADK_TRANSFER_ARG_KEYS",
+    "ADKTraceAdapter",
+    "ADKSurfaceAdapter",
+    "import_adk_traces",
+    "lock_adk_routing_spans",
+    # adapters/langgraph.py
+    "LangGraphTraceAdapter",
+    "LangMemSurfaceAdapter",
+    "import_langgraph_traces",
+    "export_store_snapshot",
+    "apply_verified_store_patch",
+    # adapters/agentforce.py
+    "AgentforceTraceAdapter",
+    "AgentforceXMLSurfaceAdapter",
+    "AgentforceSandboxCallable",
+    "AgentforceSandboxClient",
+    "import_agentforce_stdm",
+    "export_agentforce_testing_center",
+    "validate_agentforce_xml",
     # importers.py
     "ImportReport",
     "SplitResult",
@@ -307,6 +457,8 @@ __all__ = [
     "AgentAudit",
     "AgentPlanResult",
     "AgentScreenResult",
+    "AgentDistillResult",
+    "AgentConsolidateResult",
     "AgentVerifyResult",
     # mock.py
     "ClauseAwareMockClient",

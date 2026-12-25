@@ -1,6 +1,6 @@
-# Integrations: Deterministic Rubric Rules, OpenTelemetry GenAI & Promptfoo
+# Integrations: Rubric Rules, OTel GenAI, Framework Adapters & Sleep-Time Consolidation
 
-PromptPrism integrates directly with real coding-agent transcripts, OpenTelemetry GenAI telemetry, and Promptfoo CI pipelines at **$0 LLM grading cost**.
+PromptPrism integrates directly with real coding-agent transcripts, OpenTelemetry GenAI telemetry, **Google ADK**, **LangGraph / LangMem**, **Salesforce Agentforce**, Promptfoo CI pipelines, and rolling **sleep-time consolidation** epochs at **$0 LLM grading cost**—with **zero mandatory framework SDK dependencies**.
 
 ---
 
@@ -157,3 +157,148 @@ npx promptfoo@latest eval -c ./promptfoo_eval/promptfooconfig.yaml
 - **Fail-closed patch staging:** Uses `validate_unified_patch`, `verify_patch_with_git_apply`, and `verify_workspace_tree_post_apply` (identical to `export_skills_eval`) to block path traversal, extra-file injection, renames, binary diffs, and symlink escapes before touching `out_dir`.
 - **Deterministic assertions:** Generates Promptfoo `javascript` assertions for `tool_selection` and `forbidden_tools` negative guards plus native `is-json` JSON Schema assertions for `expected_tool_arg_schemas`.
 - **Surface-aware 2-arm layout:** Compares `baseline` vs `winner` prompts for `SKILL.md` / `CLAUDE.md` surfaces and compares `baseline` vs `winner` provider tool configs for MCP `tools.json` surfaces.
+
+---
+
+## 4. Google ADK Zero-SDK Adapter (`adk`)
+
+Audit Google ADK instructions, tool declarations, and versioned memory banks (`SurfaceType.ADK_MEMORY_JSON`) without installing `google-adk`.
+
+- **Trace ingestion (`--from-adk-session` or `--from-otel --adapter adk`):** Parses ADK `.evalset.json`, ADK `Session` event JSON/JSONL, and ADK OpenTelemetry GenAI spans (`gen_ai.*`, `gcp.vertex.agent.*`, `adk.*`) via `import_adk_traces` / `ADKTraceAdapter`, preserving session/invocation clustering and attaching optional `--tools` and `--rules`.
+- **Memory-bank surface (`--surface adk_memory_json`):** `ADKSurfaceAdapter` slices JSON memory banks (`{"memories": [...]}` or `[...]`) into binary factors and splices `PRUNE`, `ADD`, and `REPLACE` operations while preserving JSON formatting.
+- **Automatic `transfer_to_agent` routing locklists:** `lock_adk_routing_spans()` and `ADKSurfaceAdapter.auto_slice()` automatically lock `ADK_ROUTING_TOOL_NAMES` (`transfer_to_agent`, `delegate_to_agent`, `handoff_to_agent`) and sub-agent delegation/handoff clauses into `ImmutableSpan`s so pruning or consolidation cannot silently break multi-agent routing.
+
+### CLI & Python Usage
+
+```bash
+prism agent import --from-adk-session ./adk_eval.evalset.json --rules eval_rules.yaml --out-dir ./splits
+# Or enrich ADK OTel GenAI spans directly:
+prism agent import --from-otel ./adk_spans.jsonl --adapter adk --out-dir ./splits
+
+prism agent init --repo . --artifacts adk_memory.json --surface adk_memory_json \
+  --screen ./splits/screen.jsonl --holdout ./splits/holdout.jsonl --out ./campaign.yaml
+```
+
+```python
+from pathlib import Path
+from prompt_prism.agent import import_adk_traces, lock_adk_routing_spans
+
+report = import_adk_traces(Path("./adk_eval.evalset.json"), rules_path=Path("./eval_rules.yaml"))
+routing_locks = lock_adk_routing_spans("agent_instructions.md", Path("agent_instructions.md").read_text())
+```
+
+---
+
+## 5. LangGraph / LangMem Zero-SDK Adapter (`langgraph`)
+
+Audit multi-node LangGraph workflows and gate LangMem `BaseStore` memory updates through causal DoE screening and holdout non-inferiority without installing `langgraph`, `langmem`, or `langsmith`.
+
+- **Trace ingestion (`--from-langsmith` or `--from-otel --adapter langgraph`):** `import_langgraph_traces` / `LangGraphTraceAdapter` imports LangSmith run-tree JSONL/JSON exports and OTel GenAI / OpenInference / Langfuse spans.
+- **Graph-aware `thread_id` / `node_name` slicing:** Maps `thread_id` (`langgraph.thread_id`, `metadata.thread_id`) to `CheckpointRecordV1.session_id` (preventing cross-turn split leakage across multi-step threads) and maps `langgraph_node` / `node_name` to `slice_id` and `node:<name>` `surface_tags` so node-scoped memory/instructions audit strictly on their `active_slices`.
+- **Memory-store gating (`--surface langmem_store_json`):** `LangMemSurfaceAdapter` slices versioned store JSON snapshots (`{"items": [...]}` or namespace-keyed objects) while auto-locking safety clauses, structured-output schemas, and conditional-edge routing labels.
+- **Pure-Python snapshot bridge (`export_store_snapshot` & `apply_verified_store_patch`):** Export items from any duck-typed `BaseStore` (`list_namespaces()`/`search()`) into a versioned JSON snapshot, audit it offline, and apply only hash-verified, promoted patches back to disk and/or a duck-typed store (`put()`/`delete()`).
+
+### CLI & Python Usage
+
+```bash
+prism agent import --from-langsmith ./langsmith_runs.jsonl --rules eval_rules.yaml --out-dir ./splits
+# Or ingest LangGraph OTel/OpenInference spans:
+prism agent import --from-otel ./lg_spans.jsonl --adapter langgraph --out-dir ./splits
+
+prism agent init --repo . --artifacts langmem_store.json --surface langmem_store_json \
+  --screen ./splits/screen.jsonl --holdout ./splits/holdout.jsonl --out ./campaign.yaml
+```
+
+```python
+from pathlib import Path
+from prompt_prism.agent import (
+    apply_verified_store_patch,
+    export_store_snapshot,
+    import_langgraph_traces,
+)
+
+export_store_snapshot(my_store, Path("langmem_store.json"))
+report = import_langgraph_traces(Path("./langsmith_runs.jsonl"), out_dir=Path("./splits"))
+
+# After screening, holdout confirmation, and promotion:
+applied = apply_verified_store_patch(
+    Path("langmem_store.json"),
+    Path("audit_out/verdict.json"),
+    patch_path=Path("audit_out/candidate.patch"),
+    campaign_path=Path("campaign.yaml"),
+    repo_root=Path("."),
+    store=my_store,  # optional duck-typed BaseStore
+)
+assert applied["verified"]
+```
+
+---
+
+## 6. Salesforce Agentforce Zero-SDK Adapter (`agentforce`)
+
+Audit Salesforce Agentforce SFDX Metadata API XML (`*.genAiPlugin-meta.xml`, `*.genAiFunction-meta.xml`, `*.genAiPlanner-meta.xml`) from Data Cloud traces without installing `lxml`, `defusedxml`, or Salesforce SDKs.
+
+- **Data Cloud STDM ingestion (`--from-agentforce-stdm`):** `import_agentforce_stdm` / `AgentforceTraceAdapter` parses Session Tracing Data Model (STDM) JSONL, JSON, and CSV exports (`AiAgentSession`, `AiAgentInteraction`, `AiAgentInteractionStep`), mapping sessions to `session_id`, topics (`GenAiPlugin`) to `expected_skill`, and actions (`GenAiFunction`) + arguments to `expected_tools` / `expected_tool_arg_schemas`.
+- **XXE-safe byte-exact XML surface (`--surface agentforce_xml`):** `validate_agentforce_xml()` rejects `<!DOCTYPE`, `<!ENTITY`, DTD constructs, and NUL bytes before stdlib XML validation. `AgentforceXMLSurfaceAdapter` slices `<genAiPluginInstructions>`, `<classificationDescription>`, and `<scope>` (auto-locking `<masterLabel>`, `<developerName>`, `<pluginType>`, PII/compliance, and human-escalation clauses) and splices exact raw character spans without DOM re-serialization—preserving XML declarations, `xmlns`, comments, attribute order, and whitespace byte-for-byte for `git apply` and `sf project deploy`.
+- **Agentforce Testing Center 2-arm export (`export --format agentforce-test`):** `export_agentforce_testing_center()` stages fail-closed `baseline/` and `winner/` XML trees and emits `test_spec.yaml` (`expectedTopic`, `expectedActions`) plus `test_cases.csv` for native org-side batch testing.
+
+> **Atlas Reasoning Engine Sandbox `--client` Caveat:** Generic LiteLLM chat-completions replay approximates Agentforce topic instructions for fast offline screening, but cannot identically replicate Salesforce's proprietary Atlas Reasoning Engine topic planner or Einstein Trust Layer orchestration. For production-faithful confirmation, supply an Agentforce Sandbox / Testing API callable via `--client module:factory` wrapping `AgentforceSandboxClient` (implementing `AgentforceSandboxCallable`) and/or run the exported Testing Center suite in your sandbox org.
+
+### CLI & Python Usage
+
+```bash
+prism agent import --from-agentforce-stdm ./stdm_export.jsonl --out-dir ./splits
+
+prism agent init --repo . --artifacts force-app/main/default/genAiPlugins/Order_Support.genAiPlugin-meta.xml \
+  --surface agentforce_xml --screen ./splits/screen.jsonl --holdout ./splits/holdout.jsonl --out ./campaign.yaml
+
+# Export Agentforce Testing Center batch spec (test_spec.yaml + test_cases.csv + baseline/ + winner/):
+prism agent export --format agentforce-test --repo . --patch ./audit_out/candidate.patch \
+  --checkpoints ./splits/holdout.jsonl --out-dir ./af_testing_center --agent-name Order_Support_Agent
+```
+
+```python
+from prompt_prism.agent import AgentforceSandboxClient
+
+def build_sandbox_client() -> AgentforceSandboxClient:
+    def call_atlas(messages, *, tools=None, metadata=None):
+        # Invoke your Salesforce Agentforce Sandbox / Testing REST API here
+        return {
+            "topic": "Order_Management",
+            "actions": [{"name": "Get_Order_Status", "arguments": {"orderId": "ORD-1"}}],
+            "response": "Order ORD-1 is out for delivery.",
+            "model_version": "atlas-sandbox-v62.0",
+        }
+    return AgentforceSandboxClient(call_atlas, model_id="agentforce/atlas-sandbox")
+```
+
+---
+
+## 7. Sleep-Time Consolidation Loop (`prism agent distill` & `prism agent consolidate`)
+
+Continual offline maintenance combines subtractive pruning (`PRUNE`) with causal rule consolidation (`ADD` / `REPLACE`) under strict holdout hygiene (see [ADR-0002](adr/0002-sleep-time-consolidation-and-adapters.md)):
+
+- **Holdout-firewalled distillation (`prism agent distill`):** Clusters failures strictly on `screen.jsonl`—failing closed with `ErrorCode.SPLIT_LEAKAGE` on any holdout overlap, holdout partition SHA match, or holdout path—and deterministically pre-validates every candidate `ADD`/`REPLACE` proposal against token caps (`--max-proposals`, `--max-proposal-tokens`, `--max-total-added-tokens`, `--max-total-factors`), `ImmutableSpan` locklists, dry-run splicing, and XXE checks.
+- **Rolling holdout epochs (`prism agent consolidate`):** Executes one full sleep-time epoch end-to-end via `EpochHoldoutManager`:
+  1. Deduplicates incoming sessions against all previously seen epochs and splits brand-new sessions into fresh `screen_t` / `holdout_t`.
+  2. Demotes retired holdout sessions from prior epochs into `screen_t` (bounded by `--max-replay-sessions`) to guard against catastrophic forgetting.
+  3. Under low traffic (`< --min-holdout-sessions`), defaults to fail-closed `--alpha-policy fresh_only` (`HOLDOUT_BUDGET_EXHAUSTED`), or supports opt-in mathematically bounded `--alpha-policy bonferroni` / `geometric` reuse up to `--max-reuse-budget`.
+  4. Runs optional `distill` -> DoE `screen` (asymmetric selection: `ADD`/`REPLACE` must prove positive gain `KEEP`/`KEEP_TARGETED`, never neutral `SAFE_TO_PRUNE`) -> `confirm` -> `record_epoch_outcome` -> offline zero-LLM `verify-promotion`.
+  5. Never mutates live repository files; emits `campaign.yaml`, `round_summary.json`, `candidate.patch`, `verdict.json`, and updated `epoch_ledger.json` under `--out-dir` plus a bounded `<= 4 KB` JSON summary on stdout.
+
+```bash
+# Standalone screen-only distillation:
+prism agent distill --campaign ./campaign.yaml --repo . --screen ./splits/screen.jsonl \
+  --out ./audit_out/distilled_campaign.yaml --max-proposals 4 --max-proposal-tokens 120 --mock
+
+# End-to-end continual sleep-time consolidation epoch:
+prism agent consolidate \
+  --campaign ./campaign.yaml \
+  --repo . \
+  --incoming ./incoming_epoch_01.jsonl \
+  --epoch-ledger ./audit_out/epoch_ledger.json \
+  --out-dir ./audit_out/epoch_01 \
+  --base-ref HEAD \
+  --alpha-policy fresh_only \
+  --mock
+```

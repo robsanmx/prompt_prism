@@ -229,6 +229,28 @@ prompt-prism agent business-impact --results-dir benchmarks/real_agent_audit --f
 prompt-prism agent schema campaign
 ```
 
+### Sleep-Time Consolidation & Zero-SDK Framework Adapters
+
+Beyond one-shot pruning, PromptPrism supports continual **sleep-time consolidation** ([ADR-0002](docs/adr/0002-sleep-time-consolidation-and-adapters.md)) and **zero-SDK multi-framework adapters** ([`docs/integrations.md`](docs/integrations.md)) with zero new mandatory dependencies:
+
+- **Joint `PRUNE` / `ADD` / `REPLACE` Consolidation:** Proposes candidate rules strictly from `screen.jsonl` (`prompt-prism agent distill` / `audit.distill()`—fail-closed holdout firewall), screens them under the **Asymmetric Selection Rule** (neutral `SAFE_TO_PRUNE` removes bloat while rejecting neutral additions; `ADD`/`REPLACE` must prove `KEEP`/`KEEP_TARGETED` gains), and manages continual epochs via `EpochHoldoutManager` rolling holdout-to-screen demotion (`--alpha-policy fresh_only|bonferroni|geometric`) in `prompt-prism agent consolidate` / `audit.consolidate()`.
+- **Google ADK (`adk`):** Ingests `.evalset.json`, `Session` events, and ADK OTel spans (`--from-adk-session` / `--from-otel --adapter adk`), audits `--surface adk_memory_json`, and auto-locks `transfer_to_agent` routing spans.
+- **LangGraph / LangMem (`langgraph`):** Ingests LangSmith run trees and OTel spans (`--from-langsmith` / `--from-otel --adapter langgraph`) with `thread_id`/`node_name` slicing, gates `--surface langmem_store_json`, and bridges duck-typed `BaseStore` snapshots (`export_store_snapshot` / `apply_verified_store_patch`).
+- **Salesforce Agentforce (`agentforce`):** Ingests Data Cloud STDM JSONL/CSV (`--from-agentforce-stdm`), performs XXE-safe byte-exact XML splicing on `--surface agentforce_xml` (`GenAiPlugin`/`GenAiFunction`), exports Testing Center suites (`export --format agentforce-test`), and supports Atlas Reasoning Engine sandbox confirmation via `--client` (`AgentforceSandboxClient`).
+
+```bash
+# Import framework-native traces with zero framework SDKs installed
+prompt-prism agent import --from-adk-session ./adk_eval.evalset.json --rules eval_rules.yaml --out-dir audit/splits
+prompt-prism agent import --from-langsmith ./langsmith_runs.jsonl --rules eval_rules.yaml --out-dir audit/splits
+prompt-prism agent import --from-agentforce-stdm ./stdm_export.jsonl --out-dir audit/splits
+
+# Screen-only holdout-firewalled distillation + rolling sleep-time consolidation epoch (offline --mock or live LLM)
+prompt-prism agent distill --campaign audit/campaign.yaml --repo . --screen audit/splits/screen.jsonl \
+  --out audit/distilled_campaign.yaml --mock
+prompt-prism agent consolidate --campaign audit/campaign.yaml --repo . --incoming ./incoming_epoch_01.jsonl \
+  --epoch-ledger audit/epoch_ledger.json --out-dir audit/epoch_01 --base-ref HEAD --alpha-policy fresh_only --mock
+```
+
 ---
 
 ## Coding-Agent Plugin & `<= 4 KB` Context Firewall
@@ -271,7 +293,7 @@ Antigravity discovers [`skills/prompt-prism/SKILL.md`](skills/prompt-prism/SKILL
 
 ### CLI Overview
 
-The `prompt-prism agent` CLI exposes 10 structured subcommands covering the complete audit lifecycle: `demo`, `init`, `plan`, `screen`, `confirm`, `verify-promotion`, `import`, `export`, `business-impact`, and `schema`.
+The `prompt-prism agent` CLI exposes 12 structured subcommands covering the complete audit and sleep-time consolidation lifecycle: `demo`, `init`, `plan`, `screen`, `confirm`, `verify-promotion`, `import`, `export`, `distill`, `consolidate`, `business-impact`, and `schema`.
 
 <details>
 <summary><strong>Full <code>prompt-prism agent</code> CLI commands &amp; verified flags</strong></summary>
@@ -279,13 +301,15 @@ The `prompt-prism agent` CLI exposes 10 structured subcommands covering the comp
 | Command | Purpose | Key Verified Flags |
 |:---|:---|:---|
 | `prompt-prism agent demo` | Materialize packaged 30/30 `warehouse-query` fixture into an initialized Git repo for offline walkthroughs | `--out-dir` |
-| `prompt-prism agent init` | Slice `SKILL.md`, `CLAUDE.md`/`AGENTS.md`, or MCP `tools.json` into `campaign.yaml` (locks `SKILL.md` `name:` & destructive MCP tools; `budget_bound="high"`, `allow_uncovered_pruning=False` by default) | `--repo`, `--artifacts <rel...>`, `--out`, `--campaign-id`, `--surface {skill_md,instructions_md,mcp_tools}`, `--model`, `--screen`, `--holdout`, `--target-tier {contract-verified,smoke-no-regression,confirmation-validated,stability-certified}`, `--max-spend-usd`, `--lock-pattern`, `--mcp-granularity {tool,tail,sentence}` *(default: `tail`)*, `--equivalence-margin`, `--allow-uncovered-pruning` |
+| `prompt-prism agent init` | Slice `SKILL.md`, `CLAUDE.md`/`AGENTS.md`, MCP `tools.json`, or framework memory/XML surfaces into `campaign.yaml` (locks `SKILL.md` `name:`, destructive MCP tools, ADK routing, Agentforce XML metadata; `budget_bound="high"`, `allow_uncovered_pruning=False` by default) | `--repo`, `--artifacts <rel...>`, `--out`, `--campaign-id`, `--surface {skill_md,instructions_md,mcp_tools,adk_memory_json,langmem_store_json,agentforce_xml}`, `--model`, `--screen`, `--holdout`, `--target-tier {contract-verified,smoke-no-regression,confirmation-validated,stability-certified}`, `--max-spend-usd`, `--lock-pattern`, `--mcp-granularity {tool,tail,sentence}` *(default: `tail`)*, `--equivalence-margin`, `--allow-uncovered-pruning` |
 | `prompt-prism agent plan` | Preview DoE matrix, attainable evidence tier (`contract-verified` / `smoke-no-regression` / `confirmation-validated` / `stability-certified`), and cache-aware USD bounds | `--campaign`, `--repo`, `--screen`, `--holdout`, `--round-id`, `--cache-db`, `--max-spend-usd` |
 | `prompt-prism agent screen` | Run WAL-cached screening DoE under one cumulative `SpendTracker` + L1/L2 coverage gating + SE-aware vertex check; emit `<= 4 KB` `round_summary.json` + `candidate.patch` | `--campaign`, `--repo`, `--screen`, `--out-dir`, `--round-id`, `--cache-db`, `--client`, `--mock`, `--skip-triage`, `--sign-flip` / `--n-sign-flip` *(default: `2000`)*, `--seed`, `--max-spend-usd`, `--max-workers` |
 | `prompt-prism agent confirm` | Evaluate incumbent vs. candidate on withheld `holdout.jsonl` with exact Gaffke holdout non-inferiority under an exclusive-locked idempotent lease; emit `verdict.json` | `--campaign`, `--repo`, `--holdout`, `--screen`, `--out-dir`, `--summary`, `--levels-json '<json>'`, `--ledger`, `--cache-db`, `--client`, `--mock`, `--base-ref`, `--max-spend-usd`, `--max-workers` |
 | `prompt-prism agent verify-promotion` | Offline zero-LLM CI gate verifying `verdict.json`, mandatory `campaign.yaml` locklist, strict patch file-set & SHA-256, and `git show` base closure | `--repo`, `--base-ref`, `--verdict`, `--patch`, `--campaign`, `--min-tier {contract-verified,smoke-no-regression,confirmation-validated,stability-certified}` |
-| `prompt-prism agent import` | Import `.agent-traces/` v1 sessions, JSONL transcripts, or OTel GenAI spans into session-disjoint `screen.jsonl` & `holdout.jsonl` with optional `--rules` enrichment | `--from-agent-trace <dir>` \| `--from-jsonl <path>` \| `--from-otel <path>`, `--tools <path>`, `--rules <path>`, `--out-dir`, `--slice-id`, `--holdout-fraction`, `--seed`, `--no-deduplicate` |
-| `prompt-prism agent export` | Export 2-arm (`baseline/` vs. `winner/`) eval bundles in Promptfoo (`promptfooconfig.yaml`) or `skills-eval` (`cases.json`) format (backward-compat alias: `export-skills-eval`) | `--format {promptfoo,skills-eval}`, `--repo`, `--patch`, `--checkpoints`, `--out-dir`, `--model`, `--skill-name`, `--surface` |
+| `prompt-prism agent import` | Import `.agent-traces/` v1 sessions, JSONL transcripts, OTel GenAI spans, ADK evalsets/sessions, LangSmith run trees, or Agentforce STDM exports into session-disjoint `screen.jsonl` & `holdout.jsonl` | `--from-agent-trace <dir>` \| `--from-jsonl <path>` \| `--from-otel <path>` \| `--from-adk-session <path>` \| `--from-langsmith <path>` \| `--from-agentforce-stdm <path>`, `--adapter {adk,langgraph,agentforce}`, `--tools <path>`, `--rules <path>`, `--out-dir`, `--slice-id`, `--holdout-fraction`, `--seed`, `--no-deduplicate` |
+| `prompt-prism agent export` | Export 2-arm (`baseline/` vs. `winner/`) eval bundles in Promptfoo (`promptfooconfig.yaml`), `skills-eval` (`cases.json`), or Agentforce Testing Center (`test_spec.yaml` + `test_cases.csv`) format (backward-compat alias: `export-skills-eval`) | `--format {promptfoo,skills-eval,agentforce-test}`, `--repo`, `--patch`, `--checkpoints`, `--out-dir`, `--model`, `--skill-name`, `--agent-name`, `--surface` |
+| `prompt-prism agent distill` | Holdout-firewalled screen-only distillation proposing deterministically pre-validated `ADD` / `REPLACE` candidate rules into `campaign.yaml` | `--campaign`, `--repo`, `--screen`, `--out`, `--client` \| `--mock`, `--max-proposals`, `--max-proposal-tokens`, `--max-total-added-tokens`, `--max-total-factors`, `--min-cluster-failures` |
+| `prompt-prism agent consolidate` | Execute one complete sleep-time consolidation epoch (`EpochHoldoutManager` rolling split → optional `distill` → `screen` → `confirm` → offline `verify-promotion`) with `<= 4 KB` JSON stdout | `--campaign`, `--repo`, `--incoming`, `--epoch-ledger`, `--out-dir`, `--base-ref`, `--no-distill`, `--alpha-policy {fresh_only,bonferroni,geometric}`, `--max-reuse-budget`, `--holdout-fraction`, `--min-holdout-sessions`, `--max-replay-sessions`, `--client` \| `--mock`, `--distill-client`, `--cache-db`, `--max-spend-usd`, `--max-workers` |
 | `prompt-prism agent business-impact` | Translate a single `verdict.json` or multi-audit `--results-dir` portfolio into plain-English ROI, token/cost savings, payback, and risk-protection reports | `--verdict <path>` \| `--results-dir <dir>`, `--summary`, `--campaign`, `--monthly-requests`, `--input-price-per-1m`, `--cache-hit-rate`, `--cache-read-discount`, `--format {markdown,text,json}`, `--json`, `--out` |
 | `prompt-prism agent schema` | Emit Draft 2020-12 Pydantic JSON Schema for agent contracts to stdout | `<campaign\|checkpoint\|round_summary\|verdict\|business_impact\|business_portfolio>` |
 
@@ -392,11 +416,12 @@ pruned = exp.build_prompt_template(audit)  # retains KEEP/UNTESTED/INCONCLUSIVE;
 ### Deep-Dive Documentation
 
 - **[Python `AgentAudit` API Guide (`docs/agent_api.md`)](docs/agent_api.md)** — 12-line offline quickstart, `AgentAudit` orchestration lifecycle, business-impact API, and typed result models (`AgentPlanResult`, `AgentScreenResult`, `AgentVerifyResult`).
-- **[Ecosystem Integrations Guide (`docs/integrations.md`)](docs/integrations.md)** — deterministic `--rules eval_rules.yaml` enrichment (`Bash`/`Edit` JSON-Schema arg grading), OpenTelemetry GenAI (`--from-otel`) ingestion, Promptfoo (`export --format promptfoo`) 2-arm evaluation, and `agent schema` Draft 2020-12 JSON Schemas.
+- **[Ecosystem Integrations Guide (`docs/integrations.md`)](docs/integrations.md)** — deterministic `--rules eval_rules.yaml` enrichment (`Bash`/`Edit` JSON-Schema arg grading), OpenTelemetry GenAI (`--from-otel`), zero-SDK **Google ADK**, **LangGraph / LangMem**, and **Salesforce Agentforce** adapters, Promptfoo & Agentforce Testing Center 2-arm export, and continual sleep-time consolidation (`distill` / `consolidate`).
 - **[Classic Benchmarks & DSPy `MIPROv2` Audit (`docs/banking77_benchmark.md`)](docs/banking77_benchmark.md)** — live `banking77` audit output (`gemini-2.5-flash`), 1,033-cube / 501,300-call black-box search comparison, perturbation-resilient `PromptTemplate.structured_chat`, live `N = 240` Banking77 / SQuAD 2.0 / GSM8K DSPy benchmark table (`-39.2%` to `-57.0%` token cuts at matched accuracy), and the `17/20` vs. `0/20` out-of-scope guardrail result.
 - **[Statistical Methodology, Schemas, Classic CLI & DeepEval (`docs/methodology.md`)](docs/methodology.md)** — full Python quickstart, `exp.run()` & YAML/CSV schemas, `TestSetGenerator` (`prism tests`), classic CLI (`prism diagnose`, `prism certify`, `prism verify-cert`), 7-verdict coverage & stability truth table, item-clustered `t`-tests, noise-floor decomposition, exact Gaffke finite-sample bounds, simultaneous perturbation certificates, security/scalability boundaries, and DeepEval `>= 4.2.0` integration.
 - **[v2 to v3 Migration Guide (`docs/migration_v2_to_v3.md`)](docs/migration_v2_to_v3.md)** — complete migration guide for retired Gen-1 `[legacy]` ANOVA/reporting APIs, shipped v3.0.0 fail-closed defaults, unified 7-verdict taxonomy, and unified `ExitCode` / `--json` contracts.
-- **[Architecture Decision Record (`docs/adr/0001-dual-facade-over-shared-core.md`)](docs/adr/0001-dual-facade-over-shared-core.md)** — dual-facade architecture (`Experiment` + `AgentAudit`) over shared core primitives enforced by AST layering invariants.
+- **[ADR-0001: Dual-Facade Architecture (`docs/adr/0001-dual-facade-over-shared-core.md`)](docs/adr/0001-dual-facade-over-shared-core.md)** — dual-facade architecture (`Experiment` + `AgentAudit`) over shared core primitives enforced by AST layering invariants.
+- **[ADR-0002: Sleep-Time Consolidation & Multi-Framework Adapters (`docs/adr/0002-sleep-time-consolidation-and-adapters.md`)](docs/adr/0002-sleep-time-consolidation-and-adapters.md)** — joint `PRUNE`/`ADD`/`REPLACE` consolidation, Asymmetric Selection Rule, rolling holdout epochs (`EpochHoldoutManager`), zero-SDK ADK / LangGraph / Agentforce adapters, and holdout-firewalled distillation.
 - **[Runnable Examples (`examples/`)](examples/)** — offline walkthroughs including [`examples/agent_skill_audit/`](examples/agent_skill_audit/) and [`examples/v2_1_clause_attribution_and_pruning.py`](examples/v2_1_clause_attribution_and_pruning.py).
 
 <details>
@@ -408,7 +433,7 @@ prompt_prism/
 ├── _version.py            # Package version via pyproject/importlib.metadata ("3.2.1" fallback)
 ├── py.typed               # PEP 561 type-checker marker (repo-wide mypy --strict)
 ├── experiment.py          # Top-level Experiment orchestrator (run, diagnose, build_prompt_template, suggest_confirmation_design)
-├── agent/                 # Agent Context-Rot subsystem: Pydantic contracts (schema v3.0.0) & errors, auto-slicer/locklist/git-diff workspace, WAL-cached Mode-A replay runner & cumulative SpendTracker, L1/L2 coverage-gated attribution/Gaffke holdout NI/SE-aware vertex/<=4KB summary stats, .agent-traces/ + JSONL + OTel GenAI importers, deterministic rubric_rules, Promptfoo & skills-eval exporters, business_impact translator, canonical _audit_verify helpers, and unified AgentAudit facade
+├── agent/                 # Agent Context-Rot & Sleep-Time Consolidation subsystem: Pydantic contracts (schema v3.0.0) & errors, joint PRUNE/ADD/REPLACE auto-slicer/locklist/git-diff workspace, rolling EpochHoldoutManager (epochs.py), holdout-firewalled screen-only distiller (distill.py), zero-SDK adapters/ (Google ADK, LangGraph/LangMem, Salesforce Agentforce), WAL-cached Mode-A replay runner & cumulative SpendTracker, L1/L2 coverage-gated attribution/Asymmetric Selection/Gaffke holdout NI/SE-aware vertex/<=4KB summary stats, .agent-traces/ + JSONL + OTel GenAI importers, deterministic rubric_rules, Promptfoo/skills-eval/Agentforce Testing Center exporters, business_impact translator, canonical _audit_verify helpers, and unified AgentAudit facade
 ├── core/                  # Unified ExitCode & PruningVerdict, Factor/Level/FactorSet, structured LLMResponse/LLMClient/CallableLLM, DesignMatrix, ExperimentResults, OperatingEnvelopeSpec, PromptStabilityCertificate, CoverageSpec, fail-closed SQLiteKVCache, RateLimitCoordinator/retry, tool_registry, regex_safety, fs
 ├── design/                # 32-plan 2^(k-p) FractionalFactorial catalog (incl. k=12..16 Res IV), Plackett-Burman + fold-over (k<=23), FullFactorial, signed/multi-char AliasStructure, recommend_design
 ├── template/              # Sandboxed Jinja2 PromptTemplate (auto/text/chat, structured_chat, non-Jinja tools[]), PromptComposer (lossless tool/tool_calls turns)
@@ -417,7 +442,7 @@ prompt_prism/
 ├── testgen/               # Frozen scored TestSet/TestCase/TestSetManifest, filters, TestSetGenerator, Pydantic YAML loaders, formula-safe CSV review & stats
 ├── analysis/              # Modular calibrated 7-verdict diagnostics (contrasts, equivalence, coverage_gate, _stability, diagnostics), exact Gaffke bounded-mean inference (_bounded_bounds), fail-closed certification (selection; promptprism_cert_v3.0.0)
 ├── visualization/         # Lazy OO Matplotlib Main Effects & Pareto plots (CalibratedAttributionAudit) & ASCII Pareto
-└── cli/                   # Modular lazy CLI with unified ExitCode & --json: main, common, client_loader, cmd_agent facade + cli/agent/{common,init_plan,screen_confirm,verify,import_export,business}, cmd_design, cmd_diagnose, cmd_certify, cmd_tests, cmd_metrics
+└── cli/                   # Modular lazy CLI with unified ExitCode & --json: main, common, client_loader, cmd_agent facade + cli/agent/{common,init_plan,screen_confirm,verify,import_export,consolidate,business}, cmd_design, cmd_diagnose, cmd_certify, cmd_tests, cmd_metrics
 ```
 
 </details>

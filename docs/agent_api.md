@@ -1,6 +1,6 @@
 # Agent Audit Python API (`AgentAudit`)
 
-`AgentAudit` is the high-level Python orchestrator for auditing coding-agent context artifacts (`SKILL.md`, `CLAUDE.md`/`AGENTS.md`, and MCP `tools.json`)—analogous to `Experiment` for classic single-turn prompts.
+`AgentAudit` is the high-level Python orchestrator for auditing and consolidating agent context artifacts (`SKILL.md`, `CLAUDE.md`/`AGENTS.md`, MCP `tools.json`, Google ADK `adk_memory_json`, LangMem `langmem_store_json`, and Salesforce `agentforce_xml`)—analogous to `Experiment` for classic single-turn prompts.
 
 It preserves lazy-import purity (`from prompt_prism import AgentAudit` does not load `pandas`, `numpy`, `scipy`, or `litellm`) and enforces the same fail-closed invariants as the CLI (`prompt-prism agent ...`).
 
@@ -71,19 +71,122 @@ verified = audit.verify_promotion(verdict, scr.patch, base_ref="HEAD")
   Executes 2x incumbent flakiness triage, runs the screening DoE replay matrix, computes BH-FDR + exact bounded Gaffke TOST attribution (`n_sign_flip=2000`), runs the active 1-arm synthesized-vertex check, and emits a non-mutating unified diff (`patch`). Returns `AgentScreenResult(summary, patch, attribution, vertex, triage, cost_usd, cache_hit_ratio, patch_path, summary_path)`.
 - **`.confirm(holdout, *, patch, base_ref="HEAD", client=None, mock=False, screen=None, out_dir=None, cache_db=None, max_workers=4, ledger_path=None, max_spend_usd=None, stability_certificate=None) -> VerdictV1`**
   Verifies a clean git working tree against `base_ref`, validates `patch` and locklist invariants in an isolated workspace, enforces strict `session_id` independence + zero leakage against `screen`, acquires an idempotent `HoldoutLease`, runs paired holdout confirmation, and returns a hash-bound `VerdictV1`.
+- **`.distill(screen_checkpoints, *, client=None, mock=False, config=None, incumbent_cells=None, forbidden_holdout_session_ids=None, forbidden_holdout_sha256=None, out_campaign_path=None) -> AgentDistillResult`**
+  Runs holdout-firewalled upstream distillation strictly on `screen_checkpoints` via `distill_candidates()`. Automatically cross-checks `self.campaign.holdout_path` (deriving `forbidden_holdout_session_ids` and `forbidden_holdout_sha256`) and fails closed with `ErrorCode.SPLIT_LEAKAGE` on any holdout overlap. Deterministically pre-validates every candidate `ADD`/`REPLACE`/`PRUNE` proposal against token caps, dry-run splicing, `ImmutableSpan` locklists, and XXE checks, optionally writing the enriched `campaign.yaml` to `out_campaign_path`.
+- **`.consolidate(incoming_checkpoints=None, *, epoch_ledger_path, out_dir, base_ref="HEAD", distill=True, distill_config=None, base_alpha=None, holdout_fraction=0.5, min_holdout_sessions=1, max_replay_sessions=None, alpha_policy="fresh_only", max_reuse_budget=1, seed=42, client=None, distill_client=None, mock=False, cache_db=None, n_sign_flip=2000, max_spend_usd=None, max_workers=None, skip_triage=False, verify=True, min_verify_tier=None, active_holdout_checkpoints=None, previous_holdout_checkpoints=None, on_progress=None) -> AgentConsolidateResult`**
+  Executes one complete continual sleep-time consolidation epoch without mutating live repository files: `EpochHoldoutManager.prepare_epoch()` -> optional holdout-firewalled `distill()` on `epoch_plan.screen_checkpoints` -> `screen()` -> `confirm()` (propagating `epoch_plan.effective_alpha`) -> `record_epoch_outcome()` -> optional zero-LLM `verify_promotion()`. Writes `campaign.yaml`, `round_summary.json`, `candidate.patch`, `verdict.json`, and updated epoch ledger under `out_dir`.
 - **`.verify_promotion(verdict, patch, *, base_ref="HEAD", min_tier=EvidenceTier.CONFIRMATION_VALIDATED) -> AgentVerifyResult`**
   Zero-LLM offline verification suitable for CI merge gates. Recomputes base & candidate bundle SHA-256 hashes from git `base_ref`, validates unified patch safety (`validate_unified_patch`, `verify_patch_with_git_apply`, `verify_workspace_tree_post_apply`), enforces `validate_locklist()`, checks safety/quality/tier gates, and binds any embedded `PromptStabilityCertificate` envelope. Returns `AgentVerifyResult(verified=True, verdict_id=..., campaign_id=..., base_ref=..., base_commit_sha=..., evidence_tier=..., min_tier=..., candidate_bundle_sha256=..., candidate_patch_sha256=..., llm_calls=0)`.
 - **`.business_impact(verdict, summary=None, *, monthly_requests=100_000, input_price_per_1m_usd=None, cache_hit_rate=0.0, cache_read_discount=0.75) -> BusinessImpactReport`**
   Translates a `VerdictV1` (or `verdict.json` path) into a plain-English `BusinessImpactReport` with monthly/annual USD savings, cache-aware effective token pricing, payback/ROI multiples, locked guardrail counts from `self.campaign`, and zero fabricated savings for blocked patches (`promotable=False` always yields `$0.00`). Pair with `render_business_markdown(report)`, `render_business_text(report)`, or `analyze_business_portfolio(results_dir)` (lazily exported from `prompt_prism` and `prompt_prism.agent`).
 
+## Consolidation Primitives (`FactorOperation`, Asymmetric Selection, Rolling Epochs & Distillation)
+
+### Unified `FactorOperation` & Native Polarity
+
+`FactorSpec` preserves uniform native polarity (`0 = absent`, `1 = present`) across all three operations in `FactorOperation(StrEnum)` while tracking each factor's baseline via `incumbent_level` (auto-resolved and validated by Pydantic; `CampaignSpecV1.incumbent_levels()` returns the campaign-wide incumbent vector):
+
+| `FactorOperation` | `incumbent_level` | Incumbent State | Candidate Change | Key Fields |
+| :--- | :---: | :--- | :--- | :--- |
+| `FactorOperation.PRUNE` (`"prune"`, default) | `1` | `verbatim_text` present | Replace `verbatim_text` with `absent_text` (`level = 0`) | `anchor_text=None` |
+| `FactorOperation.ADD` (`"add"`) | `0` | Absent from repo | Insert `verbatim_text` `"before"`/`"after"` `anchor_text` (`level = 1`) | Non-empty unique `anchor_text`, `anchor_position="after"`, `absent_text=""` |
+| `FactorOperation.REPLACE` (`"replace"`) | `0` | `absent_text` present | Replace `absent_text` with `verbatim_text` (`level = 1`) | Non-empty unique `absent_text`, `anchor_text=None` |
+
+### Asymmetric Selection Rule
+
+To prevent context bloat while enabling continual rule learning, `run_screening_attribution()` applies an asymmetric decision rule:
+
+- **`PRUNE` (`incumbent_level = 1`):** Prunes to `0` on `REMOVE_HARMFUL` or `SAFE_TO_PRUNE` (subject to coverage gating); keeps `1` on `KEEP`, `KEEP_TARGETED`, `UNTESTED`, `INCONCLUSIVE`, `CONFLICT_REVIEW`, or any candidate safety drop.
+- **`ADD` / `REPLACE` (`incumbent_level = 0`):** Adopts `1` **only** on statistically proven positive gain (`KEEP` or `KEEP_TARGETED`); rejects (stays `0`) on `SAFE_TO_PRUNE` (neutral token bloat), `REMOVE_HARMFUL`, `UNTESTED`, `INCONCLUSIVE`, `CONFLICT_REVIEW`, or any candidate safety drop.
+
+### Rolling Holdout Epochs (`EpochHoldoutManager` & `AlphaSpendingPolicy`)
+
+Manage multi-epoch rolling holdout demotion (retiring completed holdout sessions into subsequent `screen_t` replay buffers) and bounded alpha spending under low traffic:
+
+```python
+from pathlib import Path
+from prompt_prism.agent import (
+    AlphaSpendingPolicy,
+    EpochHoldoutManager,
+    compute_effective_alpha,
+)
+
+mgr = EpochHoldoutManager(Path("audit_out/epoch_ledger.json"))
+plan = mgr.prepare_epoch(
+    incoming_checkpoints,
+    base_alpha=0.05,
+    holdout_fraction=0.5,
+    min_holdout_sessions=1,
+    max_replay_sessions=50,
+    alpha_policy=AlphaSpendingPolicy.FRESH_ONLY,  # or BONFERRONI / GEOMETRIC
+    max_reuse_budget=1,
+    out_dir=Path("audit_out/epoch_01"),
+)
+# After holdout confirmation:
+mgr.record_epoch_outcome(
+    plan.epoch_record.epoch_id,
+    promoted=verdict.promotable,
+    verdict_sha256=verdict.verdict_sha256(),
+)
+```
+
+- `AlphaSpendingPolicy.FRESH_ONLY` (default): fails closed with `ErrorCode.HOLDOUT_BUDGET_EXHAUSTED` whenever fresh unseen holdout sessions `< min_holdout_sessions`.
+- `AlphaSpendingPolicy.BONFERRONI` (`base_alpha / max_reuse_budget`) and `AlphaSpendingPolicy.GEOMETRIC` (`base_alpha / 2^(reuse_slot + 1)`): opt-in bounded reuse of the active holdout partition tracked via `compute_effective_alpha(...)` and atomic file-locked ledger persistence.
+
+### Holdout-Firewalled Upstream Distiller (`distill_candidates`)
+
+```python
+from pathlib import Path
+from prompt_prism.agent import DistillConfig, distill_candidates
+
+cfg = DistillConfig(
+    max_proposals=4,
+    max_proposal_tokens=120,
+    max_total_added_tokens=400,
+    max_total_factors=16,
+    min_cluster_failures=1,
+)
+distilled = distill_candidates(
+    campaign,
+    Path("."),
+    Path("splits/screen.jsonl"),
+    mock=True,  # or client=llm_client
+    config=cfg,
+    forbidden_holdout_session_ids=holdout_sids,
+)
+```
+
+Also exported lazily from `prompt_prism.agent`: `cluster_screen_failures()`, `validate_distilled_proposals()`, `DistillResult`, `FailureCluster`, and `RejectedProposal`.
+
+### Zero-SDK Framework Adapter Registry (`resolve_trace_adapter` / `resolve_surface_adapter`)
+
+Built-in zero-SDK adapters (`"adk"`, `"langgraph"`, `"agentforce"` for traces; `SurfaceType.ADK_MEMORY_JSON`, `SurfaceType.LANGMEM_STORE_JSON`, `SurfaceType.AGENTFORCE_XML` for surfaces) are resolved lazily without importing any framework SDK:
+
+```python
+from prompt_prism.agent import (
+    SurfaceType,
+    list_surface_adapters,
+    list_trace_adapters,
+    register_surface_adapter,
+    register_trace_adapter,
+    resolve_surface_adapter,
+    resolve_trace_adapter,
+)
+
+trace_adapter = resolve_trace_adapter("langgraph")            # TraceAdapter protocol
+surface_adapter = resolve_surface_adapter(SurfaceType.AGENTFORCE_XML)  # SurfaceAdapter protocol
+```
+
+Custom adapters implementing `TraceAdapter` or `SurfaceAdapter` can be registered at runtime with `register_trace_adapter()` / `register_surface_adapter()`.
+
 ## Return Models & Errors
 
 All public result models are strictly typed Pydantic v2 models exported from `prompt_prism.agent`:
 
-- `AgentPlanResult`
-- `AgentScreenResult`
-- `AgentVerifyResult`
+- `AgentPlanResult`, `AgentScreenResult`, `AgentDistillResult`, `AgentConsolidateResult`, `AgentVerifyResult`
+- `FactorOperation`, `FactorSpec`, `SurfaceType`, `CampaignSpecV1`, `RoundSummaryV1`, `VerdictV1`, `EvidenceTier`
+- `AlphaSpendingPolicy`, `EpochRecordV1`, `EpochPlan`
+- `DistillConfig`, `FailureCluster`, `RejectedProposal`, `DistillResult`
 - `BusinessImpactReport`, `PortfolioBusinessImpact`, `ClauseBusinessImpact`, `CostProjection`, `RiskProtectionSummary`
-- `VerdictV1`, `RoundSummaryV1`, `CampaignSpecV1`, `EvidenceTier`
 
-Fail-closed violations raise `AgentHarnessError` with a structured `ErrorCode` (for example `SPAN_NOT_FOUND`, `LOCKLIST_VIOLATION`, `STALE_BASE_REF`, `ARTIFACT_HASH_MISMATCH`, `SPLIT_LEAKAGE`, `SAFETY_REGRESSION`, `TIER_BELOW_MINIMUM`) and deterministic CLI `exit_code`.
+Fail-closed violations raise `AgentHarnessError` with a structured `ErrorCode` (for example `SPAN_NOT_FOUND`, `SPAN_AMBIGUOUS`, `LOCKLIST_VIOLATION`, `STALE_BASE_REF`, `ARTIFACT_HASH_MISMATCH`, `SPLIT_LEAKAGE`, `HOLDOUT_BUDGET_EXHAUSTED`, `SAFETY_REGRESSION`, `TIER_BELOW_MINIMUM`) and deterministic CLI `exit_code`.

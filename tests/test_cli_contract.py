@@ -615,6 +615,7 @@ def test_cli_module_size_invariant_zero_exit_1_and_facade_exports() -> None:
         "__init__.py",
         "business.py",
         "common.py",
+        "consolidate.py",
         "init_plan.py",
         "screen_confirm.py",
         "verify.py",
@@ -667,6 +668,8 @@ def test_cli_module_size_invariant_zero_exit_1_and_facade_exports() -> None:
         "_git_show_file",
         "_resolve_client",
         "_run_handler",
+        "_handle_distill",
+        "_handle_consolidate",
     ):
         assert hasattr(cmd_agent, sym), f"cmd_agent facade missing {sym!r}"
 
@@ -718,6 +721,7 @@ import prompt_prism.cli.cmd_agent
 import prompt_prism.cli.agent
 import prompt_prism.cli.agent.business
 import prompt_prism.cli.agent.common
+import prompt_prism.cli.agent.consolidate
 import prompt_prism.cli.agent.init_plan
 import prompt_prism.cli.agent.screen_confirm
 import prompt_prism.cli.agent.verify
@@ -806,6 +810,8 @@ def test_cli_agent_single_source_on_agent_audit_and_zero_duplicate_git_helpers()
         (AGENT_CLI_DIR / "screen_confirm.py", "_handle_screen"),
         (AGENT_CLI_DIR / "screen_confirm.py", "_handle_confirm"),
         (AGENT_CLI_DIR / "verify.py", "_handle_verify_promotion"),
+        (AGENT_CLI_DIR / "consolidate.py", "_handle_distill"),
+        (AGENT_CLI_DIR / "consolidate.py", "_handle_consolidate"),
     )
     for mod_path, fn_name in handler_targets:
         tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
@@ -841,3 +847,427 @@ def test_cli_agent_single_source_on_agent_audit_and_zero_duplicate_git_helpers()
     assert (
         analysis_oversized == []
     ), f"Analysis modules exceeding 650 LOC: {analysis_oversized}"
+
+
+def test_cli_adapter_flags_surface_choices_and_validation(
+    tmp_path: Path, capsys: Any
+) -> None:
+    """``agent {init, import, export}`` expose all Milestone 2 adapter flags & choices cleanly."""
+    parser = build_parser()
+
+    def _find_subparser(
+        p: argparse.ArgumentParser, path: tuple[str, ...]
+    ) -> argparse.ArgumentParser:
+        cur = p
+        for part in path:
+            sub = next(
+                a for a in cur._actions if isinstance(a, argparse._SubParsersAction)
+            )
+            cur = sub.choices[part]
+        return cur
+
+    init_p = _find_subparser(parser, ("agent", "init"))
+    surface_action = next(a for a in init_p._actions if "--surface" in a.option_strings)
+    assert set(surface_action.choices or ()) == {
+        "skill_md",
+        "instructions_md",
+        "mcp_tools",
+        "adk_memory_json",
+        "langmem_store_json",
+        "agentforce_xml",
+    }
+
+    imp_p = _find_subparser(parser, ("agent", "import"))
+    imp_flags = {opt for a in imp_p._actions for opt in a.option_strings}
+    assert {
+        "--from-adk-session",
+        "--from-langsmith",
+        "--from-agentforce-stdm",
+        "--adapter",
+    }.issubset(imp_flags)
+    adapter_action = next(a for a in imp_p._actions if "--adapter" in a.option_strings)
+    assert set(adapter_action.choices or ()) == {"adk", "langgraph", "agentforce"}
+
+    exp_p = _find_subparser(parser, ("agent", "export"))
+    fmt_action = next(a for a in exp_p._actions if "--format" in a.option_strings)
+    assert set(fmt_action.choices or ()) == {
+        "promptfoo",
+        "skills-eval",
+        "agentforce-test",
+    }
+    exp_flags = {opt for a in exp_p._actions for opt in a.option_strings}
+    assert "--agent-name" in exp_flags
+
+    # Conflicting --from-adk-session + --adapter langgraph fails closed with INVALID_SCHEMA
+    rc, stdout, _ = _run_cli(
+        capsys,
+        [
+            "agent",
+            "import",
+            "--from-adk-session",
+            str(tmp_path / "dummy.json"),
+            "--adapter",
+            "langgraph",
+            "--out-dir",
+            str(tmp_path / "out"),
+        ],
+    )
+    assert rc == int(ExitCode.INVALID_SCHEMA)
+    err_payload = json.loads(stdout)
+    assert err_payload["ok"] is False
+    assert err_payload["error"]["code"] == ErrorCode.INVALID_SCHEMA.value
+
+    # End-to-end CLI import routing through all 3 zero-SDK adapters + init/export smoke
+    adk_src = tmp_path / "adk.evalset.json"
+    adk_src.write_text(
+        json.dumps(
+            {
+                "eval_set_id": "cli_adk_set",
+                "eval_cases": [
+                    {
+                        "eval_id": f"case_{i}",
+                        "conversation": [
+                            {
+                                "user_content": {"parts": [{"text": f"Query {i}"}]},
+                                "intermediate_data": {
+                                    "tool_uses": [
+                                        {"name": "run_sql", "args": {"sql": "SELECT 1"}}
+                                    ]
+                                },
+                            }
+                        ],
+                    }
+                    for i in range(4)
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc, out_adk, err_adk = _run_cli(
+        capsys,
+        [
+            "agent",
+            "import",
+            "--from-adk-session",
+            str(adk_src),
+            "--out-dir",
+            str(tmp_path / "adk_out"),
+        ],
+    )
+    assert rc == int(ExitCode.OK), err_adk
+    adk_res = json.loads(out_adk)
+    assert adk_res["ok"] is True and adk_res["sessions_imported"] == 4
+
+    ls_src = tmp_path / "langsmith.jsonl"
+    ls_src.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "id": f"run_{i}",
+                    "run_type": "llm",
+                    "name": "router_node",
+                    "extra": {
+                        "metadata": {
+                            "thread_id": f"th_{i}",
+                            "langgraph_node": "router_node",
+                        }
+                    },
+                    "inputs": {"messages": [{"role": "user", "content": f"Task {i}"}]},
+                    "outputs": {"generations": [[{"text": "ok"}]]},
+                }
+            )
+            for i in range(4)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rc, out_ls, err_ls = _run_cli(
+        capsys,
+        [
+            "agent",
+            "import",
+            "--from-langsmith",
+            str(ls_src),
+            "--out-dir",
+            str(tmp_path / "ls_out"),
+        ],
+    )
+    assert rc == int(ExitCode.OK), err_ls
+    ls_res = json.loads(out_ls)
+    assert ls_res["ok"] is True and ls_res["sessions_imported"] == 4
+
+    af_src = tmp_path / "stdm.jsonl"
+    af_src.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "sessionId": f"af_sess_{i}",
+                    "utterance": f"Check order {i}",
+                    "topicName": "OrderSupport",
+                    "actionName": "GetOrderStatus",
+                    "actionInput": json.dumps({"orderId": f"ORD-{i}"}),
+                }
+            )
+            for i in range(4)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    af_imp_out = tmp_path / "af_out"
+    rc, out_af, err_af = _run_cli(
+        capsys,
+        [
+            "agent",
+            "import",
+            "--from-agentforce-stdm",
+            str(af_src),
+            "--out-dir",
+            str(af_imp_out),
+        ],
+    )
+    assert rc == int(ExitCode.OK), err_af
+    af_res = json.loads(out_af)
+    assert af_res["ok"] is True and af_res["sessions_imported"] == 4
+
+    # Agentforce XML init + export --format agentforce-test
+    af_repo = tmp_path / "af_repo"
+    af_repo.mkdir()
+    af_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<GenAiPlugin xmlns="http://soap.sforce.com/2006/04/metadata">\n'
+        "    <developerName>OrderSupport</developerName>\n"
+        "    <masterLabel>Order Support</masterLabel>\n"
+        "    <pluginType>Topic</pluginType>\n"
+        "    <classificationDescription>Handle customer order inquiries.</classificationDescription>\n"
+        "    <genAiPluginInstructions>\n"
+        "        <description>Always greet the customer warmly with three emojis.</description>\n"
+        "        <developerName>WarmGreeting</developerName>\n"
+        "    </genAiPluginInstructions>\n"
+        "</GenAiPlugin>\n"
+    )
+    xml_rel = "OrderSupport.genAiPlugin-meta.xml"
+    (af_repo / xml_rel).write_text(af_xml, encoding="utf-8")
+    camp_out = tmp_path / "af_campaign.yaml"
+    rc, out_init, err_init = _run_cli(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(af_repo),
+            "--artifacts",
+            xml_rel,
+            "--surface",
+            "agentforce_xml",
+            "--out",
+            str(camp_out),
+        ],
+    )
+    assert rc == int(ExitCode.OK), err_init
+    init_res = json.loads(out_init)
+    assert init_res["surface_type"] == "agentforce_xml"
+    assert init_res["num_factors"] >= 1
+
+    empty_patch = tmp_path / "empty.patch"
+    empty_patch.write_text("", encoding="utf-8")
+    rc, out_exp, err_exp = _run_cli(
+        capsys,
+        [
+            "agent",
+            "export",
+            "--format",
+            "agentforce-test",
+            "--repo",
+            str(af_repo),
+            "--patch",
+            str(empty_patch),
+            "--checkpoints",
+            str(af_imp_out / "screen.jsonl"),
+            "--out-dir",
+            str(tmp_path / "af_export"),
+            "--agent-name",
+            "OrderAgent",
+        ],
+    )
+    assert rc == int(ExitCode.OK), err_exp
+    exp_res = json.loads(out_exp)
+    assert exp_res["ok"] is True and exp_res["format"] == "agentforce-test"
+    assert (tmp_path / "af_export" / "test_spec.yaml").is_file()
+    assert (tmp_path / "af_export" / "test_cases.csv").is_file()
+
+
+def test_cli_distill_and_consolidate_mock_e2e_and_exit_codes(
+    tmp_path: Path, capsys: Any
+) -> None:
+    """``prism agent distill`` and ``prism agent consolidate --mock`` emit bounded <=4KB JSON & exact exit codes."""
+    from prompt_prism.agent.importers import (
+        load_checkpoints_jsonl,
+        write_checkpoints_jsonl,
+    )
+    from prompt_prism.agent.mock import scaffold_demo_workspace
+
+    repo = scaffold_demo_workspace(tmp_path / "cli_cons_repo")
+    screen = repo / "screen.jsonl"
+    holdout = repo / "holdout.jsonl"
+    camp_path = tmp_path / "base_campaign.yaml"
+
+    rc_init, _, err_init = _run_cli(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(repo),
+            "--artifacts",
+            "SKILL.md",
+            "--screen",
+            str(screen),
+            "--holdout",
+            str(holdout),
+            "--equivalence-margin",
+            "0.10",
+            "--allow-uncovered-pruning",
+            "--out",
+            str(camp_path),
+        ],
+    )
+    assert rc_init == int(ExitCode.OK), err_init
+
+    # 1. `agent distill --mock` succeeds and emits <= 4 KB JSON
+    distilled_camp = tmp_path / "distilled_campaign.yaml"
+    rc_d, out_d, err_d = _run_cli(
+        capsys,
+        [
+            "agent",
+            "distill",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--screen",
+            str(screen),
+            "--out",
+            str(distilled_camp),
+            "--max-proposals",
+            "1",
+            "--mock",
+        ],
+    )
+    assert rc_d == int(ExitCode.OK), err_d
+    assert len(out_d.encode("utf-8")) <= 4096
+    d_payload = json.loads(out_d)
+    assert d_payload["ok"] is True and d_payload["command"] == "distill"
+    assert d_payload["accepted_count"] >= 1
+    assert distilled_camp.is_file()
+
+    # 2. `agent distill --screen holdout.jsonl` blocked by holdout firewall -> ExitCode.SPLIT_OR_DATA_ERROR (3)
+    rc_leak, out_leak, _ = _run_cli(
+        capsys,
+        [
+            "agent",
+            "distill",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--screen",
+            str(holdout),
+            "--mock",
+        ],
+    )
+    assert rc_leak == int(ExitCode.SPLIT_OR_DATA_ERROR)
+    assert json.loads(out_leak)["error"]["code"] == ErrorCode.SPLIT_LEAKAGE.value
+
+    # 3. `agent consolidate --mock` runs full epoch + emits <= 4 KB JSON + passes offline verify-promotion
+    incoming_path = tmp_path / "incoming.jsonl"
+    write_checkpoints_jsonl(
+        incoming_path,
+        [*load_checkpoints_jsonl(screen), *load_checkpoints_jsonl(holdout)],
+    )
+    cons_out = tmp_path / "cons_out"
+    rc_c, out_c, err_c = _run_cli(
+        capsys,
+        [
+            "agent",
+            "consolidate",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--incoming",
+            str(incoming_path),
+            "--out-dir",
+            str(cons_out),
+            "--max-proposals",
+            "1",
+            "--min-holdout-sessions",
+            "25",
+            "--n-sign-flip",
+            "50",
+            "--max-workers",
+            "1",
+            "--mock",
+        ],
+    )
+    assert rc_c == int(ExitCode.OK), err_c
+    assert len(out_c.encode("utf-8")) <= 4096
+    c_payload = json.loads(out_c)
+    assert c_payload["ok"] is True and c_payload["command"] == "consolidate"
+    assert c_payload["promotable"] is True
+    assert c_payload["verified"] is True
+    assert c_payload["epoch_index"] == 1
+    assert (cons_out / "campaign.yaml").is_file()
+    assert (cons_out / "verdict.json").is_file()
+    assert (cons_out / "candidate.patch").is_file()
+    assert (cons_out / "epoch_ledger.json").is_file()
+
+    # Standalone zero-LLM `verify-promotion` passes on consolidated artifacts
+    rc_v, out_v, err_v = _run_cli(
+        capsys,
+        [
+            "agent",
+            "verify-promotion",
+            "--repo",
+            str(repo),
+            "--base-ref",
+            "HEAD",
+            "--verdict",
+            str(cons_out / "verdict.json"),
+            "--campaign",
+            str(cons_out / "campaign.yaml"),
+        ],
+    )
+    assert rc_v == int(ExitCode.OK), err_v
+    v_payload = json.loads(out_v)
+    assert v_payload["verified"] is True and v_payload["llm_calls"] == 0
+
+    # 4. Non-promotable consolidate exits with non-zero ExitCode (tier below minimum / insufficient power)
+    tiny_in = tmp_path / "tiny_in.jsonl"
+    write_checkpoints_jsonl(tiny_in, load_checkpoints_jsonl(screen)[:8])
+    rc_fail, out_fail, _ = _run_cli(
+        capsys,
+        [
+            "agent",
+            "consolidate",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--incoming",
+            str(tiny_in),
+            "--out-dir",
+            str(tmp_path / "tiny_out"),
+            "--no-distill",
+            "--min-holdout-sessions",
+            "2",
+            "--n-sign-flip",
+            "30",
+            "--max-workers",
+            "1",
+            "--mock",
+        ],
+    )
+    assert rc_fail != int(ExitCode.OK)
+    assert len(out_fail.encode("utf-8")) <= 4096
+    f_payload = json.loads(out_fail)
+    assert f_payload["ok"] is False and f_payload["promotable"] is False

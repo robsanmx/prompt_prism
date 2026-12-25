@@ -19,6 +19,11 @@ from .common import (
     _resolve_split_path,
     _run_handler,
 )
+from .consolidate import (
+    _handle_consolidate,
+    _handle_distill,
+    register_consolidate_subcommands,
+)
 from .import_export import (
     _handle_export,
     _handle_export_skills_eval,
@@ -68,6 +73,7 @@ def register_subcommands(subparsers: Any) -> None:
         agent_sub, tier_choices=tier_choices, default_tier=default_tier
     )
     register_import_export_subcommands(agent_sub)
+    register_consolidate_subcommands(agent_sub)
     register_business_subcommands(agent_sub)
 
 
@@ -79,7 +85,9 @@ __all__ = [
     "_git_show_file",
     "_handle_business_impact",
     "_handle_confirm",
+    "_handle_consolidate",
     "_handle_demo",
+    "_handle_distill",
     "_handle_export",
     "_handle_export_skills_eval",
     "_handle_import",
