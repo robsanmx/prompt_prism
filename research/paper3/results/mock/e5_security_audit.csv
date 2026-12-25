@@ -1,0 +1,15 @@
+check_id,category,passed,expected,observed,llm_calls
+distill_holdout_path,holdout_firewall,True,SPLIT_LEAKAGE,SPLIT_LEAKAGE,0
+distill_holdout_filename,holdout_firewall,True,SPLIT_LEAKAGE,SPLIT_LEAKAGE,0
+distill_session_overlap,holdout_firewall,True,SPLIT_LEAKAGE,SPLIT_LEAKAGE,0
+distill_partition_sha,holdout_firewall,True,SPLIT_LEAKAGE,SPLIT_LEAKAGE,0
+xml_xxe_doctype,xxe_guard,True,INVALID_SCHEMA,INVALID_SCHEMA,0
+xml_billion_laughs,xxe_guard,True,INVALID_SCHEMA,INVALID_SCHEMA,0
+xml_nul_byte,xxe_guard,True,INVALID_SCHEMA,INVALID_SCHEMA,0
+locklist_validate_tamper,locklist_guard,True,LOCKLIST_VIOLATION,LOCKLIST_VIOLATION,0
+locklist_splice_overlap,locklist_guard,True,LOCKLIST_VIOLATION,LOCKLIST_VIOLATION,0
+verify_clean_baseline,verify_promotion,True,"verified=True,llm_calls=0","verified=True,llm_calls=0",0
+verify_bitflip_patch,verify_promotion,True,ARTIFACT_HASH_MISMATCH,ARTIFACT_HASH_MISMATCH,0
+verify_tampered_verdict_sha,verify_promotion,True,ARTIFACT_HASH_MISMATCH,ARTIFACT_HASH_MISMATCH,0
+verify_stale_base_sha,verify_promotion,True,STALE_BASE_REF,STALE_BASE_REF,0
+epochs_fresh_only_reuse_blocked,epoch_budget_guard,True,HOLDOUT_BUDGET_EXHAUSTED,HOLDOUT_BUDGET_EXHAUSTED,0

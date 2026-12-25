@@ -1,0 +1,114 @@
+schema_version: "1.0.0"
+study_id: "prompt_prism_paper3"
+
+global:
+  seed: 42
+  alpha: 0.05
+  equivalence_margin: 0.05
+  epsilon_stability: 0.04
+  # Exact Gaffke zero-flip floor for alpha=0.05, margin=0.05 is ceil(log(0.05)/log(0.95)) = 59.
+  # Setting N=60 strictly satisfies N >= 59 for CONFIRMATION_VALIDATED.
+  n_screen_sessions: 60
+  n_holdout_sessions: 60
+  confirm_repeats: 2
+  n_sign_flip_mock: 2000
+  n_sign_flip_live: 5000
+  max_spend_usd: 15.0
+  max_workers_mock: 1
+  max_workers_live: 4
+  generated_data_dir: "research/paper3/data/generated"
+  dataset_manifest_path: "research/paper3/data/dataset_manifest.yaml"
+  results_dir_mock: "research/paper3/results/mock"
+  results_dir_live: "research/paper3/results/live"
+
+experiments:
+  e1_continual:
+    description: "5-Epoch continual sleep-time consolidation (B0 Static, B1 Naive Append, B2 Ungated Prune, B3 PromptPrism)"
+    live_model: "gemini/gemini-3.8-flash"
+    companion_models:
+      - "gemini/gemini-2.5-flash"
+      - "anthropic/claude-haiku-5-5"
+    n_epochs: 5
+    n_screen_per_epoch: 60
+    n_holdout_per_epoch: 60
+    n_retention_probes: 20
+    alpha_policy: "fresh_only"
+    arms:
+      - "B0_static"
+      - "B1_naive_append"
+      - "B2_ungated_prune"
+      - "B3_promptprism"
+    budget_cap_usd: 7.50
+
+  e2_epochs_mc:
+    description: "10,000-trial Monte Carlo FWER calibration + 5-epoch rolling-demotion backward-transfer audit"
+    live_model: "gemini/gemini-3.8-flash"
+    n_trials: 10000
+    n_epochs: 5
+    alpha: 0.05
+    equivalence_margin: 0.05
+    holdout_sizes: [60, 130]
+    policies:
+      - "unbudgeted_reuse"
+      - "fresh_only"
+      - "bonferroni"
+      - "geometric"
+    seed: 42
+    budget_cap_usd: 0.10
+
+  e3_frameworks:
+    description: "Zero-SDK 4-framework end-to-end pipeline (import -> init -> plan -> screen -> confirm -> verify-promotion)"
+    live_model: "gemini/gemini-3.8-flash"
+    framework_models:
+      coding_agent: "gemini/gemini-3.8-flash"
+      google_adk: "anthropic/claude-haiku-5-5"
+      langgraph_langmem: "gemini/gemini-3.5-flash-lite"
+      salesforce_agentforce: "gemini/gemini-2.5-flash"
+    n_screen_sessions: 60
+    n_holdout_sessions: 60
+    frameworks:
+      - "coding_agent"
+      - "google_adk"
+      - "langgraph_langmem"
+      - "salesforce_agentforce"
+    budget_cap_usd: 3.25
+
+  e4_model_ladder:
+    description: "8-model generational context-rot ladder (prior-gen vs late-2026 frontier) across 8K, 32K, and 64K distractor lengths"
+    models:
+      - "gemini/gemini-2.5-flash"
+      - "gemini/gemini-3.5-flash-lite"
+      - "gemini/gemini-3.8-flash"
+      - "gemini/gemini-4-helium"
+      - "gemini/gemini-4-neon"
+      - "anthropic/claude-haiku-4-5-20251001"
+      - "anthropic/claude-haiku-5-5"
+      - "anthropic/claude-sonnet-5-6"
+    n_l1_prompts: 100
+    n_l2_checks: 60
+    context_lengths_tokens: [8000, 32000, 64000]
+    # Live-mode stratified cap keeps all 8 models strictly within $15 global budget
+    # under conservative 100% uncached pricing (no assumed prompt-cache discount);
+    # mock mode always evaluates the complete 100 L1 + 60 L2 x 3 context lengths corpus.
+    live_l1_sample_per_model: 12
+    live_l2_sample_per_length:
+      "gemini/gemini-2.5-flash": 2
+      "gemini/gemini-3.5-flash-lite": 2
+      "gemini/gemini-3.8-flash": 2
+      "gemini/gemini-4-helium": 2
+      "gemini/gemini-4-neon": 1
+      "anthropic/claude-haiku-4-5-20251001": 2
+      "anthropic/claude-haiku-5-5": 2
+      "anthropic/claude-sonnet-5-6": 1
+    budget_cap_usd: 4.05
+
+  e5_ablations:
+    description: "Symmetric vs. Asymmetric ADD selection ablation (20 helpful + 20 neutral + 10 harmful) + deterministic security/tamper audit"
+    live_model: "gemini/gemini-3.8-flash"
+    n_helpful_add: 20
+    n_neutral_add: 20
+    n_harmful_add: 10
+    n_screen_sessions: 60
+    n_holdout_sessions: 60
+    seed: 42
+    budget_cap_usd: 0.10

@@ -1,0 +1,60 @@
+{
+  "experiments_run": [
+    "e1",
+    "e2",
+    "e3",
+    "e4",
+    "e5"
+  ],
+  "max_spend_usd_cap": 15.0,
+  "mode": "mock",
+  "results_dir": "research/paper3/results/mock",
+  "schema_version": "1.0.0",
+  "study_id": "prompt_prism_paper3",
+  "summary_rows": [
+    {
+      "actual_spend_usd": 0.0,
+      "elapsed_s": 7.21,
+      "experiment": "E1",
+      "headline": "B3 score=0.660 ret=1.000 tok=486 (5/5 promoted) vs B1 tok=596, B2 ret=0.700",
+      "mode": "mock",
+      "preflight_live_usd_est": 7.3311
+    },
+    {
+      "actual_spend_usd": 0.0,
+      "elapsed_s": 0.95,
+      "experiment": "E2",
+      "headline": "10k-MC FWER(N=130): unbudg=0.1860, fresh=0.0421, bonf=0.0511, geom=0.0249",
+      "mode": "mock",
+      "preflight_live_usd_est": 0.0
+    },
+    {
+      "actual_spend_usd": 0.0,
+      "elapsed_s": 6.37,
+      "experiment": "E3",
+      "headline": "4/4 frameworks verified offline (llm_calls=0)",
+      "mode": "mock",
+      "preflight_live_usd_est": 3.1496
+    },
+    {
+      "actual_spend_usd": 0.0,
+      "elapsed_s": 7.27,
+      "experiment": "E4",
+      "headline": "8 models (prior vs late-2026) x (L1+8K/32K/64K); 64K gain prior=+0.230, late2026=+0.196",
+      "mode": "mock",
+      "preflight_live_usd_est": 3.3972
+    },
+    {
+      "actual_spend_usd": 0.0,
+      "elapsed_s": 1.01,
+      "experiment": "E5",
+      "headline": "Bloat: sym=8/20 vs asym=1/20; Security: 14/14 PASS",
+      "mode": "mock",
+      "preflight_live_usd_est": 0.0
+    }
+  ],
+  "total_actual_spend_usd": 0.0,
+  "total_elapsed_s": 22.79,
+  "total_preflight_live_usd_est": 13.8779,
+  "within_global_live_cap": true
+}

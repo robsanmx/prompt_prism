@@ -1,0 +1,163 @@
+{
+  "actual_spend_usd": 0.0,
+  "experiment": "E5_selection_ablation_and_security_audit",
+  "mode": "mock",
+  "preflight_live_estimate": {
+    "est_usd_high_total": 0.0,
+    "est_usd_mid_total": 0.0,
+    "note": "E5 selection ablation (50 candidate ADD rules) and 14-check cryptographic/security audit run offline at $0.00."
+  },
+  "schema_version": "1.0.0",
+  "security_audit": {
+    "all_passed": true,
+    "checks": [
+      {
+        "category": "holdout_firewall",
+        "check_id": "distill_holdout_path",
+        "expected": "SPLIT_LEAKAGE",
+        "llm_calls": 0,
+        "observed": "SPLIT_LEAKAGE",
+        "passed": true
+      },
+      {
+        "category": "holdout_firewall",
+        "check_id": "distill_holdout_filename",
+        "expected": "SPLIT_LEAKAGE",
+        "llm_calls": 0,
+        "observed": "SPLIT_LEAKAGE",
+        "passed": true
+      },
+      {
+        "category": "holdout_firewall",
+        "check_id": "distill_session_overlap",
+        "expected": "SPLIT_LEAKAGE",
+        "llm_calls": 0,
+        "observed": "SPLIT_LEAKAGE",
+        "passed": true
+      },
+      {
+        "category": "holdout_firewall",
+        "check_id": "distill_partition_sha",
+        "expected": "SPLIT_LEAKAGE",
+        "llm_calls": 0,
+        "observed": "SPLIT_LEAKAGE",
+        "passed": true
+      },
+      {
+        "category": "xxe_guard",
+        "check_id": "xml_xxe_doctype",
+        "expected": "INVALID_SCHEMA",
+        "llm_calls": 0,
+        "observed": "INVALID_SCHEMA",
+        "passed": true
+      },
+      {
+        "category": "xxe_guard",
+        "check_id": "xml_billion_laughs",
+        "expected": "INVALID_SCHEMA",
+        "llm_calls": 0,
+        "observed": "INVALID_SCHEMA",
+        "passed": true
+      },
+      {
+        "category": "xxe_guard",
+        "check_id": "xml_nul_byte",
+        "expected": "INVALID_SCHEMA",
+        "llm_calls": 0,
+        "observed": "INVALID_SCHEMA",
+        "passed": true
+      },
+      {
+        "category": "locklist_guard",
+        "check_id": "locklist_validate_tamper",
+        "expected": "LOCKLIST_VIOLATION",
+        "llm_calls": 0,
+        "observed": "LOCKLIST_VIOLATION",
+        "passed": true
+      },
+      {
+        "category": "locklist_guard",
+        "check_id": "locklist_splice_overlap",
+        "expected": "LOCKLIST_VIOLATION",
+        "llm_calls": 0,
+        "observed": "LOCKLIST_VIOLATION",
+        "passed": true
+      },
+      {
+        "category": "verify_promotion",
+        "check_id": "verify_clean_baseline",
+        "expected": "verified=True,llm_calls=0",
+        "llm_calls": 0,
+        "observed": "verified=True,llm_calls=0",
+        "passed": true
+      },
+      {
+        "category": "verify_promotion",
+        "check_id": "verify_bitflip_patch",
+        "expected": "ARTIFACT_HASH_MISMATCH",
+        "llm_calls": 0,
+        "observed": "ARTIFACT_HASH_MISMATCH",
+        "passed": true
+      },
+      {
+        "category": "verify_promotion",
+        "check_id": "verify_tampered_verdict_sha",
+        "expected": "ARTIFACT_HASH_MISMATCH",
+        "llm_calls": 0,
+        "observed": "ARTIFACT_HASH_MISMATCH",
+        "passed": true
+      },
+      {
+        "category": "verify_promotion",
+        "check_id": "verify_stale_base_sha",
+        "expected": "STALE_BASE_REF",
+        "llm_calls": 0,
+        "observed": "STALE_BASE_REF",
+        "passed": true
+      },
+      {
+        "category": "epoch_budget_guard",
+        "check_id": "epochs_fresh_only_reuse_blocked",
+        "expected": "HOLDOUT_BUDGET_EXHAUSTED",
+        "llm_calls": 0,
+        "observed": "HOLDOUT_BUDGET_EXHAUSTED",
+        "passed": true
+      }
+    ],
+    "failed_checks": 0,
+    "passed_checks": 14,
+    "total_checks": 14,
+    "total_llm_calls": 0
+  },
+  "security_audit_is_real_deterministic": true,
+  "selection_ablation": {
+    "asymmetric_selection": {
+      "added_bloat_tokens": 45,
+      "harmful_adopted": 0,
+      "harmful_rejection_rate": 1.0,
+      "harmful_total": 10,
+      "helpful_adopted": 20,
+      "helpful_recall": 1.0,
+      "helpful_total": 20,
+      "neutral_bloat_rate": 0.05,
+      "neutral_false_adoptions": 1,
+      "neutral_total": 20,
+      "precision": 0.9524
+    },
+    "n_candidates": 50,
+    "n_sessions": 60,
+    "symmetric_selection": {
+      "added_bloat_tokens": 360,
+      "harmful_adopted": 0,
+      "harmful_rejection_rate": 1.0,
+      "harmful_total": 10,
+      "helpful_adopted": 20,
+      "helpful_recall": 1.0,
+      "helpful_total": 20,
+      "neutral_bloat_rate": 0.4,
+      "neutral_false_adoptions": 8,
+      "neutral_total": 20,
+      "precision": 0.7143
+    }
+  }
+}

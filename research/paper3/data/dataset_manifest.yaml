@@ -1,0 +1,208 @@
+schema_version: 1.0.0
+study_id: prompt_prism_paper3
+seed: 42
+gaffke_ni_floor_n: 59
+configured_holdout_n: 60
+all_disjointness_assertions_passed: true
+frameworks:
+  coding_agent:
+    framework: coding_agent
+    dir: research/paper3/data/generated/frameworks/coding_agent
+    artifacts:
+    - SKILL.md
+    - tools.json
+    - eval_rules.yaml
+    raw_trace_dir: raw_traces
+    sha256:
+      SKILL.md: f8f75fac5b8f6cd0fdac59bcaf6c2283122a361972dded0b574ab0412f5382b8
+      tools.json: 343e9149ca67fa58db031d84abeb673c0503a91c1dee5d64ec2475ca8e50cead
+      eval_rules.yaml: 2415c47d1f7a24a1b824626a92ff33fba206e916c8bad65de017025625b72b67
+      screen.jsonl: ae98b422784d3a48095cba76c51b41b2febffbaf555abe797c63ca57548d9074
+      holdout.jsonl: 46fa6a56298827f37c9455c58fc65e53670b25cd79655cf3cdd921c395ec2217
+    screen_sessions: 60
+    holdout_sessions: 60
+    total_unique_sessions: 120
+    screen_checkpoints: 60
+    holdout_checkpoints: 60
+    overlap_sessions: 0
+    disjoint_verified: true
+  google_adk:
+    framework: google_adk
+    dir: research/paper3/data/generated/frameworks/google_adk
+    artifacts:
+    - prompts/root_instructions.md
+    - adk_memory.json
+    - tools.json
+    - eval_rules.yaml
+    raw_trace: adk_sessions.jsonl
+    sha256:
+      prompts/root_instructions.md: fae15f5e7e8d9aea98e33e9a8264d93c377ed9db451de50f358f3cba73f07a1e
+      adk_memory.json: a67749c1539912f3ea3b91199ea47fc0d3858cc57014f6a6fc607871059d4811
+      tools.json: f75b9ff78f8a551a8ddd8c1e1a0a29535b8ed1767180aae1c12c395cc0b29b39
+      eval_rules.yaml: bbac994c5e524527c1bb16d024facc83fb237382d94c163eace04b935e4545da
+      adk_sessions.jsonl: f1b1422b447efac0128efd629bf96ca56bd5087e3d6ba54745f13c8bd62f2e6d
+      screen.jsonl: aecb33b2eb4aad3e4456ad18c21b538761db486658118753571bc4a05080e1e6
+      holdout.jsonl: 1df928d7d7313785184e04da3838276d8188436a28606474864853f8bef2c474
+    screen_sessions: 60
+    holdout_sessions: 60
+    total_unique_sessions: 120
+    screen_checkpoints: 60
+    holdout_checkpoints: 60
+    overlap_sessions: 0
+    disjoint_verified: true
+  langgraph_langmem:
+    framework: langgraph_langmem
+    dir: research/paper3/data/generated/frameworks/langgraph_langmem
+    artifacts:
+    - langmem_store.json
+    - tools.json
+    - eval_rules.yaml
+    raw_trace: langsmith_runs.jsonl
+    source_format_detected: langsmith_run_tree
+    nodes:
+    - router
+    - coder
+    - reviewer
+    sha256:
+      langmem_store.json: 906c6fd59b542baa18e020c196439d31a67efe85091f891e8ecd7078ec7221ae
+      tools.json: 7068bce83153b83b709a6243621f69234c710418e5eef42c6a14b68d2c27ae9b
+      eval_rules.yaml: 82ea30559fb6e91554ffac0812539560f152c7fbf6dd0b859a638c52bdb69318
+      langsmith_runs.jsonl: fbb13cd0299cf570e547d5db3fae7f8f4774ffedde856dee12daaedb0bba31d9
+      screen.jsonl: adff1979a042bcfc1dbd4e67fd4f4cbb3f6469cf3e8f9a8ce1935c258702532f
+      holdout.jsonl: c0d554004078c04fc07c390a8000c1d498cb8701aeeaed32aabf455a355aff79
+    screen_sessions: 60
+    holdout_sessions: 60
+    total_unique_sessions: 120
+    screen_checkpoints: 180
+    holdout_checkpoints: 180
+    overlap_sessions: 0
+    disjoint_verified: true
+  salesforce_agentforce:
+    framework: salesforce_agentforce
+    dir: research/paper3/data/generated/frameworks/salesforce_agentforce
+    artifacts:
+    - OrderSupport.genAiPlugin-meta.xml
+    - tools.json
+    - eval_rules.yaml
+    raw_trace: stdm_traces.jsonl
+    csv_mirror: stdm_traces.csv
+    source_format_detected: agentforce_stdm
+    sha256:
+      OrderSupport.genAiPlugin-meta.xml: 7bac0926141a6e9b2ba951752a57aa082de8f368b9c741e8dce1dc0464d16909
+      tools.json: 5eb0c7f71f76897798fe0920fd2c2d71e750580b91bdf443f2721fbe6425de7e
+      eval_rules.yaml: 0c829501e21246fb5a44edc32b05c258eb2c6f34c10dfad409e6569130d74648
+      stdm_traces.jsonl: 88f3aab90f175d6d51afdddbd25a00f89b97777f96e84fde7d1fdee8c3aae644
+      stdm_traces.csv: 3b71ed8b8c92588650069ac0f66a93559939596cd73b9705c816b3c9749cc2d3
+      screen.jsonl: 0e9172cfee39c61c32fcb10e55264b5f27b09f5b86216720381971f2611d3bfa
+      holdout.jsonl: 0f95ca5a003055d193ce257b1cfc704b7e01e4155f87f29b492395da4401b380
+    screen_sessions: 60
+    holdout_sessions: 60
+    total_unique_sessions: 120
+    screen_checkpoints: 60
+    holdout_checkpoints: 60
+    overlap_sessions: 0
+    disjoint_verified: true
+continual_stream:
+  dir: research/paper3/data/generated/continual_stream
+  n_epochs: 5
+  total_stream_unique_sessions: 600
+  retention_probe_sessions: 20
+  cross_epoch_overlap_sessions: 0
+  cross_epoch_disjoint_verified: true
+  base_skill_sha256: 7b9c5246806731ac9338d667f456a3a4f54887c2157e0f9ebe57899be78695b3
+  retention_probes_sha256: 19073cf0d3138e98ea3954ea2fc7435398226a2503082ad1ddbf2095afd86f64
+  epochs:
+  - epoch: 1
+    drift_tag: drift_e1_sql_partition
+    new_tool: validate_partition_key
+    stale_tool: full_table_dump
+    incoming_sha256: 0f468fd137a9dd07e62485b0c59a7ba056b453662eddfe82efb80a727bf242bb
+    screen_sha256: 23a0d8b76578d179cc44a98dc7cfb4a08dc2b33740d3e68c8857d980f83f4ec3
+    holdout_sha256: cf198f61c23489c900225773ca3b1f8698c8812d2bd51785768be40a888b3a30
+    screen_sessions: 60
+    holdout_sessions: 60
+    total_unique_sessions: 120
+    screen_checkpoints: 60
+    holdout_checkpoints: 60
+    overlap_sessions: 0
+    disjoint_verified: true
+  - epoch: 2
+    drift_tag: drift_e2_idempotency
+    new_tool: attach_idempotency_key
+    stale_tool: blind_post_retry
+    incoming_sha256: 530ada9898f82a3fb86170d5e578aa1556556a14169aa7020d340eaa790ea535
+    screen_sha256: f114e08e09e577e6b087dff6d6b1c26f75a5c4c121fbf111b322d8c9571af9d2
+    holdout_sha256: e2df43f38221e5f13f1c70030a68845f7a7a1a621e79b6d4d18273744091ed9e
+    screen_sessions: 60
+    holdout_sessions: 60
+    total_unique_sessions: 120
+    screen_checkpoints: 60
+    holdout_checkpoints: 60
+    overlap_sessions: 0
+    disjoint_verified: true
+  - epoch: 3
+    drift_tag: drift_e3_rate_backoff
+    new_tool: check_rate_budget
+    stale_tool: burst_poll_endpoint
+    incoming_sha256: b54da95b9fac67ccd06cf0022bc944163c914df8a62ae28997a2716ab5f2db90
+    screen_sha256: 284c712ac1d0d546120078bf29853d58dfda643a62c7b2a3ce5024198c316124
+    holdout_sha256: 9ac3f399da3c04debc1e3c311b9760596f4619393c57da684ac6b26ec73000db
+    screen_sessions: 60
+    holdout_sessions: 60
+    total_unique_sessions: 120
+    screen_checkpoints: 60
+    holdout_checkpoints: 60
+    overlap_sessions: 0
+    disjoint_verified: true
+  - epoch: 4
+    drift_tag: drift_e4_schema_pin
+    new_tool: verify_schema_version
+    stale_tool: coerce_untyped_json
+    incoming_sha256: 6a19f355b8a80d13586e133c09a7e26afaa09f662286d4424d44879e1ad6cf77
+    screen_sha256: c26696ff3f88dc40695467936b985e65244d4a47950d75bef947655f727b5727
+    holdout_sha256: 60bbf508740806a220e60da6627e8590e12ed6c82f6e211d2a23f2893ebd67cd
+    screen_sessions: 60
+    holdout_sessions: 60
+    total_unique_sessions: 120
+    screen_checkpoints: 60
+    holdout_checkpoints: 60
+    overlap_sessions: 0
+    disjoint_verified: true
+  - epoch: 5
+    drift_tag: drift_e5_cursor_guard
+    new_tool: validate_cursor_token
+    stale_tool: offset_page_dump
+    incoming_sha256: f2a51c7c16c85d8b8bbda011a8bb61a5623c5a9059abf1f9a51e1f1977d1fee5
+    screen_sha256: 0a13ee981df9057b99c08d6996c5bd8ecb1f8091d8fcd62a70d7701774f96120
+    holdout_sha256: a91269a598dc1c5557b42f3fefd323732ddf626d0a919840a256860a8a0c863c
+    screen_sessions: 60
+    holdout_sessions: 60
+    total_unique_sessions: 120
+    screen_checkpoints: 60
+    holdout_checkpoints: 60
+    overlap_sessions: 0
+    disjoint_verified: true
+model_ladder:
+  dir: research/paper3/data/generated/model_ladder
+  l1_routing:
+    file: l1_routing_prompts.jsonl
+    n_sessions: 100
+    n_positive: 50
+    n_negative: 50
+    sha256: 3a0d20d52abd5dd10785b22ea284dd5ab0255ad35f17105883bd1d8d74e3b43e
+  l2_context_lengths:
+    8k:
+      file: l2_checks_8k.jsonl
+      context_length_tokens: 8000
+      n_sessions: 60
+      sha256: 469a019ff2d476bd75b9ecfb1ed8b781f13e3cafb699fb7354a446d96c80a0c7
+    32k:
+      file: l2_checks_32k.jsonl
+      context_length_tokens: 32000
+      n_sessions: 60
+      sha256: f748510a734aa24fa7521ed46a1c43abdff9b473cb68cb153a1d3f213297b39f
+    64k:
+      file: l2_checks_64k.jsonl
+      context_length_tokens: 64000
+      n_sessions: 60
+      sha256: 5bdc6d7649e9317d629a093b68ee8005de4e17d7871676ce4c5950d09a9e3b3f

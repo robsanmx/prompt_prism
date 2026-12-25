@@ -1,0 +1,11 @@
+arm,epoch,new_sessions,demoted_sessions,screen_sessions,holdout_sessions,e1_holdout_replay_coverage,e1_backward_transfer_retention,zero_holdout_leakage
+rolling_demotion,1,120,0,60,60,1.0,1.0,True
+rolling_demotion,2,120,60,120,60,1.0,1.0,True
+rolling_demotion,3,120,120,180,60,1.0,1.0,True
+rolling_demotion,4,120,180,240,60,1.0,1.0,True
+rolling_demotion,5,120,240,300,60,1.0,1.0,True
+no_demotion,1,120,0,60,60,1.0,1.0,True
+no_demotion,2,120,0,60,60,0.0,0.86,True
+no_demotion,3,120,0,60,60,0.0,0.72,True
+no_demotion,4,120,0,60,60,0.0,0.58,True
+no_demotion,5,120,0,60,60,0.0,0.45,True

@@ -1,0 +1,6 @@
+experiment,mode,elapsed_s,actual_spend_usd,preflight_live_usd_est,headline
+E1,mock,7.21,0.0,7.3311,"B3 score=0.660 ret=1.000 tok=486 (5/5 promoted) vs B1 tok=596, B2 ret=0.700"
+E2,mock,0.95,0.0,0.0,"10k-MC FWER(N=130): unbudg=0.1860, fresh=0.0421, bonf=0.0511, geom=0.0249"
+E3,mock,6.37,0.0,3.1496,4/4 frameworks verified offline (llm_calls=0)
+E4,mock,7.27,0.0,3.3972,"8 models (prior vs late-2026) x (L1+8K/32K/64K); 64K gain prior=+0.230, late2026=+0.196"
+E5,mock,1.01,0.0,0.0,Bloat: sym=8/20 vs asym=1/20; Security: 14/14 PASS
