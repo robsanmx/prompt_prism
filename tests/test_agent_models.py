@@ -19,6 +19,7 @@ from prompt_prism.agent import (
     EvidenceTier,
     ExitCode,
     FactorDecision,
+    FactorOperation,
     FactorSpec,
     FactorSummary,
     HoldoutLease,
@@ -353,8 +354,8 @@ def test_canonical_hash_parity_with_core_and_operating_envelope():
     assert policy.policy_sha256() == canonical_json_sha256(
         policy.model_dump(mode="json")
     )
-    # CampaignSpecV1.spec_sha256() omits default v2.3/v3.0 additive fields for v2.2 parity,
-    # and cryptographically binds any non-default configuration.
+    # CampaignSpecV1.spec_sha256() omits default v2.3/v3.0/Milestone-1 additive fields
+    # for v2.2 parity, and cryptographically binds any non-default configuration.
     assert campaign.budget_bound == "high"
     assert campaign.allow_uncovered_pruning is False
     camp_v22_payload = campaign.model_dump(mode="json")
@@ -364,6 +365,10 @@ def test_canonical_hash_parity_with_core_and_operating_envelope():
     camp_v22_payload.pop("targeted_margin", None)
     for f_dict in camp_v22_payload["factors"]:
         f_dict.pop("active_slices", None)
+        f_dict.pop("operation", None)
+        f_dict.pop("incumbent_level", None)
+        f_dict.pop("anchor_text", None)
+        f_dict.pop("anchor_position", None)
     assert campaign.spec_sha256() == canonical_json_sha256(camp_v22_payload)
     campaign_v3 = _sample_campaign(
         budget_bound="mid",
@@ -376,6 +381,9 @@ def test_canonical_hash_parity_with_core_and_operating_envelope():
                 surface_type=SurfaceType.SKILL_MD,
                 file_path="SKILL.md",
                 verbatim_text="Always prefer legacy HiveQL.",
+                operation=FactorOperation.ADD,
+                anchor_text="## Intro",
+                anchor_position="before",
                 target_tags=["sql"],
                 active_slices=["L2_execution"],
             )

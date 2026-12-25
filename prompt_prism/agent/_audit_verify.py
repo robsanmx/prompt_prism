@@ -22,6 +22,8 @@ from .errors import AgentHarnessError, ErrorCode
 from .models import (
     CampaignSpecV1,
     EvidenceTier,
+    FactorOperation,
+    FactorSpec,
     SurfaceType,
     VerdictV1,
     _validate_rel_path,
@@ -266,13 +268,72 @@ def _read_patch_bytes(patch: str | Path) -> bytes:
     return patch.encode("utf-8")
 
 
+def _infer_factor_level_in_text(factor: FactorSpec, text: str) -> int:
+    if factor.operation == FactorOperation.ADD:
+        anchor = factor.anchor_text or ""
+        joined = (
+            f"{factor.verbatim_text}{anchor}"
+            if factor.anchor_position == "before"
+            else f"{anchor}{factor.verbatim_text}"
+        )
+        if anchor and anchor in text:
+            return 1 if joined in text else 0
+        return 1 if factor.verbatim_text in text else 0
+    if factor.operation == FactorOperation.REPLACE:
+        has_new = factor.verbatim_text in text
+        has_old = factor.absent_text in text
+        if has_new and not has_old:
+            return 1
+        if has_old and not has_new:
+            return 0
+        if has_new and has_old:
+            if factor.absent_text in factor.verbatim_text:
+                return 1
+            if factor.verbatim_text in factor.absent_text:
+                return 0
+            return 0
+        return 0
+    if factor.absent_text and factor.verbatim_text in factor.absent_text:
+        if factor.absent_text in text:
+            return 0
+    return 1 if factor.verbatim_text in text else 0
+
+
 def _infer_levels_from_patched_files(
     campaign: CampaignSpecV1,
     patched_files: Mapping[str, str],
 ) -> dict[str, int]:
     levels: dict[str, int] = {}
     parsed_json_cache: dict[str, list[dict[str, Any]]] = {}
+    adapter_groups: dict[tuple[str, SurfaceType], list[FactorSpec]] = {}
+    core_factors: list[FactorSpec] = []
     for factor in campaign.factors:
+        if factor.surface_type in (
+            SurfaceType.SKILL_MD,
+            SurfaceType.INSTRUCTIONS_MD,
+            SurfaceType.MCP_TOOLS,
+        ):
+            core_factors.append(factor)
+        else:
+            adapter_groups.setdefault(
+                (factor.file_path, factor.surface_type), []
+            ).append(factor)
+
+    if adapter_groups:
+        from .adapters.base import resolve_surface_adapter
+
+        for (rel_path, st), group_factors in adapter_groups.items():
+            adapter = resolve_surface_adapter(st)
+            content = patched_files.get(rel_path, "")
+            if adapter is not None:
+                inferred_map = adapter.infer_levels(group_factors, content)
+                for gf in group_factors:
+                    levels[gf.factor_id] = int(inferred_map[gf.factor_id])
+            else:
+                for gf in group_factors:
+                    levels[gf.factor_id] = _infer_factor_level_in_text(gf, content)
+
+    for factor in core_factors:
         content = patched_files.get(factor.file_path, "")
         if (
             factor.surface_type == SurfaceType.MCP_TOOLS
@@ -293,7 +354,7 @@ def _infer_levels_from_patched_files(
                         parsed_json_cache[factor.file_path] = []
                 except json.JSONDecodeError:
                     parsed_json_cache[factor.file_path] = []
-            found = False
+            inferred = 0
             for entry in parsed_json_cache[factor.file_path]:
                 target = (
                     entry["function"]
@@ -303,15 +364,14 @@ def _infer_levels_from_patched_files(
                 t_name = target.get("name")
                 t_desc = target.get("description")
                 if (
-                    (factor.tool_name is None or t_name == factor.tool_name)
-                    and isinstance(t_desc, str)
-                    and factor.verbatim_text in t_desc
-                ):
-                    found = True
-                    break
-            levels[factor.factor_id] = 1 if found else 0
+                    factor.tool_name is None or t_name == factor.tool_name
+                ) and isinstance(t_desc, str):
+                    if _infer_factor_level_in_text(factor, t_desc) == 1:
+                        inferred = 1
+                        break
+            levels[factor.factor_id] = inferred
         else:
-            levels[factor.factor_id] = 1 if factor.verbatim_text in content else 0
+            levels[factor.factor_id] = _infer_factor_level_in_text(factor, content)
     return levels
 
 

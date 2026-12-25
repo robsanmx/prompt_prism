@@ -16,6 +16,7 @@ from .errors import AgentHarnessError, ErrorCode
 from .models import (
     CampaignSpecV1,
     CheckpointRecordV1,
+    FactorOperation,
     FactorSpec,
     ImmutableSpan,
     SurfaceType,
@@ -203,9 +204,29 @@ def _iter_paragraphs(block_lines: Sequence[str]) -> list[str]:
 
 
 def _detect_surface(rel_path: str, text: str) -> SurfaceType:
-    if rel_path.lower().endswith(".json"):
+    lower = rel_path.lower()
+    if lower.endswith(".xml"):
+        return SurfaceType.AGENTFORCE_XML
+    if lower.endswith(".json"):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            if isinstance(parsed.get("memories"), list):
+                return SurfaceType.ADK_MEMORY_JSON
+            items = parsed.get("items")
+            if isinstance(items, list) and (
+                not items
+                or (
+                    isinstance(items[0], dict)
+                    and "namespace" in items[0]
+                    and "key" in items[0]
+                )
+            ):
+                return SurfaceType.LANGMEM_STORE_JSON
         return SurfaceType.MCP_TOOLS
-    if Path(rel_path.lower()).name == "skill.md" or _FM_BLOCK_RE.match(text):
+    if Path(lower).name == "skill.md" or _FM_BLOCK_RE.match(text):
         return SurfaceType.SKILL_MD
     return SurfaceType.INSTRUCTIONS_MD
 
@@ -619,26 +640,56 @@ def auto_slice_campaign(
     primary: SurfaceType | None = None
     for raw_path in artifact_paths:
         rel, text = read_repo_file(repo_root, raw_path)
-        file_surface = (
-            SurfaceType.MCP_TOOLS
-            if rel.lower().endswith(".json")
-            else (surface_type or _detect_surface(rel, text))
-        )
+        file_surface: SurfaceType
+        if surface_type in (
+            SurfaceType.ADK_MEMORY_JSON,
+            SurfaceType.LANGMEM_STORE_JSON,
+            SurfaceType.AGENTFORCE_XML,
+        ):
+            file_surface = surface_type
+        elif rel.lower().endswith(".xml"):
+            file_surface = SurfaceType.AGENTFORCE_XML
+        elif rel.lower().endswith(".json"):
+            file_surface = (
+                surface_type
+                if surface_type == SurfaceType.MCP_TOOLS
+                else _detect_surface(rel, text)
+            )
+        else:
+            file_surface = surface_type or _detect_surface(rel, text)
         primary = primary or file_surface
         norm_paths.append(rel)
-        f_list, l_list = (
-            _slice_mcp(
+        if file_surface not in (
+            SurfaceType.SKILL_MD,
+            SurfaceType.INSTRUCTIONS_MD,
+            SurfaceType.MCP_TOOLS,
+        ):
+            from .adapters.base import resolve_surface_adapter
+
+            adapter = resolve_surface_adapter(file_surface)
+            if adapter is None:
+                raise AgentHarnessError.from_code(
+                    ErrorCode.INVALID_SCHEMA,
+                    f"No SurfaceAdapter registered for surface_type={file_surface.value!r}.",
+                )
+            f_list, l_list = adapter.auto_slice(
+                rel,
+                text,
+                used_ids=used,
+                extra_lock_patterns=extra_lock_patterns,
+            )
+        elif file_surface == SurfaceType.MCP_TOOLS:
+            f_list, l_list = _slice_mcp(
                 rel,
                 text,
                 used,
                 mcp_granularity=mcp_granularity,
                 extra_lock_res=extra_lock_res,
             )
-            if file_surface == SurfaceType.MCP_TOOLS
-            else _slice_markdown(
+        else:
+            f_list, l_list = _slice_markdown(
                 rel, text, file_surface, used, extra_lock_res=extra_lock_res
             )
-        )
         factors.extend(f_list)
         locks.extend(l_list)
     slug = (
@@ -739,16 +790,85 @@ def _check_unique_and_unlocked(
     return f_start, f_end
 
 
-def _apply_edits(text: str, edits: list[tuple[int, int, str, str]], rel: str) -> str:
-    edits.sort(key=lambda e: e[0])
-    for prev, curr in zip(edits, edits[1:]):
-        if prev[1] > curr[0]:
-            raise AgentHarnessError.from_code(
-                ErrorCode.SPAN_AMBIGUOUS,
-                f"Overlapping factors {prev[3]!r} and {curr[3]!r} in {rel!r}.",
-            )
+_TextEdit = tuple[int, int, str, str, int, int]
+
+
+def _factor_search_needle(factor: FactorSpec) -> str:
+    if factor.operation == FactorOperation.PRUNE:
+        return factor.verbatim_text
+    if factor.operation == FactorOperation.REPLACE:
+        return factor.absent_text
+    return factor.anchor_text or ""
+
+
+def _resolve_factor_edit(
+    factor: FactorSpec,
+    start: int,
+    end: int,
+    levels: Mapping[str, int],
+) -> _TextEdit | None:
+    inc_lvl = (
+        int(factor.incumbent_level)
+        if factor.incumbent_level is not None
+        else (
+            FactorSpec.PRESENT_LEVEL
+            if factor.operation == FactorOperation.PRUNE
+            else FactorSpec.ABSENT_LEVEL
+        )
+    )
+    req_lvl = int(levels.get(factor.factor_id, inc_lvl))
+    if req_lvl == inc_lvl:
+        return None
+    if factor.operation == FactorOperation.PRUNE:
+        return (start, end, factor.absent_text, factor.factor_id, start, end)
+    if factor.operation == FactorOperation.REPLACE:
+        return (start, end, factor.verbatim_text, factor.factor_id, start, end)
+    pos = start if factor.anchor_position == "before" else end
+    return (pos, pos, factor.verbatim_text, factor.factor_id, start, end)
+
+
+def _apply_edits(
+    text: str,
+    edits: Sequence[tuple[int, int, str, str] | _TextEdit],
+    rel: str,
+) -> str:
+    norm: list[_TextEdit] = [
+        (e[0], e[1], e[2], e[3], e[4], e[5])
+        if len(e) == 6
+        else (e[0], e[1], e[2], e[3], e[0], e[1])
+        for e in edits
+    ]
+    for i in range(len(norm)):
+        s1, e1, _, fid1, g1_s, g1_e = norm[i]
+        is_ins1 = s1 == e1
+        for j in range(i + 1, len(norm)):
+            s2, e2, _, fid2, g2_s, g2_e = norm[j]
+            is_ins2 = s2 == e2
+            if is_ins1 and is_ins2:
+                if s1 == s2:
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.SPAN_AMBIGUOUS,
+                        f"Conflicting insertions at identical offset for {fid1!r} and {fid2!r} in {rel!r}.",
+                    )
+            elif not is_ins1 and not is_ins2:
+                if s1 < e2 and s2 < e1:
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.SPAN_AMBIGUOUS,
+                        f"Overlapping factors {fid1!r} and {fid2!r} in {rel!r}.",
+                    )
+            else:
+                if is_ins1:
+                    pos, a_s, a_e, r_s, r_e = s1, g1_s, g1_e, s2, e2
+                else:
+                    pos, a_s, a_e, r_s, r_e = s2, g2_s, g2_e, s1, e1
+                if (r_s < pos < r_e) or (a_s < r_e and r_s < a_e):
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.SPAN_AMBIGUOUS,
+                        f"Conflicting edits between {fid1!r} and {fid2!r} in {rel!r}.",
+                    )
+    norm.sort(key=lambda e: (e[0], e[1]))
     out = text
-    for start, end, repl, _ in reversed(edits):
+    for start, end, repl, _, _, _ in reversed(norm):
         out = out[:start] + repl + out[end:]
     return out
 
@@ -784,9 +904,10 @@ def _splice_mcp_file(
         ) from exc
     tools = _tool_list(doc)
     before = _tool_skeleton(tools)
-    per_tool: dict[int, list[tuple[int, int, str, str]]] = {}
+    per_tool: dict[int, list[_TextEdit]] = {}
 
     for f in factors:
+        needle = _factor_search_needle(f)
         hits: list[tuple[int, tuple[int, int]]] = []
         for idx, entry in enumerate(tools):
             target, name = _tool_parts(entry)
@@ -795,17 +916,15 @@ def _splice_mcp_file(
             ):
                 hits.extend(
                     (idx, rng)
-                    for rng in _find_ranges(target["description"], f.verbatim_text)
+                    for rng in _find_ranges(target["description"], needle)
                 )
         t_idx = hits[0][0] if len(hits) == 1 else 0
         desc = str(_tool_parts(tools[t_idx])[0].get("description", "")) if hits else ""
         start, end = _check_unique_and_unlocked(
             [h[1] for h in hits], desc, locks, f.factor_id, rel
         )
-        if levels.get(f.factor_id, FactorSpec.PRESENT_LEVEL) == FactorSpec.ABSENT_LEVEL:
-            per_tool.setdefault(t_idx, []).append(
-                (start, end, f.absent_text, f.factor_id)
-            )
+        if (edit := _resolve_factor_edit(f, start, end, levels)) is not None:
+            per_tool.setdefault(t_idx, []).append(edit)
 
     if not per_tool:
         return base
@@ -853,21 +972,33 @@ def splice_campaign(
 
     for rel, f_list in by_file.items():
         base, f_locks = base_files[rel], locks_by_file.get(rel, [])
+        file_surfaces = {f.surface_type for f in f_list}
+        if len(file_surfaces) == 1:
+            only_surface = next(iter(file_surfaces))
+            if only_surface not in (
+                SurfaceType.SKILL_MD,
+                SurfaceType.INSTRUCTIONS_MD,
+                SurfaceType.MCP_TOOLS,
+            ):
+                from .adapters.base import resolve_surface_adapter
+
+                adapter = resolve_surface_adapter(only_surface)
+                if adapter is not None:
+                    modified[rel] = adapter.splice(rel, base, f_list, f_locks, levels)
+                    continue
         if rel.lower().endswith(".json") and all(
             f.surface_type == SurfaceType.MCP_TOOLS for f in f_list
         ):
             modified[rel] = _splice_mcp_file(rel, base, f_list, f_locks, levels)
             continue
-        edits: list[tuple[int, int, str, str]] = []
+        edits: list[_TextEdit] = []
         for f in f_list:
+            needle = _factor_search_needle(f)
             start, end = _check_unique_and_unlocked(
-                _find_ranges(base, f.verbatim_text), base, f_locks, f.factor_id, rel
+                _find_ranges(base, needle), base, f_locks, f.factor_id, rel
             )
-            if (
-                levels.get(f.factor_id, FactorSpec.PRESENT_LEVEL)
-                == FactorSpec.ABSENT_LEVEL
-            ):
-                edits.append((start, end, f.absent_text, f.factor_id))
+            if (edit := _resolve_factor_edit(f, start, end, levels)) is not None:
+                edits.append(edit)
         if edits:
             modified[rel] = _apply_edits(base, edits, rel)
 
@@ -987,6 +1118,32 @@ def build_arm_payload(
         if rel not in modified_files:
             continue
         mod = modified_files[rel]
+        rel_surfaces = {f.surface_type for f in campaign.factors if f.file_path == rel}
+        adapter_surface: SurfaceType | None = None
+        if len(rel_surfaces) == 1:
+            cand_surface = next(iter(rel_surfaces))
+            if cand_surface not in (
+                SurfaceType.SKILL_MD,
+                SurfaceType.INSTRUCTIONS_MD,
+                SurfaceType.MCP_TOOLS,
+            ):
+                adapter_surface = cand_surface
+        elif not rel_surfaces and campaign.surface_type not in (
+            SurfaceType.SKILL_MD,
+            SurfaceType.INSTRUCTIONS_MD,
+            SurfaceType.MCP_TOOLS,
+        ):
+            adapter_surface = campaign.surface_type
+        if adapter_surface is not None:
+            from .adapters.base import resolve_surface_adapter
+
+            adapter = resolve_surface_adapter(adapter_surface)
+            if adapter is not None:
+                base_text = base_files.get(rel) if base_files is not None else None
+                messages, tools = adapter.build_payload(
+                    rel, mod, base_text, messages, tools
+                )
+                continue
         if rel.lower().endswith(".json"):
             try:
                 doc = json.loads(mod)

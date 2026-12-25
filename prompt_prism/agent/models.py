@@ -45,6 +45,15 @@ class SurfaceType(StrEnum):
     SKILL_MD = "skill_md"
     INSTRUCTIONS_MD = "instructions_md"
     MCP_TOOLS = "mcp_tools"
+    ADK_MEMORY_JSON = "adk_memory_json"
+    LANGMEM_STORE_JSON = "langmem_store_json"
+    AGENTFORCE_XML = "agentforce_xml"
+
+
+class FactorOperation(StrEnum):
+    PRUNE = "prune"
+    ADD = "add"
+    REPLACE = "replace"
 
 
 class EvidenceTier(StrEnum):
@@ -279,7 +288,7 @@ class ImmutableSpan(BaseModel):
 
 
 class FactorSpec(BaseModel):
-    """Binary ablation factor using native polarity (``0 = absent, 1 = present``)."""
+    """Binary ablation/consolidation factor using native polarity (``0 = absent, 1 = present``)."""
 
     model_config = ConfigDict(extra="forbid")
     ABSENT_LEVEL: ClassVar[int] = 0
@@ -290,11 +299,24 @@ class FactorSpec(BaseModel):
     file_path: RelPath
     verbatim_text: str = Field(min_length=1)
     absent_text: str = ""
+    operation: FactorOperation = FactorOperation.PRUNE
+    incumbent_level: Literal[0, 1] | None = None
+    anchor_text: str | None = None
+    anchor_position: Literal["before", "after"] = "after"
     frontmatter_key: str | None = None
     tool_name: str | None = None
     target_tags: list[str] = Field(default_factory=list)
     active_slices: list[str] | None = None
     token_estimate: int | None = Field(default=None, ge=0)
+
+    @field_validator("incumbent_level", mode="before")
+    @classmethod
+    def _reject_bool_incumbent_level(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(
+                f"incumbent_level must be 0 or 1, not bool ({value!r})."
+            )
+        return value
 
     @model_validator(mode="after")
     def _check_invariants(self) -> FactorSpec:
@@ -302,6 +324,39 @@ class FactorSpec(BaseModel):
             raise ValueError(
                 "verbatim_text and absent_text must differ for a binary factor."
             )
+        expected_incumbent: Literal[0, 1] = (
+            1 if self.operation == FactorOperation.PRUNE else 0
+        )
+        if self.incumbent_level is None:
+            self.incumbent_level = expected_incumbent
+        elif self.incumbent_level != expected_incumbent:
+            raise ValueError(
+                f"operation={self.operation.value!r} requires "
+                f"incumbent_level={expected_incumbent}, got {self.incumbent_level!r}."
+            )
+        if self.operation == FactorOperation.ADD:
+            if self.anchor_text is None or not self.anchor_text.strip():
+                raise ValueError(
+                    "anchor_text must be non-empty when operation == 'add'."
+                )
+            if self.absent_text != "":
+                raise ValueError(
+                    "absent_text must be '' when operation == 'add'."
+                )
+        elif self.operation == FactorOperation.REPLACE:
+            if self.anchor_text is not None:
+                raise ValueError(
+                    "anchor_text must be None when operation == 'replace'."
+                )
+            if not self.absent_text:
+                raise ValueError(
+                    "absent_text must be non-empty when operation == 'replace'."
+                )
+        else:
+            if self.anchor_text is not None:
+                raise ValueError(
+                    "anchor_text must be None when operation == 'prune'."
+                )
         if (
             self.frontmatter_key is not None
             and self.surface_type != SurfaceType.SKILL_MD
@@ -452,13 +507,28 @@ class CampaignSpecV1(_VersionedModel):
             and self.attainable_tier(n_sessions).rank >= self.target_evidence_tier.rank
         )
 
+    def incumbent_levels(self) -> dict[str, int]:
+        """Return the incumbent binary level per factor (``1`` for PRUNE, ``0`` for ADD/REPLACE)."""
+        return {
+            f.factor_id: (
+                int(f.incumbent_level)
+                if f.incumbent_level is not None
+                else (
+                    FactorSpec.PRESENT_LEVEL
+                    if f.operation == FactorOperation.PRUNE
+                    else FactorSpec.ABSENT_LEVEL
+                )
+            )
+            for f in self.factors
+        }
+
     def decoding_sha256(self) -> str:
         return canonical_json_sha256(self.decoding_config)
 
     def spec_sha256(self) -> str:
         payload: dict[str, Any] = self.model_dump(mode="json")
-        # Omit additive v2.3/v3.0 fields when equal to their fail-closed defaults so
-        # committed v2.2 campaign.yaml/verdict.json pairs retain bit-identical digests,
+        # Omit additive v2.3/v3.0/Milestone-1 fields when equal to their fail-closed defaults
+        # so committed v2.2/v3.0 campaign.yaml/verdict.json pairs retain bit-identical digests,
         # while any non-default configuration is cryptographically bound.
         if payload.get("budget_bound") == "high":
             payload.pop("budget_bound", None)
@@ -471,11 +541,18 @@ class CampaignSpecV1(_VersionedModel):
         factors_raw = payload.get("factors")
         if isinstance(factors_raw, list):
             for factor_dict in factors_raw:
-                if (
-                    isinstance(factor_dict, dict)
-                    and factor_dict.get("active_slices") is None
-                ):
+                if not isinstance(factor_dict, dict):
+                    continue
+                if factor_dict.get("active_slices") is None:
                     factor_dict.pop("active_slices", None)
+                if factor_dict.get("operation") == FactorOperation.PRUNE.value:
+                    factor_dict.pop("operation", None)
+                if factor_dict.get("incumbent_level") == FactorSpec.PRESENT_LEVEL:
+                    factor_dict.pop("incumbent_level", None)
+                if factor_dict.get("anchor_text") is None:
+                    factor_dict.pop("anchor_text", None)
+                if factor_dict.get("anchor_position") == "after":
+                    factor_dict.pop("anchor_position", None)
         return canonical_json_sha256(payload)
 
 
@@ -862,6 +939,7 @@ __all__ = [
     "BUILTIN_AGENT_METRICS",
     "AgentMetricName",
     "SurfaceType",
+    "FactorOperation",
     "EvidenceTier",
     "FactorDecision",
     "cert_min_n_zero_flip",

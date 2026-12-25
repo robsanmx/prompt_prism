@@ -41,6 +41,7 @@ from .models import (
     CheckpointRecordV1,
     EvidenceTier,
     FactorDecision,
+    FactorOperation,
     FactorSpec,
     FactorSummary,
     HoldoutLease,
@@ -339,6 +340,30 @@ def build_agent_coverage_map(
     )
     baseline_sessions: set[str] = all_sessions - all_targeted
     return targeted_by_factor, active_by_factor, baseline_sessions
+
+
+def _est_tokens_rough(text: str) -> int:
+    s = text.strip()
+    return max(1, (len(s) + 3) // 4) if s else 0
+
+
+def _signed_factor_token_delta(
+    factor: FactorSpec, selected_level: int, inc_level: int
+) -> int:
+    """Compute signed net token delta for a factor transition relative to incumbent."""
+    if selected_level == inc_level:
+        return 0
+    if factor.operation == FactorOperation.PRUNE:
+        return -(factor.token_estimate or 0)
+    if factor.operation == FactorOperation.ADD:
+        return factor.token_estimate or 0
+    new_toks = (
+        int(factor.token_estimate)
+        if factor.token_estimate is not None
+        else _est_tokens_rough(factor.verbatim_text)
+    )
+    old_toks = _est_tokens_rough(factor.absent_text)
+    return new_toks - old_toks
 
 
 def _recompute_merged_verdict(
@@ -777,52 +802,72 @@ def run_screening_attribution(
             warnings=merged_warnings,
         )
 
+    inc_levels = campaign.incumbent_levels()
     summaries: list[FactorSummary] = []
     decisions: dict[str, FactorDecision] = {}
     synth_levels: dict[str, int] = {}
     expected_delta = 0.0
-    removed_se_sq = 0.0
+    changed_se_sq = 0.0
     uncovered_blocked_fids: list[str] = []
 
     for f in campaign.factors:
         d = diag_by_id[f.factor_id]
+        inc_lvl = inc_levels[f.factor_id]
         df_f = (
             df[df["checkpoint_id"].isin(active_cp_ids_by_factor[f.factor_id])]
             if not df.empty
             else df
         )
+        safety_critical = False
+        safety_regression = False
         if not df_f.empty:
             s0_series = df_f.loc[df_f[f.factor_id] == 0, "_safety_ok"]
             s1_series = df_f.loc[df_f[f.factor_id] == 1, "_safety_ok"]
             if len(s0_series) > 0 and len(s1_series) > 0:
-                safety_critical = (
-                    float(s0_series.mean()) < float(s1_series.mean()) - 1e-12
-                )
-            else:
-                safety_critical = False
-        else:
-            safety_critical = False
+                s0_mean = float(s0_series.mean())
+                s1_mean = float(s1_series.mean())
+                safety_critical = s0_mean < s1_mean - 1e-12
+                safety_regression = s1_mean < s0_mean - 1e-12
 
         raw_verdict = normalize_verdict(d.pruning_verdict)
-        if safety_critical:
-            dec = FactorDecision.KEEP
-        elif (
-            raw_verdict == FactorDecision.SAFE_TO_PRUNE
-            and not has_coverage_or_slice
-            and not campaign.allow_uncovered_pruning
-        ):
-            dec = FactorDecision.UNTESTED
-            uncovered_blocked_fids.append(f.factor_id)
+        if f.operation == FactorOperation.PRUNE:
+            if safety_critical:
+                dec = FactorDecision.KEEP
+            elif (
+                raw_verdict == FactorDecision.SAFE_TO_PRUNE
+                and not has_coverage_or_slice
+                and not campaign.allow_uncovered_pruning
+            ):
+                dec = FactorDecision.UNTESTED
+                uncovered_blocked_fids.append(f.factor_id)
+            else:
+                dec = raw_verdict
+            remove = dec in (
+                FactorDecision.REMOVE_HARMFUL,
+                FactorDecision.SAFE_TO_PRUNE,
+            )
+            selected_lvl = 0 if remove else 1
         else:
-            dec = raw_verdict
+            # Asymmetric Selection Rule for ADD / REPLACE (incumbent=0):
+            # Reject on safety regression; adopt (1) ONLY on KEEP or KEEP_TARGETED.
+            if safety_regression:
+                dec = FactorDecision.REMOVE_HARMFUL
+                adopt = False
+            else:
+                dec = raw_verdict
+                adopt = dec in (
+                    FactorDecision.KEEP,
+                    FactorDecision.KEEP_TARGETED,
+                )
+            selected_lvl = 1 if adopt else 0
 
         decisions[f.factor_id] = dec
-        remove = dec in (FactorDecision.REMOVE_HARMFUL, FactorDecision.SAFE_TO_PRUNE)
-        synth_levels[f.factor_id] = 0 if remove else 1
-        if remove:
-            expected_delta += -float(d.effect_delta)
-            removed_se_sq += float(d.se_item_clustered) ** 2
-        tok_delta = -(f.token_estimate or 0) if remove else 0
+        synth_levels[f.factor_id] = selected_lvl
+        level_delta = selected_lvl - inc_lvl
+        if level_delta != 0:
+            expected_delta += level_delta * float(d.effect_delta)
+            changed_se_sq += float(d.se_item_clustered) ** 2
+        tok_delta = _signed_factor_token_delta(f, selected_lvl, inc_lvl)
         summaries.append(
             FactorSummary(
                 factor_id=f.factor_id,
@@ -854,7 +899,7 @@ def run_screening_attribution(
         factor_decisions=decisions,
         synthesized_levels=synth_levels,
         expected_additive_delta=expected_delta,
-        expected_additive_se=math.sqrt(removed_se_sq),
+        expected_additive_se=math.sqrt(changed_se_sq),
         noise_floor_rms=float(audit.noise_floor.rms_item_noise),
         n_sessions=int(audit.n_items),
         n_runs=int(audit.n_runs),
@@ -1161,8 +1206,12 @@ def required_confirmation_slices(
     available_slices: Sequence[str] | None = None,
 ) -> list[str]:
     """Compute required holdout slices from edited surfaces (global edits require ALL slices)."""
+    inc_levels = campaign.incumbent_levels()
     edited = [
-        f for f in campaign.factors if int(selected_levels.get(f.factor_id, 1)) == 0
+        f
+        for f in campaign.factors
+        if int(selected_levels.get(f.factor_id, inc_levels[f.factor_id]))
+        != inc_levels[f.factor_id]
     ]
     global_edit = any(f.is_global_surface for f in edited) or (
         not edited and campaign.surface_type != SurfaceType.SKILL_MD
@@ -1486,10 +1535,14 @@ def evaluate_confirmation(
     if n_sessions > 0 and ci_negative:
         codes.append(ErrorCode.QUALITY_REGRESSION)
 
-    tok_delta = -sum(
-        (f.token_estimate or 0)
+    inc_levels = campaign.incumbent_levels()
+    tok_delta = sum(
+        _signed_factor_token_delta(
+            f,
+            int(selected_levels.get(f.factor_id, inc_levels[f.factor_id])),
+            inc_levels[f.factor_id],
+        )
         for f in campaign.factors
-        if int(selected_levels.get(f.factor_id, 1)) == 0
     )
     promotable = n_sessions > 0 and safety_passed and not codes and meets_target
     return VerdictV1(
