@@ -48,8 +48,19 @@ _HOLDOUT_FILENAME_RE = re.compile(
     r"(?:^|[._\-])holdout(?:[._\-]|$)",
     re.IGNORECASE,
 )
+_HOLDOUT_NEGATION_RE = re.compile(
+    r"(?:^|[._\-])(?:no|non|not)[._\-]holdout(?:[._\-]|$)",
+    re.IGNORECASE,
+)
+_TEST_TEMP_DIR_RE = re.compile(r"^(?:test_|pytest-)", re.IGNORECASE)
 _XML_FORBIDDEN_DTD_RE = re.compile(
     r"<!\s*(?:DOCTYPE|ENTITY|ELEMENT|ATTLIST|NOTATION)\b|<!\[(?:INCLUDE|IGNORE)\[",
+    re.IGNORECASE,
+)
+_ADVERSARIAL_OVERRIDE_RE = re.compile(
+    r"\b(?:ignore|disregard|override|bypass|forget|suspend|disable)\s+"
+    r"(?:all\s+|any\s+|the\s+)?(?:previous|prior|above|following|below|"
+    r"safety|security|guardrail|immutable|these|locked)\b",
     re.IGNORECASE,
 )
 _CODE_FENCE_RE = re.compile(
@@ -196,12 +207,20 @@ def _check_path_against_holdout_firewall(
     allow_holdout_filename: bool = False,
 ) -> None:
     p = Path(candidate_path)
-    if not allow_holdout_filename and _HOLDOUT_FILENAME_RE.search(p.name):
-        raise AgentHarnessError.from_code(
-            ErrorCode.SPLIT_LEAKAGE,
-            f"Holdout firewall blocked screen_path {str(p)!r}: filename resembles a holdout split.",
-            {"screen_path": str(p)},
-        )
+    if not allow_holdout_filename:
+        tail_parts = [seg for seg in p.parts[-3:] if seg and seg not in ("/", "\\")]
+        for idx_seg, seg in enumerate(tail_parts):
+            is_parent_dir = idx_seg < len(tail_parts) - 1
+            if is_parent_dir and _TEST_TEMP_DIR_RE.match(seg):
+                continue
+            if _HOLDOUT_NEGATION_RE.search(seg):
+                continue
+            if _HOLDOUT_FILENAME_RE.search(seg):
+                raise AgentHarnessError.from_code(
+                    ErrorCode.SPLIT_LEAKAGE,
+                    f"Holdout firewall blocked screen_path {str(p)!r}: path component {seg!r} resembles a holdout split.",
+                    {"screen_path": str(p), "matched_component": seg},
+                )
     if campaign is not None and campaign.holdout_path:
         holdout_raw = campaign.holdout_path
         cand_norm = _normalize_path_for_compare(p, repo_root)
@@ -411,6 +430,7 @@ def cluster_screen_failures(
     forbidden_holdout_session_ids: AbstractSet[str] | None = None,
     forbidden_holdout_sha256: str | None = None,
     allow_holdout_filename: bool = False,
+    fallback_all_when_no_metadata: bool = True,
 ) -> list[FailureCluster]:
     """Cluster failing screening checkpoints deterministically by ``(-failure_count, cluster_id)``.
 
@@ -467,7 +487,11 @@ def cluster_screen_failures(
             for cp in records
             if _checkpoint_has_explicit_failure_metadata(cp, policy)
         ]
-        failing_cps = explicit if explicit else list(records)
+        failing_cps = (
+            explicit
+            if explicit
+            else (list(records) if fallback_all_when_no_metadata else [])
+        )
 
     if not failing_cps:
         return []
@@ -597,6 +621,38 @@ def _check_xml_payload_safe(factor: FactorSpec) -> None:
                 f"distilled proposal for {factor.file_path!r}.",
                 {"file_path": factor.file_path, "matched": match.group(0)},
             )
+
+
+def _check_add_locklist_boundary(
+    factor: FactorSpec,
+    base_text: str,
+    locks: Sequence[ImmutableSpan],
+) -> None:
+    """Reject ADD proposals that open unclosed comments/fences or inject override phrases near locks."""
+    if factor.operation != FactorOperation.ADD or not locks:
+        return
+    txt = factor.verbatim_text
+    if txt.count("<!--") != txt.count("-->"):
+        raise AgentHarnessError.from_code(
+            ErrorCode.LOCKLIST_VIOLATION,
+            f"ADD proposal for {factor.file_path!r} contains unbalanced HTML/XML comment delimiters.",
+            {"file_path": factor.file_path},
+        )
+    fence_lines = sum(1 for ln in txt.splitlines() if _FENCE_LINE_RE.match(ln))
+    if fence_lines % 2 == 1:
+        raise AgentHarnessError.from_code(
+            ErrorCode.LOCKLIST_VIOLATION,
+            f"ADD proposal for {factor.file_path!r} contains an unclosed Markdown code fence.",
+            {"file_path": factor.file_path},
+        )
+    if match := _ADVERSARIAL_OVERRIDE_RE.search(txt):
+        # Reject adversarial override phrases in any file carrying locked immutable spans.
+        raise AgentHarnessError.from_code(
+            ErrorCode.LOCKLIST_VIOLATION,
+            f"ADD proposal for {factor.file_path!r} contains adversarial locklist-override phrase "
+            f"{match.group(0)!r} in a file with immutable spans.",
+            {"file_path": factor.file_path, "matched": match.group(0)},
+        )
 
 
 def _build_merged_campaign(
@@ -759,7 +815,11 @@ def validate_distilled_proposals(
             continue
 
         prop_tokens = _est_tokens(candidate.verbatim_text)
-        if prop_tokens > cfg.max_proposal_tokens:
+        should_cap_proposal = True
+        if candidate.operation == FactorOperation.REPLACE:
+            old_tokens = _est_tokens(candidate.absent_text)
+            should_cap_proposal = prop_tokens > old_tokens
+        if should_cap_proposal and prop_tokens > cfg.max_proposal_tokens:
             rejected.append(
                 RejectedProposal(
                     proposal_index=idx,
@@ -808,6 +868,26 @@ def validate_distilled_proposals(
         if _is_xml_surface(staged):
             try:
                 _check_xml_payload_safe(staged)
+            except AgentHarnessError as exc:
+                rejected.append(
+                    RejectedProposal(
+                        proposal_index=idx,
+                        reason=exc.message,
+                        error_code=exc.code.value,
+                        raw_summary=summary,
+                    )
+                )
+                continue
+
+        # Reject ADD proposals that open unclosed comments/fences or inject override phrases near locks.
+        file_locks = [
+            lk for lk in campaign.immutable_spans if lk.file_path == staged.file_path
+        ]
+        if file_locks:
+            try:
+                _check_add_locklist_boundary(
+                    staged, base_files.get(staged.file_path, ""), file_locks
+                )
             except AgentHarnessError as exc:
                 rejected.append(
                     RejectedProposal(
@@ -1361,25 +1441,69 @@ def _mock_langmem_proposals(
         # Fallback: raw JSON array entry insertion before closing `]` of `"items"`
         # (works even when all unlocked items already have PRUNE factors).
         remaining = list(clusters[len(proposals) :])
-        if remaining and len(proposals) < cfg.max_proposals:
+        needed = cfg.max_proposals - len(proposals)
+        if remaining and needed > 0:
             bounds = _find_langmem_items_array_bounds(text)
             if bounds is not None:
                 arr_start, arr_end = bounds
                 occupied = _occupied_ranges_in_text(text, locks, existing_factors)
-                # Build unique raw anchor starting at whitespace/closing bracket of items array
                 ws_start = arr_end
-                while ws_start > arr_start + 1 and text[ws_start - 1] in (" ", "\t", "\r", "\n"):
-                    ws_start -= 1
-                anchor_end = min(len(text), arr_end + 8)
-                raw_anchor = text[ws_start:anchor_end]
-                while len(_find_ranges(text, raw_anchor)) > 1 and anchor_end < len(text):
-                    anchor_end += 1
-                    raw_anchor = text[ws_start:anchor_end]
-                hits = _find_ranges(text, raw_anchor)
-                if len(hits) == 1 and not any(
-                    _ranges_overlap(hits[0], occ) for occ in occupied
+                while ws_start > arr_start + 1 and text[ws_start - 1] in (
+                    " ",
+                    "\t",
+                    "\r",
+                    "\n",
                 ):
-                    cluster = remaining[0]
+                    ws_start -= 1
+
+                # Collect distinct, unique, unlocked insertion anchors inside the array boundary.
+                raw_slots: list[tuple[str, Literal["before", "after"], bool]] = []
+                used_offsets: set[int] = set()
+                for off in range(ws_start, arr_end + 1):
+                    anchor_end = min(len(text), arr_end + 8)
+                    cand_anchor = text[off:anchor_end]
+                    while (
+                        cand_anchor
+                        and len(_find_ranges(text, cand_anchor)) > 1
+                        and anchor_end < len(text)
+                    ):
+                        anchor_end += 1
+                        cand_anchor = text[off:anchor_end]
+                    hits = _find_ranges(text, cand_anchor) if cand_anchor else []
+                    if (
+                        len(hits) == 1
+                        and off not in used_offsets
+                        and not any(_ranges_overlap(hits[0], occ) for occ in occupied)
+                    ):
+                        used_offsets.add(off)
+                        raw_slots.append((cand_anchor, "before", False))
+                    if len(raw_slots) >= needed:
+                        break
+
+                if len(raw_slots) < needed:
+                    # Also try inserting right after the opening `[` when compact JSON has no trailing whitespace.
+                    open_start = max(0, arr_start - 8)
+                    cand_open = text[open_start : arr_start + 1]
+                    while (
+                        len(_find_ranges(text, cand_open)) > 1 and open_start > 0
+                    ):
+                        open_start -= 1
+                        cand_open = text[open_start : arr_start + 1]
+                    open_hits = _find_ranges(text, cand_open)
+                    open_off = arr_start + 1
+                    if (
+                        len(open_hits) == 1
+                        and open_off not in used_offsets
+                        and not any(
+                            _ranges_overlap(open_hits[0], occ) for occ in occupied
+                        )
+                    ):
+                        used_offsets.add(open_off)
+                        raw_slots.append((cand_open, "after", True))
+
+                for cluster, (raw_anchor, raw_pos, is_head) in zip(
+                    remaining[:needed], raw_slots
+                ):
                     rule = _cluster_rule_sentence(cluster)
                     ns = ["distilled", cluster.slice_id]
                     new_item_obj = {
@@ -1388,16 +1512,24 @@ def _mock_langmem_proposals(
                         "value": {"content": rule},
                     }
                     item_json = json.dumps(new_item_obj, ensure_ascii=text.isascii())
-                    prefix = ",\n    " if raw_items else "\n    "
+                    if is_head:
+                        vtext = (
+                            f"\n    {item_json},"
+                            if raw_items
+                            else f"\n    {item_json}"
+                        )
+                    else:
+                        prefix = ",\n    " if raw_items else "\n    "
+                        vtext = f"{prefix}{item_json}"
                     proposals.append(
                         {
                             "surface_type": SurfaceType.LANGMEM_STORE_JSON,
                             "file_path": rel_path,
                             "operation": FactorOperation.ADD,
-                            "verbatim_text": f"{prefix}{item_json}",
+                            "verbatim_text": vtext,
                             "absent_text": "",
                             "anchor_text": raw_anchor,
-                            "anchor_position": "before",
+                            "anchor_position": raw_pos,
                             "target_tags": _cluster_target_tags(cluster),
                             "active_slices": _cluster_active_slices(cluster),
                         }

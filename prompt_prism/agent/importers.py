@@ -1503,10 +1503,13 @@ def import_otel_genai(
 def write_checkpoints_jsonl(
     path: Path, checkpoints: Sequence[CheckpointRecordV1]
 ) -> Path:
+    from ..core.fs import atomic_write_text
+
     out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(
-        "".join(rec.model_dump_json() + "\n" for rec in checkpoints), encoding="utf-8"
+    atomic_write_text(
+        out,
+        "".join(rec.model_dump_json() + "\n" for rec in checkpoints),
+        encoding="utf-8",
     )
     return out
 

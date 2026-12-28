@@ -1241,10 +1241,41 @@ def test_cli_distill_and_consolidate_mock_e2e_and_exit_codes(
     v_payload = json.loads(out_v)
     assert v_payload["verified"] is True and v_payload["llm_calls"] == 0
 
-    # 4. Non-promotable consolidate exits with non-zero ExitCode (tier below minimum / insufficient power)
+    # 4a. Non-promotable non-empty patch exits with non-zero ExitCode (tier below minimum / insufficient power)
+    small_in = tmp_path / "small_in.jsonl"
+    write_checkpoints_jsonl(small_in, load_checkpoints_jsonl(screen)[:20])
+    rc_fail, out_fail, _ = _run_cli(
+        capsys,
+        [
+            "agent",
+            "consolidate",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--incoming",
+            str(small_in),
+            "--out-dir",
+            str(tmp_path / "small_out"),
+            "--no-distill",
+            "--min-holdout-sessions",
+            "2",
+            "--n-sign-flip",
+            "100",
+            "--max-workers",
+            "1",
+            "--mock",
+        ],
+    )
+    assert rc_fail != int(ExitCode.OK)
+    assert len(out_fail.encode("utf-8")) <= 4096
+    f_payload = json.loads(out_fail)
+    assert f_payload["ok"] is False and f_payload["promotable"] is False
+
+    # 4b. Empty/no-op patch short-circuits without burning holdout and exits OK with noop=True
     tiny_in = tmp_path / "tiny_in.jsonl"
     write_checkpoints_jsonl(tiny_in, load_checkpoints_jsonl(screen)[:8])
-    rc_fail, out_fail, _ = _run_cli(
+    rc_noop, out_noop, err_noop = _run_cli(
         capsys,
         [
             "agent",
@@ -1267,7 +1298,548 @@ def test_cli_distill_and_consolidate_mock_e2e_and_exit_codes(
             "--mock",
         ],
     )
-    assert rc_fail != int(ExitCode.OK)
-    assert len(out_fail.encode("utf-8")) <= 4096
-    f_payload = json.loads(out_fail)
-    assert f_payload["ok"] is False and f_payload["promotable"] is False
+    assert rc_noop == int(ExitCode.OK), err_noop
+    assert len(out_noop.encode("utf-8")) <= 4096
+    n_payload = json.loads(out_noop)
+    assert (
+        n_payload["ok"] is True
+        and n_payload["noop"] is True
+        and n_payload["promotable"] is False
+    )
+
+
+def test_cli_distill_default_litellm_client_wiring(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """AgentAudit.distill(mock=False, allow_mock_fallback=False) instantiates LiteLLMClient via builder."""
+    import prompt_prism.agent.runner as runner_mod
+    from prompt_prism.agent.audit import AgentAudit
+    from prompt_prism.agent.mock import scaffold_demo_workspace
+    from prompt_prism.core.llm import LLMResponse
+
+    repo = scaffold_demo_workspace(tmp_path / "live_distill_repo")
+    audit = AgentAudit.from_artifacts(
+        repo, ["SKILL.md"], equivalence_margin=0.10, allow_uncovered_pruning=True
+    )
+    constructed: list[dict[str, Any]] = []
+
+    class _StubLiteLLMClient:
+        def __init__(self, **kwargs: Any) -> None:
+            constructed.append(dict(kwargs))
+
+        def generate(self, prompt: str, **kwargs: Any) -> LLMResponse:
+            return LLMResponse(
+                content=json.dumps({"proposals": []}),
+                token_usage={"prompt_tokens": 10, "completion_tokens": 5},
+            )
+
+    monkeypatch.setattr(runner_mod, "LiteLLMClient", _StubLiteLLMClient)
+
+    res = audit.distill(
+        repo / "screen.jsonl",
+        mock=False,
+    )
+    assert len(constructed) == 1
+    assert constructed[0]["model"] == audit.campaign.model_id
+    assert res.accepted_count == 0
+
+
+def test_wp6_cli_schema_confirm_patch_consolidate_flags_and_compact_json_bound(
+    tmp_path: Path, capsys: Any
+) -> None:
+    """WP-6 CLI completeness: new schema models, confirm --patch/--stability-certificate, consolidate flags, and _compact_bounded_json."""
+    from prompt_prism.agent.importers import (
+        load_checkpoints_jsonl,
+        write_checkpoints_jsonl,
+    )
+    from prompt_prism.agent.mock import scaffold_demo_workspace
+    from prompt_prism.cli.agent.consolidate import _compact_bounded_json
+
+    # 1. `prism agent schema` emits Draft 2020-12 JSON Schema for all 4 new consolidation models
+    for model_name in ("epoch_record", "epoch_plan", "distill_config", "distill_result"):
+        rc_s, out_s, err_s = _run_cli(capsys, ["agent", "schema", model_name])
+        assert rc_s == int(ExitCode.OK), err_s
+        parsed = json.loads(out_s)
+        assert parsed["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+        assert "properties" in parsed
+
+    # 2. `_compact_bounded_json` trims `accepted_factor_ids` and fails closed if still > max_bytes
+    big_ids = [f"f_distill_{i:04d}" for i in range(500)]
+    compacted = _compact_bounded_json(
+        {"ok": True, "command": "distill", "accepted_factor_ids": big_ids},
+        max_bytes=256,
+    )
+    assert len(compacted.encode("utf-8")) <= 256
+    parsed_c = json.loads(compacted)
+    assert parsed_c["truncated"] is True and parsed_c["accepted_factor_ids"] == []
+
+    with pytest.raises(AgentHarnessError) as exc_bound:
+        _compact_bounded_json(
+            {"ok": True, "huge_scalar": "x" * 500},
+            max_bytes=128,
+        )
+    assert exc_bound.value.code == ErrorCode.INVALID_SCHEMA
+
+    # 3. `agent confirm --patch` works cleanly without round_summary.json and rejects --patch + --levels-json
+    repo = scaffold_demo_workspace(tmp_path / "wp6_cli_repo")
+    screen = repo / "screen.jsonl"
+    holdout = repo / "holdout.jsonl"
+    camp_path = tmp_path / "camp.yaml"
+    rc_i, _, err_i = _run_cli(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(repo),
+            "--artifacts",
+            "SKILL.md",
+            "--screen",
+            str(screen),
+            "--holdout",
+            str(holdout),
+            "--equivalence-margin",
+            "0.10",
+            "--allow-uncovered-pruning",
+            "--out",
+            str(camp_path),
+        ],
+    )
+    assert rc_i == int(ExitCode.OK), err_i
+
+    screen_out = tmp_path / "screen_out"
+    rc_sc, _, err_sc = _run_cli(
+        capsys,
+        [
+            "agent",
+            "screen",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--out-dir",
+            str(screen_out),
+            "--n-sign-flip",
+            "50",
+            "--max-workers",
+            "1",
+            "--mock",
+        ],
+    )
+    assert rc_sc == int(ExitCode.OK), err_sc
+
+    confirm_out = tmp_path / "confirm_patch_out"
+    rc_cf, out_cf, err_cf = _run_cli(
+        capsys,
+        [
+            "agent",
+            "confirm",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--out-dir",
+            str(confirm_out),
+            "--patch",
+            str(screen_out / "candidate.patch"),
+            "--max-workers",
+            "1",
+            "--mock",
+        ],
+    )
+    assert rc_cf == int(ExitCode.OK), err_cf
+    cf_payload = json.loads(out_cf)
+    assert cf_payload["ok"] is True
+    assert cf_payload["verdict"]["metadata"]["ci_level"] == pytest.approx(0.95)
+
+    # Mutually exclusive --patch and --levels-json rejected by parser (SystemExit != 0)
+    rc_mutex, _, _ = _run_cli(
+        capsys,
+        [
+            "agent",
+            "confirm",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--patch",
+            str(screen_out / "candidate.patch"),
+            "--levels-json",
+            "{}",
+            "--mock",
+        ],
+    )
+    assert rc_mutex != int(ExitCode.OK)
+
+    # 4. `agent distill --operations replace --allow-mock-fallback` and `agent consolidate` new flags work
+    rc_do, out_do, err_do = _run_cli(
+        capsys,
+        [
+            "agent",
+            "distill",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--screen",
+            str(screen),
+            "--operations",
+            "add,replace",
+            "--allow-mock-fallback",
+            "--max-proposals",
+            "1",
+            "--mock",
+        ],
+    )
+    assert rc_do == int(ExitCode.OK), err_do
+    assert json.loads(out_do)["ok"] is True
+
+    incoming_path = tmp_path / "wp6_incoming.jsonl"
+    write_checkpoints_jsonl(
+        incoming_path,
+        [*load_checkpoints_jsonl(screen), *load_checkpoints_jsonl(holdout)],
+    )
+    rc_co, out_co, err_co = _run_cli(
+        capsys,
+        [
+            "agent",
+            "consolidate",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--incoming",
+            str(incoming_path),
+            "--out-dir",
+            str(tmp_path / "wp6_cons_out"),
+            "--operations",
+            "add",
+            "--base-alpha",
+            "0.05",
+            "--min-verify-tier",
+            "confirmation-validated",
+            "--min-holdout-sessions",
+            "25",
+            "--n-sign-flip",
+            "50",
+            "--max-workers",
+            "1",
+            "--mock",
+        ],
+    )
+    assert rc_co == int(ExitCode.OK), err_co
+    co_payload = json.loads(out_co)
+    assert co_payload["ok"] is True and co_payload["verified"] is True
+
+
+def test_cli_prompt_cache_and_max_heading_level_flags_and_e2e(
+    tmp_path: Path, capsys: Any, monkeypatch: Any
+) -> None:
+    """``agent {init,plan,screen,confirm}`` wire ``--max-heading-level`` and ``--prompt-cache`` cleanly."""
+    import prompt_prism.agent.runner as runner_mod
+    from prompt_prism.agent.mock import scaffold_demo_workspace
+    from prompt_prism.core.llm import LLMClient, LLMResponse
+
+    parser = build_parser()
+
+    def _find_subparser(
+        p: argparse.ArgumentParser, path: tuple[str, ...]
+    ) -> argparse.ArgumentParser:
+        cur = p
+        for part in path:
+            sub = next(
+                a for a in cur._actions if isinstance(a, argparse._SubParsersAction)
+            )
+            cur = sub.choices[part]
+        return cur
+
+    # 1. Verify parser option registration, choices, and defaults
+    init_p = _find_subparser(parser, ("agent", "init"))
+    mhl_act = next(
+        a for a in init_p._actions if "--max-heading-level" in a.option_strings
+    )
+    assert tuple(mhl_act.choices or ()) == (1, 2, 3, 4, 5, 6)
+    assert mhl_act.default == 3
+
+    for sub_name in ("plan", "screen", "confirm"):
+        sub_p = _find_subparser(parser, ("agent", sub_name))
+        pc_act = next(
+            a for a in sub_p._actions if "--prompt-cache" in a.option_strings
+        )
+        assert tuple(pc_act.choices or ()) == ("off", "auto", "anthropic")
+        assert pc_act.default == "off"
+
+    # 2. `agent init --max-heading-level 2` collapses H3 subsections into parent H2 factors
+    md_repo = tmp_path / "md_repo"
+    md_repo.mkdir()
+    (md_repo / "SKILL.md").write_text(
+        "---\n"
+        "name: demo-skill\n"
+        "description: Demo skill for heading level tests.\n"
+        "---\n\n"
+        "## Overview\n"
+        "Top level overview guidance.\n\n"
+        "### Sub One\n"
+        "Child detail one.\n\n"
+        "### Sub Two\n"
+        "Child detail two.\n\n"
+        "## Workflow\n"
+        "Follow the standard workflow.\n",
+        encoding="utf-8",
+    )
+    camp_h3 = tmp_path / "camp_h3.yaml"
+    camp_h2 = tmp_path / "camp_h2.yaml"
+
+    rc3, out3, err3 = _run_cli(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(md_repo),
+            "--artifacts",
+            "SKILL.md",
+            "--out",
+            str(camp_h3),
+        ],
+    )
+    assert rc3 == int(ExitCode.OK), err3
+    p3 = json.loads(out3)
+
+    rc2, out2, err2 = _run_cli(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(md_repo),
+            "--artifacts",
+            "SKILL.md",
+            "--max-heading-level",
+            "2",
+            "--out",
+            str(camp_h2),
+        ],
+    )
+    assert rc2 == int(ExitCode.OK), err2
+    p2 = json.loads(out2)
+    assert p2["num_factors"] < p3["num_factors"]
+
+    # Out-of-range --max-heading-level rejected by argparse
+    rc_bad_mhl, _, _ = _run_cli(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(md_repo),
+            "--artifacts",
+            "SKILL.md",
+            "--max-heading-level",
+            "7",
+        ],
+    )
+    assert rc_bad_mhl != int(ExitCode.OK)
+
+    # 3. `agent plan --prompt-cache` lowers Anthropic pre-flight cost while preserving spec_sha256
+    demo_repo = scaffold_demo_workspace(tmp_path / "pc_demo")
+    anth_camp = tmp_path / "anth_campaign.yaml"
+    rc_ai, _, err_ai = _run_cli(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(demo_repo),
+            "--artifacts",
+            "SKILL.md",
+            "--model",
+            "anthropic/claude-haiku-4-5",
+            "--screen",
+            str(demo_repo / "screen.jsonl"),
+            "--holdout",
+            str(demo_repo / "holdout.jsonl"),
+            "--equivalence-margin",
+            "0.10",
+            "--allow-uncovered-pruning",
+            "--out",
+            str(anth_camp),
+        ],
+    )
+    assert rc_ai == int(ExitCode.OK), err_ai
+
+    rc_poff, out_poff, err_poff = _run_cli(
+        capsys,
+        [
+            "agent",
+            "plan",
+            "--campaign",
+            str(anth_camp),
+            "--repo",
+            str(demo_repo),
+            "--prompt-cache",
+            "off",
+        ],
+    )
+    assert rc_poff == int(ExitCode.OK), err_poff
+    poff = json.loads(out_poff)
+
+    rc_pauto, out_pauto, err_pauto = _run_cli(
+        capsys,
+        [
+            "agent",
+            "plan",
+            "--campaign",
+            str(anth_camp),
+            "--repo",
+            str(demo_repo),
+            "--prompt-cache",
+            "auto",
+        ],
+    )
+    assert rc_pauto == int(ExitCode.OK), err_pauto
+    pauto = json.loads(out_pauto)
+    assert pauto["spec_sha256"] == poff["spec_sha256"]
+    assert (
+        pauto["screen_cost_estimate"]["est_usd_high"]
+        < poff["screen_cost_estimate"]["est_usd_high"]
+    )
+    assert (
+        pauto["holdout_cost_estimate"]["est_usd_high"]
+        < poff["holdout_cost_estimate"]["est_usd_high"]
+    )
+
+    # Non-Anthropic campaign under --prompt-cache auto stays bit-identical to off
+    gem_camp = tmp_path / "gem_campaign.yaml"
+    rc_gi, _, err_gi = _run_cli(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(demo_repo),
+            "--artifacts",
+            "SKILL.md",
+            "--model",
+            "gemini/gemini-2.5-flash",
+            "--screen",
+            str(demo_repo / "screen.jsonl"),
+            "--holdout",
+            str(demo_repo / "holdout.jsonl"),
+            "--out",
+            str(gem_camp),
+        ],
+    )
+    assert rc_gi == int(ExitCode.OK), err_gi
+    rc_goff, out_goff, _ = _run_cli(
+        capsys,
+        ["agent", "plan", "--campaign", str(gem_camp), "--repo", str(demo_repo)],
+    )
+    rc_gauto, out_gauto, _ = _run_cli(
+        capsys,
+        [
+            "agent",
+            "plan",
+            "--campaign",
+            str(gem_camp),
+            "--repo",
+            str(demo_repo),
+            "--prompt-cache",
+            "auto",
+        ],
+    )
+    assert rc_goff == int(ExitCode.OK) and rc_gauto == int(ExitCode.OK)
+    assert (
+        json.loads(out_gauto)["screen_cost_estimate"]
+        == json.loads(out_goff)["screen_cost_estimate"]
+    )
+
+    # 4. `agent screen --prompt-cache anthropic` forwards prompt_cache to default LiteLLMClient
+    seen_prompt_caches: list[str] = []
+
+    class _StubClient(LLMClient):
+        def __init__(self, **kwargs: Any) -> None:
+            self.prompt_cache = str(kwargs.get("prompt_cache", "off"))
+            seen_prompt_caches.append(self.prompt_cache)
+
+        def generate(self, prompt: Any, **kwargs: Any) -> LLMResponse:
+            return LLMResponse(
+                content="ok",
+                tool_calls=[
+                    {
+                        "id": "tc_1",
+                        "name": "query_warehouse",
+                        "arguments": {"sql": "SELECT 1"},
+                    }
+                ],
+                token_usage={"prompt_tokens": 50, "completion_tokens": 10},
+            )
+
+    monkeypatch.setattr(runner_mod, "LiteLLMClient", _StubClient)
+    screen_stub_out = tmp_path / "screen_pc_stub"
+    rc_sc, _, err_sc = _run_cli(
+        capsys,
+        [
+            "agent",
+            "screen",
+            "--campaign",
+            str(anth_camp),
+            "--repo",
+            str(demo_repo),
+            "--out-dir",
+            str(screen_stub_out),
+            "--skip-triage",
+            "--n-sign-flip",
+            "30",
+            "--max-workers",
+            "1",
+            "--prompt-cache",
+            "anthropic",
+        ],
+    )
+    assert rc_sc == int(ExitCode.OK), err_sc
+    assert seen_prompt_caches and all(pc == "anthropic" for pc in seen_prompt_caches)
+
+    # 5. End-to-end --mock smoke with --prompt-cache auto on screen & confirm
+    mock_out = tmp_path / "screen_pc_mock"
+    rc_ms, _, err_ms = _run_cli(
+        capsys,
+        [
+            "agent",
+            "screen",
+            "--campaign",
+            str(anth_camp),
+            "--repo",
+            str(demo_repo),
+            "--out-dir",
+            str(mock_out),
+            "--n-sign-flip",
+            "50",
+            "--max-workers",
+            "1",
+            "--mock",
+            "--prompt-cache",
+            "auto",
+        ],
+    )
+    assert rc_ms == int(ExitCode.OK), err_ms
+    rc_mc, out_mc, err_mc = _run_cli(
+        capsys,
+        [
+            "agent",
+            "confirm",
+            "--campaign",
+            str(anth_camp),
+            "--repo",
+            str(demo_repo),
+            "--out-dir",
+            str(mock_out),
+            "--max-workers",
+            "1",
+            "--mock",
+            "--prompt-cache",
+            "auto",
+        ],
+    )
+    assert rc_mc == int(ExitCode.OK), err_mc
+    assert json.loads(out_mc)["ok"] is True

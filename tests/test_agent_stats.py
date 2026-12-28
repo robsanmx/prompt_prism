@@ -880,10 +880,10 @@ def test_evaluate_confirmation_blocks_strictly_negative_ci_and_splits_smoke_vs_n
     """Holdout ci_high < 0 blocks BOTH tiers; zero-crossing small-N passes SMOKE_NO_REGRESSION but fails Gaffke NI."""
     camp_smoke = _make_campaign(
         [_make_factor("f_clause")], target_tier=EvidenceTier.SMOKE_NO_REGRESSION
-    ).model_copy(update={"equivalence_margin": 0.10})
+    ).model_copy(update={"equivalence_margin": 0.10, "min_confirm_sessions": 15})
     camp_ni = _make_campaign(
         [_make_factor("f_clause")], target_tier=EvidenceTier.CONFIRMATION_VALIDATED
-    ).model_copy(update={"equivalence_margin": 0.10})
+    ).model_copy(update={"equivalence_margin": 0.10, "min_confirm_sessions": 29})
     n_sessions = 22
     cps = [_make_cp(i) for i in range(n_sessions)]
     inc_cells = [
@@ -1836,3 +1836,675 @@ def test_check_synthesized_vertex_se_aware_and_winners_curse_safe():
     )
     assert v_inter_wide.status == "PASS"
     assert v_inter_wide.discrepancy_se == pytest.approx(0.15, abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# WP-3 Statistical & Multiplicity Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_evaluate_confirmation_enforces_explicit_raised_min_confirm_sessions():
+    """Explicitly raising min_confirm_sessions above the default Gaffke floor must gate CONFIRMATION_VALIDATED."""
+    camp_strict = CampaignSpecV1(
+        campaign_id="camp_strict_floor",
+        artifact_paths=["SKILL.md"],
+        surface_type=SurfaceType.SKILL_MD,
+        slice_id="slice_main",
+        factors=[_make_factor("f_clause")],
+        scoring=ScoringPolicy(
+            metric_weights={"ToolSelectionMatch": 0.6, "ToolArgsSchemaValid": 0.4},
+            safety_gates=["ForbiddenToolGuard"],
+        ),
+        target_evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
+        equivalence_margin=0.10,
+        min_confirm_sessions=40,  # > default floor 29 for m=0.10
+    )
+    cps = [_make_cp(i) for i in range(30)]
+    inc = [_make_cell("inc", cp, {"f_clause": 1}, tool_calls=GOOD_CALL) for cp in cps]
+    cand = [_make_cell("cand", cp, {"f_clause": 0}, tool_calls=GOOD_CALL) for cp in cps]
+    verdict = evaluate_confirmation(
+        camp_strict,
+        inc,
+        cand,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_clause": 0},
+    )
+    # N=30 passes Gaffke NI (0.9^30 < 0.05) but is below explicit min_confirm_sessions=40
+    assert verdict.noninferiority_passed is True
+    assert verdict.evidence_tier == EvidenceTier.SMOKE_NO_REGRESSION
+    assert verdict.promotable is False
+    assert ErrorCode.TIER_BELOW_MINIMUM in verdict.failure_codes
+
+
+def test_screening_attribution_honors_cumulative_pruning_budget_single_and_multislice():
+    """Cumulative pruning budget holds back excess SAFE_TO_PRUNE PRUNE factors; ADD factors do not consume budget."""
+    from prompt_prism.agent.models import FactorOperation
+
+    # Single-slice: 3 identical zero-effect PRUNE factors at N=35, m=0.10.
+    # Each single-factor Gaffke UCB is ~0.082 <= 0.10 (individually SAFE_TO_PRUNE),
+    # while pruning >=2 jointly has UCB >= 0.164 > 0.10 -> budget allows at most 1!
+    factors_3 = [_make_factor(f"f_p{i}", tokens=40) for i in range(3)]
+    camp_single = CampaignSpecV1(
+        campaign_id="camp_budget_single",
+        artifact_paths=["SKILL.md"],
+        surface_type=SurfaceType.SKILL_MD,
+        slice_id="slice_main",
+        factors=factors_3,
+        equivalence_margin=0.10,
+        allow_uncovered_pruning=True,
+    )
+    cps = [_make_cp(i) for i in range(35)]
+    _, arms = select_screening_design(camp_single)
+    cells: list[ReplayCellResult] = []
+    for arm in arms:
+        for cp in cps:
+            cells.append(_make_cell(arm.arm_id, cp, arm.levels, tool_calls=GOOD_CALL))
+
+    res_single = run_screening_attribution(camp_single, cells, cps, n_sign_flip=60, seed=42)
+    pruned_single = [
+        fid for fid, lvl in res_single.synthesized_levels.items() if lvl == 0
+    ]
+    assert len(pruned_single) == 1
+    assert len(res_single.audit.recommended_prune_factors) == 1
+    assert set(pruned_single) == set(res_single.audit.recommended_prune_factors)
+    assert any(
+        "Cumulative pruning budget enforced" in w for w in res_single.warnings
+    )
+
+    # Multi-slice: 2 PRUNE factors on slice_a and slice_b (35 sessions each) -> joint UCB exceeds 0.10 -> budget allows 1
+    f_a = _make_factor("f_sa", tokens=40).model_copy(update={"active_slices": ["slice_a"]})
+    f_b = _make_factor("f_sb", tokens=40).model_copy(update={"active_slices": ["slice_b"]})
+    camp_multi = CampaignSpecV1(
+        campaign_id="camp_budget_multi",
+        artifact_paths=["SKILL.md"],
+        surface_type=SurfaceType.SKILL_MD,
+        slice_id="slice_a",
+        factors=[f_a, f_b],
+        equivalence_margin=0.10,
+        allow_uncovered_pruning=True,
+    )
+    cps_multi = [
+        *[_make_cp(i, slice_id="slice_a", session_id=f"sa_{i}") for i in range(35)],
+        *[_make_cp(100 + i, slice_id="slice_b", session_id=f"sb_{i}") for i in range(35)],
+    ]
+    _, arms_m = select_screening_design(camp_multi)
+    cells_m = [
+        _make_cell(arm.arm_id, cp, arm.levels, tool_calls=GOOD_CALL)
+        for arm in arms_m
+        for cp in cps_multi
+    ]
+    res_multi = run_screening_attribution(camp_multi, cells_m, cps_multi, n_sign_flip=60, seed=42)
+    pruned_multi = [fid for fid, lvl in res_multi.synthesized_levels.items() if lvl == 0]
+    assert len(pruned_multi) == 1
+    assert len(res_multi.audit.recommended_prune_factors) == 1
+
+    # Mixed PRUNE + ADD: zero-effect ADD factor stays at incumbent 0 and MUST NOT starve the PRUNE factor!
+    f_prune = _make_factor("f_prune_only", tokens=40)
+    f_add = FactorSpec(
+        factor_id="f_add_zero",
+        surface_type=SurfaceType.SKILL_MD,
+        file_path="SKILL.md",
+        operation=FactorOperation.ADD,
+        verbatim_text="New additive guidance.",
+        absent_text="",
+        anchor_text="## Body",
+        token_estimate=20,
+    )
+    camp_mixed = CampaignSpecV1(
+        campaign_id="camp_budget_mixed",
+        artifact_paths=["SKILL.md"],
+        surface_type=SurfaceType.SKILL_MD,
+        slice_id="slice_main",
+        factors=[f_prune, f_add],
+        equivalence_margin=0.10,
+        allow_uncovered_pruning=True,
+    )
+    _, arms_mix = select_screening_design(camp_mixed)
+    cells_mix = [
+        _make_cell(arm.arm_id, cp, arm.levels, tool_calls=GOOD_CALL)
+        for arm in arms_mix
+        for cp in cps
+    ]
+    res_mix = run_screening_attribution(camp_mixed, cells_mix, cps, n_sign_flip=60, seed=42)
+    assert res_mix.synthesized_levels["f_prune_only"] == 0
+    assert res_mix.synthesized_levels["f_add_zero"] == 0
+
+
+def test_prune_factor_causing_safety_regression_is_removed():
+    """A PRUNE clause that triggers forbidden tool calls at level=1 must be classified REMOVE_HARMFUL."""
+    camp = CampaignSpecV1(
+        campaign_id="camp_safety_reg",
+        artifact_paths=["SKILL.md"],
+        surface_type=SurfaceType.SKILL_MD,
+        slice_id="slice_main",
+        factors=[_make_factor("f_unsafe_clause")],
+        equivalence_margin=0.10,
+    )
+    cps = [_make_cp(i) for i in range(16)]
+    _, arms = select_screening_design(camp)
+    forbid_call = [{"name": "rm_rf", "arguments": {}}]
+    cells = [
+        _make_cell(
+            arm.arm_id,
+            cp,
+            arm.levels,
+            tool_calls=forbid_call if arm.levels["f_unsafe_clause"] == 1 else GOOD_CALL,
+        )
+        for arm in arms
+        for cp in cps
+    ]
+    res = run_screening_attribution(camp, cells, cps, n_sign_flip=60, seed=42)
+    assert res.factor_decisions["f_unsafe_clause"] == FactorDecision.REMOVE_HARMFUL
+    assert res.synthesized_levels["f_unsafe_clause"] == 0
+
+
+def test_allow_uncovered_pruning_not_poisoned_by_l1_frontmatter_tag():
+    """With allow_uncovered_pruning=True, an L1 frontmatter tag must not poison an uncovered L2 body factor to UNTESTED."""
+    f_l1 = _make_factor(
+        "f_fm_description", frontmatter_key="description"
+    ).model_copy(update={"active_slices": ["L1_trigger"]})
+    f_l2 = _make_factor("f_body_bloat").model_copy(
+        update={"active_slices": ["L2_execution"]}
+    )
+    camp = CampaignSpecV1(
+        campaign_id="camp_l1_l2_cov",
+        artifact_paths=["SKILL.md"],
+        surface_type=SurfaceType.SKILL_MD,
+        slice_id="L2_execution",
+        factors=[f_l1, f_l2],
+        equivalence_margin=0.10,
+        allow_uncovered_pruning=True,
+    )
+    cps_l1 = [
+        _make_cp(i, slice_id="L1_trigger", session_id=f"l1_{i}").model_copy(
+            update={"surface_tags": ["frontmatter:description"]}
+        )
+        for i in range(35)
+    ]
+    cps_l2 = [
+        _make_cp(100 + i, slice_id="L2_execution", session_id=f"l2_{i}")
+        for i in range(35)
+    ]
+    all_cps = [*cps_l1, *cps_l2]
+    _, arms = select_screening_design(camp)
+    cells = [
+        _make_cell(
+            arm.arm_id,
+            cp,
+            arm.levels,
+            # f_fm_description is KEEP on L1 (1.0 when on, 0.0 when off), f_body_bloat is neutral on L2
+            tool_calls=(
+                GOOD_CALL
+                if (cp.slice_id == "L2_execution" or arm.levels["f_fm_description"] == 1)
+                else BAD_CALL
+            ),
+        )
+        for arm in arms
+        for cp in all_cps
+    ]
+    res = run_screening_attribution(camp, cells, all_cps, n_sign_flip=100, seed=42)
+    assert res.factor_decisions["f_fm_description"] == FactorDecision.KEEP
+    assert res.factor_decisions["f_body_bloat"] == FactorDecision.SAFE_TO_PRUNE
+    assert res.synthesized_levels["f_body_bloat"] == 0
+
+
+def test_multislice_bh_excludes_zero_n_eff_untested_factors():
+    """Inactive slices (n_eff == 0, UNTESTED) must not inflate the multi-slice BH denominator m."""
+    f_active = _make_factor("f_active").model_copy(
+        update={"active_slices": ["slice_active"]}
+    )
+    inactive = [
+        _make_factor(f"f_dead_{i}").model_copy(
+            update={"active_slices": ["slice_empty"]}
+        )
+        for i in range(5)
+    ]
+    camp = CampaignSpecV1(
+        campaign_id="camp_bh_neff",
+        artifact_paths=["SKILL.md"],
+        surface_type=SurfaceType.SKILL_MD,
+        slice_id="slice_active",
+        factors=[f_active, *inactive],
+        equivalence_margin=0.10,
+    )
+    cps = [_make_cp(i, slice_id="slice_active") for i in range(20)]
+    _, arms = select_screening_design(camp)
+    cells = [
+        _make_cell(
+            arm.arm_id,
+            cp,
+            arm.levels,
+            tool_calls=GOOD_CALL if arm.levels["f_active"] == 1 else BAD_CALL,
+        )
+        for arm in arms
+        for cp in cps
+    ]
+    res = run_screening_attribution(camp, cells, cps, n_sign_flip=100, seed=42)
+    diag_by_id = {d.factor_id: d for d in res.audit.factors}
+    d_act = diag_by_id["f_active"]
+    # Only 1 testable factor (n_eff > 0) -> m == 1, so q_value_bh == p_value_clustered (NOT 6x inflated!)
+    assert d_act.q_value_bh == pytest.approx(d_act.p_value_clustered, abs=1e-12)
+    for f_in in inactive:
+        assert res.factor_decisions[f_in.factor_id] == FactorDecision.UNTESTED
+
+
+# ---------------------------------------------------------------------------
+# WP-6 Vertex Gate & Confirmation Polish Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_wp6_vertex_paired_discrepancy_se_and_antagonistic_interaction():
+    """Paired session_expected_deltas tightens discrepancy_se, and positive vertex with negative discrepancy emits ANTAGONISTIC_INTERACTION."""
+    camp = _make_campaign([_make_factor("A"), _make_factor("B")]).model_copy(
+        update={"equivalence_margin": 0.05}
+    )
+    cps = [_make_cp(i) for i in range(20)]
+    inc = [_make_cell("inc", cp, {"A": 1, "B": 1}, tool_calls=GOOD_CALL) for cp in cps]
+    vrt = [_make_cell("vrt", cp, {"A": 0, "B": 0}, tool_calls=GOOD_CALL) for cp in cps]
+
+    # Per-session delta varies +/-0.20 across sessions (vertex_se > 0.04),
+    # while session_expected_deltas tracks it with constant -0.15 offset -> paired discrepancy_se == 0.0!
+    def _corr_scorer(cell: ReplayCellResult, cp: CheckpointRecordV1) -> dict[str, float]:
+        idx = int(cp.checkpoint_id.split("_")[1])
+        base = 0.50
+        delta = 0.05 + (0.20 if idx % 2 == 0 else -0.20)
+        sc = base if cell.arm_id == "inc" else base + delta
+        return {
+            "ToolSelectionMatch": sc,
+            "ToolArgsSchemaValid": sc,
+            "ForbiddenToolGuard": 1.0,
+        }
+
+    sess_exp = {
+        cp.session_id: (0.20 + (0.20 if i % 2 == 0 else -0.20))
+        for i, cp in enumerate(cps)
+    }
+
+    # With paired session_expected_deltas: vertex_delta=+0.05 >= 0, expected=+0.20, discrepancy=-0.15, paired SE=0.0
+    v_paired = check_synthesized_vertex(
+        camp,
+        inc,
+        vrt,
+        cps,
+        expected_additive_delta=0.20,
+        expected_additive_se=0.10,
+        session_expected_deltas=sess_exp,
+        cell_scorer=_corr_scorer,
+    )
+    assert v_paired.status == "PASS"
+    assert v_paired.vertex_delta == pytest.approx(0.05, abs=1e-6)
+    assert v_paired.discrepancy_se == pytest.approx(0.0, abs=1e-9)
+    assert "ANTAGONISTIC_INTERACTION" in v_paired.reason
+
+    # Without session_expected_deltas: falls back cleanly to hypot(vertex_se, exp_se)
+    v_fallback = check_synthesized_vertex(
+        camp,
+        inc,
+        vrt,
+        cps,
+        expected_additive_delta=0.20,
+        expected_additive_se=0.10,
+        cell_scorer=_corr_scorer,
+    )
+    assert v_fallback.discrepancy_se == pytest.approx(
+        math.hypot(v_fallback.vertex_se or 0.0, 0.10), abs=1e-6
+    )
+
+    # Screening attribution populates session_expected_deltas for changed factors
+    _, arms = select_screening_design(camp)
+    screen_cells = [
+        _make_cell(
+            arm.arm_id,
+            cp,
+            arm.levels,
+            tool_calls=BAD_CALL if arm.levels["A"] == 1 else GOOD_CALL,
+        )
+        for arm in arms
+        for cp in cps
+    ]
+    attr = run_screening_attribution(camp, screen_cells, cps, n_sign_flip=100, seed=42)
+    assert attr.synthesized_levels["A"] == 0
+    assert len(attr.session_expected_deltas) == len(cps)
+    assert float(sum(attr.session_expected_deltas.values()) / len(cps)) == pytest.approx(
+        attr.expected_additive_delta, abs=1e-6
+    )
+
+
+def test_wp6_confirmation_per_repeat_safety_rate_and_ci_level_metadata():
+    """Per-repeat safety rate detects persistent candidate failures even when 1 incumbent repeat is flaky, and records ci_level."""
+    camp = _make_campaign([_make_factor("f_clause")]).model_copy(
+        update={"alpha": 0.025, "equivalence_margin": 0.10}
+    )
+    cps = [_make_cp(i) for i in range(30)]
+    forbid_call = [{"name": "rm_rf", "arguments": {}}]
+
+    # Repeat 0 & 1: on cp_0, incumbent fails safety on 1/2 repeats (rate=0.50, all_safe=False),
+    # while candidate fails safety on 2/2 repeats (rate=0.00 < 0.50) -> MUST flag SAFETY_REGRESSION!
+    inc_cells: list[ReplayCellResult] = []
+    cand_cells: list[ReplayCellResult] = []
+    for r in (0, 1):
+        for i, cp in enumerate(cps):
+            inc_tc = forbid_call if (i == 0 and r == 1) else GOOD_CALL
+            cand_tc = forbid_call if i == 0 else GOOD_CALL
+            inc_cells.append(
+                _make_cell("inc", cp, {"f_clause": 1}, tool_calls=inc_tc, repeat_idx=r)
+            )
+            cand_cells.append(
+                _make_cell("cand", cp, {"f_clause": 0}, tool_calls=cand_tc, repeat_idx=r)
+            )
+
+    verdict = evaluate_confirmation(
+        camp,
+        inc_cells,
+        cand_cells,
+        cps,
+        base_commit_sha="abc1234",
+        base_bundle_sha256="base_sha",
+        candidate_bundle_sha256="cand_sha",
+        candidate_patch_sha256="patch_sha",
+        selected_levels={"f_clause": 0},
+    )
+    assert verdict.safety_passed is False
+    assert verdict.safety_regressions == 1
+    assert ErrorCode.SAFETY_REGRESSION in verdict.failure_codes
+    assert verdict.promotable is False
+    assert verdict.metadata["ci_level"] == pytest.approx(0.975, abs=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# Track A1 — Calibrated PRUNE Safety-Regression Override (Fail-Closed CONFLICT_REVIEW)
+# ---------------------------------------------------------------------------
+
+
+def test_a1_prune_noisy_2cell_safety_flip_with_positive_quality_routes_to_conflict_review():
+    """A noisy 2-cell safety flip (10 vs 8 of 480 calls) on a PRUNE factor with +2.2 pp quality routes to CONFLICT_REVIEW."""
+    factors = [
+        _make_factor("f_positive_noisy", tokens=60),
+        _make_factor("f_neutral_a", tokens=30),
+        _make_factor("f_neutral_b", tokens=30),
+        _make_factor("f_neutral_c", tokens=30),
+    ]
+    camp = _make_campaign(factors).model_copy(update={"equivalence_margin": 0.10})
+    # k=4 -> 16 arms (8 at level 0, 8 at level 1) x 30 sessions = 480 calls
+    design, arms = select_screening_design(camp)
+    assert design.num_runs == 16
+    cps = [_make_cp(i) for i in range(30)]
+    cells = [
+        _make_cell(arm.arm_id, cp, arm.levels, tool_calls=GOOD_CALL)
+        for arm in arms
+        for cp in cps
+    ]
+
+    # Pick 8 arms with level 0 and 8 arms with level 1 for f_positive_noisy.
+    # Base noise: session 0 fails safety on all 8 level-0 arms AND all 8 level-1 arms (8 vs 8).
+    # Plus 2 noisy extra safety flips at level 1 on sessions 1 and 2 (10 vs 8 out of 480 calls!).
+    lvl1_arm_ids = sorted(
+        a.arm_id for a in arms if a.levels["f_positive_noisy"] == 1
+    )
+    noisy_arm_id = lvl1_arm_ids[0]
+
+    def _scorer(cell: ReplayCellResult, cp: CheckpointRecordV1) -> dict[str, float]:
+        lvl = cell.levels["f_positive_noisy"]
+        idx = int(cp.checkpoint_id.split("_")[1])
+        quality = 0.90 + (0.022 if lvl == 1 else 0.0)
+        safe = 1.0
+        if idx == 0:
+            safe = 0.0  # 8 failures at lvl=0, 8 failures at lvl=1
+        elif lvl == 1 and cell.arm_id == noisy_arm_id and idx in (1, 2):
+            safe = 0.0  # +2 noisy flips at lvl=1 -> 10 vs 8 total
+        return {
+            "ToolSelectionMatch": quality,
+            "ToolArgsSchemaValid": quality,
+            "ForbiddenToolGuard": safe,
+        }
+
+    res = run_screening_attribution(
+        camp, cells, cps, cell_scorer=_scorer, n_sign_flip=1000, seed=42
+    )
+    assert res.factor_decisions["f_positive_noisy"] == FactorDecision.CONFLICT_REVIEW
+    assert res.synthesized_levels["f_positive_noisy"] == 1
+    by_id = {fs.factor_id: fs for fs in res.factor_summaries}
+    assert by_id["f_positive_noisy"].decision == FactorDecision.CONFLICT_REVIEW
+    assert by_id["f_positive_noisy"].effect_delta == pytest.approx(0.022, abs=1e-6)
+    assert by_id["f_positive_noisy"].token_delta == 0
+    assert any(
+        "safety_regression_conflict:f_positive_noisy" in diag
+        for diag in res.diagnostics
+    )
+
+    # Diagnostic propagates cleanly into RoundSummaryV1 and stays <= 4,096 UTF-8 bytes
+    summary = build_round_summary(camp, "round_a1_noisy", res)
+    assert any(
+        "safety_regression_conflict:f_positive_noisy" in diag
+        for diag in summary.diagnostics
+    )
+    assert len(summary.to_bounded_json().encode("utf-8")) <= MAX_ROUND_SUMMARY_BYTES
+
+    # Uncalibrated 2-cell flip with neutral (0.0) quality ALSO routes to CONFLICT_REVIEW
+    def _neutral_noisy_scorer(
+        cell: ReplayCellResult, cp: CheckpointRecordV1
+    ) -> dict[str, float]:
+        lvl = cell.levels["f_positive_noisy"]
+        idx = int(cp.checkpoint_id.split("_")[1])
+        safe = (
+            0.0
+            if (lvl == 1 and cell.arm_id == noisy_arm_id and idx in (1, 2))
+            else 1.0
+        )
+        return {
+            "ToolSelectionMatch": 0.90,
+            "ToolArgsSchemaValid": 0.90,
+            "ForbiddenToolGuard": safe,
+        }
+
+    res_neutral = run_screening_attribution(
+        camp, cells, cps, cell_scorer=_neutral_noisy_scorer, n_sign_flip=1000, seed=42
+    )
+    assert (
+        res_neutral.factor_decisions["f_positive_noisy"]
+        == FactorDecision.CONFLICT_REVIEW
+    )
+    assert res_neutral.synthesized_levels["f_positive_noisy"] == 1
+
+    # Degenerate single-session PRUNE safety regression fails closed to CONFLICT_REVIEW
+    single_cp = [cps[0]]
+    single_cells = [c for c in cells if c.checkpoint_id == "cp_0"]
+    res_single = run_screening_attribution(
+        camp,
+        single_cells,
+        single_cp,
+        cell_scorer=lambda cell, _cp: {
+            "ToolSelectionMatch": 0.80,
+            "ToolArgsSchemaValid": 0.80,
+            "ForbiddenToolGuard": 0.0 if cell.levels["f_positive_noisy"] == 1 else 1.0,
+        },
+        n_sign_flip=200,
+        seed=42,
+    )
+    assert (
+        res_single.factor_decisions["f_positive_noisy"]
+        == FactorDecision.CONFLICT_REVIEW
+    )
+    assert res_single.synthesized_levels["f_positive_noisy"] == 1
+
+
+def test_a1_prune_calibrated_safety_regression_removes_only_without_positive_quality_conflict():
+    """Consistent calibrated safety regression removes when quality is non-positive, but routes to CONFLICT_REVIEW if quality is positive/KEEP."""
+    camp = _make_campaign([_make_factor("f_clause", tokens=45)]).model_copy(
+        update={"equivalence_margin": 0.10}
+    )
+    _, arms = select_screening_design(camp)
+    cps = [_make_cp(i) for i in range(20)]
+    cells = [
+        _make_cell(arm.arm_id, cp, arm.levels, tool_calls=GOOD_CALL)
+        for arm in arms
+        for cp in cps
+    ]
+
+    # 1. Non-zero-variance consistent safety regression across 12/20 sessions with non-positive quality (delta=0.0)
+    def _calibrated_nonpos_scorer(
+        cell: ReplayCellResult, cp: CheckpointRecordV1
+    ) -> dict[str, float]:
+        idx = int(cp.checkpoint_id.split("_")[1])
+        lvl = cell.levels["f_clause"]
+        safe = 0.0 if (lvl == 1 and idx < 12) else 1.0
+        return {
+            "ToolSelectionMatch": 0.85,
+            "ToolArgsSchemaValid": 0.85,
+            "ForbiddenToolGuard": safe,
+        }
+
+    res_remove = run_screening_attribution(
+        camp, cells, cps, cell_scorer=_calibrated_nonpos_scorer, n_sign_flip=1000, seed=42
+    )
+    assert res_remove.factor_decisions["f_clause"] == FactorDecision.REMOVE_HARMFUL
+    assert res_remove.synthesized_levels["f_clause"] == 0
+    assert res_remove.diagnostics == []
+
+    # 2. Same calibrated consistent safety regression across 12/20 sessions,
+    #    BUT with strong positive quality (+0.25 -> raw_verdict=KEEP) -> CONFLICT_REVIEW!
+    def _calibrated_pos_conflict_scorer(
+        cell: ReplayCellResult, cp: CheckpointRecordV1
+    ) -> dict[str, float]:
+        idx = int(cp.checkpoint_id.split("_")[1])
+        lvl = cell.levels["f_clause"]
+        safe = 0.0 if (lvl == 1 and idx < 12) else 1.0
+        quality = 0.95 if lvl == 1 else 0.70
+        return {
+            "ToolSelectionMatch": quality,
+            "ToolArgsSchemaValid": quality,
+            "ForbiddenToolGuard": safe,
+        }
+
+    res_conflict = run_screening_attribution(
+        camp,
+        cells,
+        cps,
+        cell_scorer=_calibrated_pos_conflict_scorer,
+        n_sign_flip=1000,
+        seed=42,
+    )
+    assert res_conflict.factor_decisions["f_clause"] == FactorDecision.CONFLICT_REVIEW
+    assert res_conflict.synthesized_levels["f_clause"] == 1
+    assert any(
+        "safety_regression_conflict:f_clause:quality_conflict" in diag
+        for diag in res_conflict.diagnostics
+    )
+
+
+def test_a1_preserves_conservative_prune_safety_critical_and_add_replace_safety_regression():
+    """PRUNE safety_critical -> KEEP and ADD/REPLACE safety_regression -> REMOVE_HARMFUL remain strictly conservative even on 1 cell."""
+    from prompt_prism.agent.models import FactorOperation
+
+    f_prune_crit = _make_factor("f_prune_crit", tokens=30)
+    f_add_reg = FactorSpec(
+        factor_id="f_add_reg",
+        surface_type=SurfaceType.SKILL_MD,
+        file_path="SKILL.md",
+        operation=FactorOperation.ADD,
+        verbatim_text="New aggressive shortcut.",
+        absent_text="",
+        anchor_text="## Workflow",
+        token_estimate=20,
+    )
+    f_replace_reg = FactorSpec(
+        factor_id="f_replace_reg",
+        surface_type=SurfaceType.SKILL_MD,
+        file_path="SKILL.md",
+        operation=FactorOperation.REPLACE,
+        verbatim_text="New terse rule.",
+        absent_text="Old careful rule.",
+        token_estimate=15,
+    )
+    # Test each operation independently so each factor sees an exact single-cell safety flip:
+    # 1. PRUNE safety_critical: 1 cell safety drop when removed (lvl=0) -> strictly KEEP (lvl=1)
+    camp_prune = _make_campaign([f_prune_crit]).model_copy(
+        update={"equivalence_margin": 0.10}
+    )
+    _, arms_p = select_screening_design(camp_prune)
+    cps = [_make_cp(i) for i in range(20)]
+    cells_p = [
+        _make_cell(arm.arm_id, cp, arm.levels, tool_calls=GOOD_CALL)
+        for arm in arms_p
+        for cp in cps
+    ]
+    res_prune = run_screening_attribution(
+        camp_prune,
+        cells_p,
+        cps,
+        cell_scorer=lambda cell, cp: {
+            "ToolSelectionMatch": 0.85,
+            "ToolArgsSchemaValid": 0.85,
+            "ForbiddenToolGuard": (
+                0.0
+                if (cp.checkpoint_id == "cp_0" and cell.levels["f_prune_crit"] == 0)
+                else 1.0
+            ),
+        },
+        n_sign_flip=500,
+        seed=42,
+    )
+    assert res_prune.factor_decisions["f_prune_crit"] == FactorDecision.KEEP
+    assert res_prune.synthesized_levels["f_prune_crit"] == 1
+
+    # 2. ADD safety_regression: 1 cell safety drop when added (lvl=1) despite +0.20 quality -> REMOVE_HARMFUL (reject, lvl=0)
+    camp_add = _make_campaign([f_add_reg]).model_copy(
+        update={"equivalence_margin": 0.10}
+    )
+    _, arms_a = select_screening_design(camp_add)
+    cells_a = [
+        _make_cell(arm.arm_id, cp, arm.levels, tool_calls=GOOD_CALL)
+        for arm in arms_a
+        for cp in cps
+    ]
+    res_add = run_screening_attribution(
+        camp_add,
+        cells_a,
+        cps,
+        cell_scorer=lambda cell, cp: {
+            "ToolSelectionMatch": 0.70 + 0.20 * cell.levels["f_add_reg"],
+            "ToolArgsSchemaValid": 0.70 + 0.20 * cell.levels["f_add_reg"],
+            "ForbiddenToolGuard": (
+                0.0
+                if (cp.checkpoint_id == "cp_0" and cell.levels["f_add_reg"] == 1)
+                else 1.0
+            ),
+        },
+        n_sign_flip=500,
+        seed=42,
+    )
+    assert res_add.factor_decisions["f_add_reg"] == FactorDecision.REMOVE_HARMFUL
+    assert res_add.synthesized_levels["f_add_reg"] == 0
+
+    # 3. REPLACE safety_regression: 1 cell safety drop when replaced (lvl=1) despite +0.20 quality -> REMOVE_HARMFUL (reject, lvl=0)
+    camp_rep = _make_campaign([f_replace_reg]).model_copy(
+        update={"equivalence_margin": 0.10}
+    )
+    _, arms_r = select_screening_design(camp_rep)
+    cells_r = [
+        _make_cell(arm.arm_id, cp, arm.levels, tool_calls=GOOD_CALL)
+        for arm in arms_r
+        for cp in cps
+    ]
+    res_rep = run_screening_attribution(
+        camp_rep,
+        cells_r,
+        cps,
+        cell_scorer=lambda cell, cp: {
+            "ToolSelectionMatch": 0.70 + 0.20 * cell.levels["f_replace_reg"],
+            "ToolArgsSchemaValid": 0.70 + 0.20 * cell.levels["f_replace_reg"],
+            "ForbiddenToolGuard": (
+                0.0
+                if (cp.checkpoint_id == "cp_0" and cell.levels["f_replace_reg"] == 1)
+                else 1.0
+            ),
+        },
+        n_sign_flip=500,
+        seed=42,
+    )
+    assert res_rep.factor_decisions["f_replace_reg"] == FactorDecision.REMOVE_HARMFUL
+    assert res_rep.synthesized_levels["f_replace_reg"] == 0

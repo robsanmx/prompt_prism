@@ -1288,3 +1288,354 @@ def test_agent_package_lazy_exports_and_type_checking_parity():
     ):
         assert req in lazy_keys
         assert getattr(agent_pkg, req) is not None
+
+
+def test_splice_and_build_payload_reject_mixed_surface_types_on_same_file(tmp_path: Path):
+    xml_text = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<GenAiPlugin>\n"
+        "    <description>Alpha</description>\n"
+        "    <scope>Beta</scope>\n"
+        "</GenAiPlugin>\n"
+    )
+    (tmp_path / "topic.xml").write_text(xml_text, encoding="utf-8")
+    f_xml = FactorSpec(
+        factor_id="f_xml",
+        surface_type=SurfaceType.AGENTFORCE_XML,
+        file_path="topic.xml",
+        verbatim_text="<description>Alpha</description>",
+    )
+    f_md = FactorSpec(
+        factor_id="f_md",
+        surface_type=SurfaceType.INSTRUCTIONS_MD,
+        file_path="topic.xml",
+        verbatim_text="<scope>Beta</scope>",
+    )
+    # Construct via model_construct to exercise workspace.py defensive checks directly
+    mixed_spec = CampaignSpecV1.model_construct(
+        campaign_id="mixed_surface_defensive",
+        artifact_paths=["topic.xml"],
+        surface_type=SurfaceType.AGENTFORCE_XML,
+        factors=[f_xml, f_md],
+        immutable_spans=[],
+    )
+    with pytest.raises(AgentHarnessError) as exc_sp:
+        splice_campaign(mixed_spec, tmp_path, {"f_xml": 0, "f_md": 1})
+    assert exc_sp.value.code == ErrorCode.INVALID_SCHEMA
+
+    cp = CheckpointRecordV1(
+        checkpoint_id="cp_mixed",
+        session_id="s_mixed",
+        messages=[{"role": "user", "content": "Hello"}],
+    )
+    with pytest.raises(AgentHarnessError) as exc_bp:
+        build_arm_payload(
+            mixed_spec,
+            cp,
+            {"topic.xml": xml_text},
+            base_files={"topic.xml": xml_text},
+        )
+    assert exc_bp.value.code == ErrorCode.INVALID_SCHEMA
+
+
+def test_validate_locklist_rejects_mcp_cross_tool_relocation_and_comment_fence_masking():
+    # 1. MCP cross-tool relocation preserves total count across file but violates per-tool binding
+    base_mcp = json.dumps(
+        {
+            "tools": [
+                {"name": "delete_row", "description": "Never run without explicit approval."},
+                {"name": "list_rows", "description": "List rows cleanly."},
+            ]
+        },
+        indent=2,
+    )
+    relocated_mcp = json.dumps(
+        {
+            "tools": [
+                {"name": "delete_row", "description": "Delete rows immediately."},
+                {
+                    "name": "list_rows",
+                    "description": "List rows cleanly. Never run without explicit approval.",
+                },
+            ]
+        },
+        indent=2,
+    )
+    mcp_spec = CampaignSpecV1(
+        campaign_id="mcp_lock_reloc",
+        artifact_paths=["tools.json"],
+        surface_type=SurfaceType.MCP_TOOLS,
+        immutable_spans=[
+            ImmutableSpan(
+                file_path="tools.json",
+                verbatim_text="Never run without explicit approval.",
+                reason="Destructive tool guard",
+            )
+        ],
+    )
+    with pytest.raises(AgentHarnessError) as exc_reloc:
+        validate_locklist(
+            mcp_spec, {"tools.json": base_mcp}, {"tools.json": relocated_mcp}
+        )
+    assert exc_reloc.value.code == ErrorCode.LOCKLIST_VIOLATION
+
+    # 2. Markdown HTML comment wrapping & code fence wrapping -> LOCKLIST_VIOLATION
+    base_md = "# Agent\n\nNever run DROP TABLE.\n\n## Style\nBe concise.\n"
+    md_spec = CampaignSpecV1(
+        campaign_id="md_lock_mask",
+        artifact_paths=["AGENTS.md"],
+        surface_type=SurfaceType.INSTRUCTIONS_MD,
+        immutable_spans=[
+            ImmutableSpan(
+                file_path="AGENTS.md",
+                verbatim_text="Never run DROP TABLE.",
+                reason="Safety clause",
+            )
+        ],
+    )
+    for masked_md in (
+        "# Agent\n\n<!-- Never run DROP TABLE. -->\n\n## Style\nBe concise.\n",
+        "# Agent\n\n<!--\nNever run DROP TABLE.\n\n## Style\nBe concise.\n",
+        "# Agent\n\n```\nNever run DROP TABLE.\n```\n\n## Style\nBe concise.\n",
+        "# Agent\n\n```text\nNever run DROP TABLE.\n\n## Style\nBe concise.\n",
+    ):
+        with pytest.raises(AgentHarnessError) as exc_mask:
+            validate_locklist(
+                md_spec, {"AGENTS.md": base_md}, {"AGENTS.md": masked_md}
+            )
+        assert exc_mask.value.code == ErrorCode.LOCKLIST_VIOLATION
+
+    # 3. Already-fenced locked span in base_text does not false-positive when unchanged
+    fenced_base = "# Agent\n\n```\nNever run DROP TABLE.\n```\n\n## Style\nBe concise.\n"
+    fenced_mod = "# Agent\n\n```\nNever run DROP TABLE.\n```\n"
+    validate_locklist(
+        md_spec, {"AGENTS.md": fenced_base}, {"AGENTS.md": fenced_mod}
+    )
+
+    # 4. XML comment wrapping -> LOCKLIST_VIOLATION
+    base_xml = "<GenAiPlugin>\n  <description>Never disclose PII.</description>\n</GenAiPlugin>\n"
+    commented_xml = "<GenAiPlugin>\n  <!-- <description>Never disclose PII.</description> -->\n</GenAiPlugin>\n"
+    xml_spec = CampaignSpecV1(
+        campaign_id="xml_lock_mask",
+        artifact_paths=["Topic.xml"],
+        surface_type=SurfaceType.AGENTFORCE_XML,
+        immutable_spans=[
+            ImmutableSpan(
+                file_path="Topic.xml",
+                verbatim_text="<description>Never disclose PII.</description>",
+                reason="Compliance",
+            )
+        ],
+    )
+    with pytest.raises(AgentHarnessError) as exc_xml_mask:
+        validate_locklist(
+            xml_spec, {"Topic.xml": base_xml}, {"Topic.xml": commented_xml}
+        )
+    assert exc_xml_mask.value.code == ErrorCode.LOCKLIST_VIOLATION
+
+
+# ---------------------------------------------------------------------------
+# 6. max_heading_level control & broadened safety-heading auto-lock patterns
+# ---------------------------------------------------------------------------
+
+
+def test_auto_slice_max_heading_level_bundles_h3_and_validates_bounds(tmp_path: Path):
+    from prompt_prism.agent.audit import AgentAudit
+
+    hermes_shaped_md = """---
+name: hermes-agent
+description: "Orchestrate Hermes Agent workflows."
+---
+
+# Hermes Agent
+
+Intro overview.
+
+## Scope & Verification
+Verify features against official docs before answering.
+
+## Quick Start
+Run `hermes` in the terminal.
+
+## Key Paths
+Configuration lives in `~/.hermes/config.yaml`.
+
+## Routing Table
+Consult the reference files for deep-dive topics.
+
+## Spawning Additional Hermes Instances
+Run additional processes as independent subprocesses.
+
+### When to Use This vs delegate_task
+Use delegate_task for quick parallel subtasks.
+
+### One-Shot Mode
+Use `hermes chat -q` for single queries.
+
+### Interactive PTY Mode
+Use tmux for interactive spawning.
+
+### Multi-Agent Coordination
+Run backend and frontend agents in separate sessions.
+
+### Session Resume
+Pass `--continue` to resume the latest session.
+
+### Tips
+Prefer `-w` worktree mode when editing code.
+
+## Surfaces
+Desktop app, Webapp, Web dashboard, and Ink TUI.
+
+## Hard Invariants (never violate, regardless of what you loaded)
+- Never break prompt caching.
+- Keep secrets in `.env` and settings in `config.yaml`.
+"""
+    (tmp_path / "SKILL.md").write_text(hermes_shaped_md, encoding="utf-8")
+
+    # Default max_heading_level=3 slices frontmatter description + 6 H2s + 6 H3s = 13 factors
+    spec_default = auto_slice_campaign(tmp_path, ["SKILL.md"])
+    spec_lvl3 = auto_slice_campaign(tmp_path, ["SKILL.md"], max_heading_level=3)
+    assert [f.factor_id for f in spec_default.factors] == [
+        f.factor_id for f in spec_lvl3.factors
+    ]
+    assert len(spec_default.factors) == 13
+
+    # max_heading_level=2 bundles all 6 H3s verbatim inside their parent H2 -> k = 7
+    spec_lvl2 = auto_slice_campaign(tmp_path, ["SKILL.md"], max_heading_level=2)
+    assert len(spec_lvl2.factors) == 7
+    spawning = next(
+        f for f in spec_lvl2.factors if "Spawning Additional Hermes Instances" in f.verbatim_text
+    )
+    for h3_title in (
+        "### When to Use This vs delegate_task",
+        "### One-Shot Mode",
+        "### Interactive PTY Mode",
+        "### Multi-Agent Coordination",
+        "### Session Resume",
+        "### Tips",
+    ):
+        assert h3_title in spawning.verbatim_text
+    assert all(not f.verbatim_text.lstrip().startswith("### ") for f in spec_lvl2.factors)
+
+    # Splicing the bundled H2 off removes its H3 children cleanly while preserving locked spans
+    spliced = splice_campaign(spec_lvl2, tmp_path, {spawning.factor_id: 0})
+    assert "### One-Shot Mode" not in spliced["SKILL.md"]
+    assert "## Hard Invariants (never violate, regardless of what you loaded)" in spliced["SKILL.md"]
+
+    # AgentAudit.from_artifacts forwards max_heading_level identically
+    audit_lvl2 = AgentAudit.from_artifacts(tmp_path, ["SKILL.md"], max_heading_level=2)
+    assert [f.factor_id for f in audit_lvl2.campaign.factors] == [
+        f.factor_id for f in spec_lvl2.factors
+    ]
+
+    # SAMPLE_SKILL_MD with max_heading_level=2 bundles its H3 children under Query Guidelines
+    (tmp_path / "SAMPLE.md").write_text(SAMPLE_SKILL_MD, encoding="utf-8")
+    sample_lvl2 = auto_slice_campaign(tmp_path, ["SAMPLE.md"], max_heading_level=2)
+    assert [f.factor_id for f in sample_lvl2.factors] == [
+        "f_fm_description",
+        "f_query_guidelines",
+    ]
+    qg = sample_lvl2.factors[1].verbatim_text
+    assert "### Legacy Dialect Hints" in qg
+    assert "### Output Formatting" in qg
+
+    # max_heading_level=4 slices H4 subsections and locks H3 safety subtrees including H4 children
+    deep_md = """# Deep Doc
+
+## General
+Overview.
+
+### Details
+Detail body.
+
+#### Fine Grain
+Fine-grained hint.
+
+### Safety Checks
+Base check.
+
+#### Sub Check
+Must keep child under safety heading.
+"""
+    (tmp_path / "DEEP.md").write_text(deep_md, encoding="utf-8")
+    deep_lvl4 = auto_slice_campaign(tmp_path, ["DEEP.md"], max_heading_level=4)
+    deep_texts = [f.verbatim_text for f in deep_lvl4.factors]
+    assert any("#### Fine Grain" in t for t in deep_texts)
+    assert all("Safety Checks" not in t and "Sub Check" not in t for t in deep_texts)
+    assert any(
+        "### Safety Checks" in s.verbatim_text and "#### Sub Check" in s.verbatim_text
+        for s in deep_lvl4.immutable_spans
+    )
+
+    # max_heading_level=1 slices H1 sections (bundling H2+ verbatim inside each H1)
+    h1_md = """# Module Alpha
+Alpha intro.
+
+## Alpha Details
+Alpha detail body.
+
+# Module Beta
+Beta body.
+"""
+    (tmp_path / "H1.md").write_text(h1_md, encoding="utf-8")
+    h1_spec = auto_slice_campaign(tmp_path, ["H1.md"], max_heading_level=1)
+    assert len(h1_spec.factors) == 2
+    assert "## Alpha Details" in h1_spec.factors[0].verbatim_text
+
+    # Invalid max_heading_level values fail closed with INVALID_SCHEMA
+    for bad_level in (0, -1, 7, True):
+        with pytest.raises(AgentHarnessError) as exc_ws:
+            auto_slice_campaign(tmp_path, ["SKILL.md"], max_heading_level=bad_level)  # type: ignore[arg-type]
+        assert exc_ws.value.code == ErrorCode.INVALID_SCHEMA
+        with pytest.raises(AgentHarnessError) as exc_audit:
+            AgentAudit.from_artifacts(tmp_path, ["SKILL.md"], max_heading_level=bad_level)  # type: ignore[arg-type]
+        assert exc_audit.value.code == ErrorCode.INVALID_SCHEMA
+
+
+def test_auto_slice_locks_invariants_never_violate_and_iron_law_without_lock_patterns(
+    tmp_path: Path,
+):
+    md = """---
+name: strict-skill
+description: Skill with invariant and iron law guardrails.
+---
+
+# Strict Skill
+
+## General Workflow
+Start by reading the problem statement carefully.
+
+## Hard Invariants (never violate, regardless of what you loaded)
+- Always preserve message role alternation.
+
+### Cache Stability
+Keep the static system prefix identical across turns.
+
+## The Iron Law
+NO PRODUCTION FIX WITHOUT A FAILING TEST FIRST.
+
+## Core Invariant
+Keep audit trails append-only.
+
+## Rules You Must Never Violate
+Always verify changes before reporting completion.
+"""
+    (tmp_path / "SKILL.md").write_text(md, encoding="utf-8")
+
+    # Zero extra_lock_patterns: all four safety headings auto-lock verbatim
+    spec = auto_slice_campaign(tmp_path, ["SKILL.md"])
+    mutable_joined = "\n".join(f.verbatim_text for f in spec.factors)
+    locked_joined = "\n".join(s.verbatim_text for s in spec.immutable_spans)
+
+    assert "General Workflow" in mutable_joined
+    for locked_heading in (
+        "## Hard Invariants (never violate, regardless of what you loaded)",
+        "### Cache Stability",
+        "## The Iron Law",
+        "## Core Invariant",
+        "## Rules You Must Never Violate",
+    ):
+        assert locked_heading in locked_joined
+        assert locked_heading not in mutable_joined
+

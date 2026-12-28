@@ -24,7 +24,8 @@ from .models import (
 
 _SAFETY_HEADING_RE = re.compile(
     r"\b(safety|security|permissions?|secrets?|credentials?|guardrails?|"
-    r"destructive|forbidden|prohibited|compliance)\b",
+    r"destructive|forbidden|prohibited|compliance|"
+    r"invariants?|never\s+violate|iron\s+law)\b",
     re.IGNORECASE,
 )
 _SAFETY_CLAUSE_RE = re.compile(
@@ -256,6 +257,19 @@ def _find_ranges(text: str, needle: str) -> list[tuple[int, int]]:
     return out
 
 
+def _validate_max_heading_level(max_heading_level: int) -> int:
+    if (
+        isinstance(max_heading_level, bool)
+        or not isinstance(max_heading_level, int)
+        or not (1 <= max_heading_level <= 6)
+    ):
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"max_heading_level must be an integer between 1 and 6, got {max_heading_level!r}.",
+        )
+    return max_heading_level
+
+
 def _slice_markdown(
     rel: str,
     text: str,
@@ -263,7 +277,9 @@ def _slice_markdown(
     used: set[str],
     *,
     extra_lock_res: Sequence[Any] = (),
+    max_heading_level: int = 3,
 ) -> tuple[list[FactorSpec], list[ImmutableSpan]]:
+    max_heading_level = _validate_max_heading_level(max_heading_level)
     factors: list[FactorSpec] = []
     locks: list[ImmutableSpan] = []
     body_start = 0
@@ -312,6 +328,11 @@ def _slice_markdown(
                             )
                         )
 
+    heading_re = (
+        _HEADING_RE
+        if max_heading_level == 3
+        else re.compile(rf"^(#{{1,{max_heading_level}}})\s+(.+?)\s*$")
+    )
     lines = text[body_start:].splitlines(keepends=True)
     headings: list[tuple[int, int, str]] = []
     fence: str | None = None
@@ -322,7 +343,7 @@ def _slice_markdown(
                 if fence == fm.group(1)[0]
                 else (fm.group(1)[0] if fence is None else fence)
             )
-        elif fence is None and (hm := _HEADING_RE.match(line)):
+        elif fence is None and (hm := heading_re.match(line)):
             headings.append((idx, len(hm.group(1)), hm.group(2)))
 
     # Scan preamble before the first heading for operational safety guardrails / lock patterns
@@ -341,7 +362,7 @@ def _slice_markdown(
     i = 0
     while i < len(headings):
         start, lvl, title = headings[i]
-        if lvl == 1:
+        if lvl == 1 and max_heading_level > 1:
             end = headings[i + 1][0] if i + 1 < len(headings) else len(lines)
             if _SAFETY_HEADING_RE.search(title):
                 section = "".join(lines[start:end])
@@ -367,13 +388,15 @@ def _slice_markdown(
                         )
             i += 1
             continue
-        if lvl not in (2, 3):
+        if lvl > max_heading_level:
             i += 1
             continue
         is_safety = bool(_SAFETY_HEADING_RE.search(title))
-        if is_safety and lvl == 2:
+        if is_safety and (
+            lvl <= 2 or (i + 1 < len(headings) and headings[i + 1][1] > lvl)
+        ):
             j = i + 1
-            while j < len(headings) and headings[j][1] > 2:
+            while j < len(headings) and headings[j][1] > lvl:
                 j += 1
             end = headings[j][0] if j < len(headings) else len(lines)
             section = "".join(lines[start:end])
@@ -620,6 +643,7 @@ def auto_slice_campaign(
     extra_lock_patterns: Sequence[str] | None = None,
     mcp_granularity: Literal["tool", "tail", "sentence"] = "tail",
     allow_uncovered_pruning: bool = False,
+    max_heading_level: int = 3,
 ) -> CampaignSpecV1:
     """Auto-slice Markdown, YAML frontmatter, and MCP tool JSON into a ``CampaignSpecV1``."""
     if not artifact_paths:
@@ -632,6 +656,7 @@ def auto_slice_campaign(
             f"Unsupported mcp_granularity: {mcp_granularity!r}. "
             "Expected one of 'tool', 'tail', or 'sentence'.",
         )
+    max_heading_level = _validate_max_heading_level(max_heading_level)
     extra_lock_res = _compile_extra_lock_patterns(extra_lock_patterns)
     norm_paths: list[str] = []
     factors: list[FactorSpec] = []
@@ -688,7 +713,12 @@ def auto_slice_campaign(
             )
         else:
             f_list, l_list = _slice_markdown(
-                rel, text, file_surface, used, extra_lock_res=extra_lock_res
+                rel,
+                text,
+                file_surface,
+                used,
+                extra_lock_res=extra_lock_res,
+                max_heading_level=max_heading_level,
             )
         factors.extend(f_list)
         locks.extend(l_list)
@@ -706,16 +736,77 @@ def auto_slice_campaign(
     )
 
 
-def _json_desc_count(raw_text: str, needle: str) -> int | None:
+def _json_desc_counts_by_tool(
+    raw_text: str, needle: str
+) -> dict[str, int] | None:
     try:
         tools = _tool_list(json.loads(raw_text))
     except (json.JSONDecodeError, AgentHarnessError):
         return None
-    return sum(
-        str(_tool_parts(entry)[0].get("description", "")).count(needle)
-        for entry in tools
-        if isinstance(_tool_parts(entry)[0].get("description"), str)
-    )
+    counts: dict[str, int] = {}
+    for idx, entry in enumerate(tools):
+        target, name = _tool_parts(entry)
+        desc = target.get("description")
+        if isinstance(desc, str):
+            key = name if name else f"__tool_{idx}"
+            counts[key] = counts.get(key, 0) + desc.count(needle)
+    return counts
+
+
+def _xml_comment_ranges(text: str) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
+    pos = 0
+    while (start := text.find("<!--", pos)) != -1:
+        end = text.find("-->", start + 4)
+        if end == -1:
+            ranges.append((start, len(text)))
+            break
+        ranges.append((start, end + 3))
+        pos = end + 3
+    return ranges
+
+
+def _markdown_fence_ranges(text: str) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
+    fence_char: str | None = None
+    fence_len = 0
+    fence_start = 0
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        line_end = offset + len(line)
+        if fm := _FENCE_RE.match(line):
+            marker = fm.group(1)
+            if fence_char is None:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_start = offset
+            elif (
+                marker[0] == fence_char
+                and len(marker) >= fence_len
+                and not line[fm.end() :].strip()
+            ):
+                ranges.append((fence_start, line_end))
+                fence_char = None
+                fence_len = 0
+        offset = line_end
+    if fence_char is not None:
+        ranges.append((fence_start, len(text)))
+    return ranges
+
+
+def _count_unmasked_occurrences(
+    text: str, needle: str, *, check_fences: bool
+) -> int:
+    masked = _xml_comment_ranges(text)
+    if check_fences:
+        masked.extend(_markdown_fence_ranges(text))
+    if not masked:
+        return text.count(needle)
+    count = 0
+    for s, e in _find_ranges(text, needle):
+        if not any(m_s < e and s < m_e for m_s, m_e in masked):
+            count += 1
+    return count
 
 
 def validate_locklist(
@@ -723,7 +814,7 @@ def validate_locklist(
     base_files: Mapping[str, str],
     modified_files: Mapping[str, str],
 ) -> None:
-    """Fail closed with ``LOCKLIST_VIOLATION`` if any ``ImmutableSpan`` is missing or altered."""
+    """Fail closed with ``LOCKLIST_VIOLATION`` if any ``ImmutableSpan`` is missing, moved, masked, or altered."""
     for span in campaign.immutable_spans:
         base_text, mod_text = base_files.get(span.file_path), modified_files.get(
             span.file_path
@@ -732,11 +823,16 @@ def validate_locklist(
             raise AgentHarnessError.from_code(
                 ErrorCode.LOCKLIST_VIOLATION, f"Missing locked file {span.file_path!r}."
             )
-        if span.file_path.lower().endswith(".json"):
-            base_cnt = _json_desc_count(base_text, span.verbatim_text)
-            if base_cnt and base_cnt > 0:
-                mod_cnt = _json_desc_count(mod_text, span.verbatim_text)
-                if mod_cnt is None or mod_cnt < base_cnt:
+        is_json = span.file_path.lower().endswith(".json")
+        if is_json:
+            base_counts = _json_desc_counts_by_tool(base_text, span.verbatim_text)
+            if base_counts and any(cnt > 0 for cnt in base_counts.values()):
+                mod_counts = _json_desc_counts_by_tool(mod_text, span.verbatim_text)
+                if mod_counts is None or any(
+                    mod_counts.get(t_key, 0) < b_cnt
+                    for t_key, b_cnt in base_counts.items()
+                    if b_cnt > 0
+                ):
                     raise AgentHarnessError.from_code(
                         ErrorCode.LOCKLIST_VIOLATION,
                         f"Immutable span violated in {span.file_path!r}.",
@@ -757,6 +853,21 @@ def validate_locklist(
                 f"Immutable span violated in {span.file_path!r}.",
                 {"file_path": span.file_path, "reason": span.reason},
             )
+        if not is_json:
+            check_fences = not span.file_path.lower().endswith(".xml")
+            base_unmasked = _count_unmasked_occurrences(
+                base_text, matched, check_fences=check_fences
+            )
+            if base_unmasked > 0:
+                mod_unmasked = _count_unmasked_occurrences(
+                    mod_text, matched, check_fences=check_fences
+                )
+                if mod_unmasked < base_unmasked:
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.LOCKLIST_VIOLATION,
+                        f"Immutable span masked inside comment or code fence in {span.file_path!r}.",
+                        {"file_path": span.file_path, "reason": span.reason},
+                    )
 
 
 def _check_unique_and_unlocked(
@@ -973,6 +1084,13 @@ def splice_campaign(
     for rel, f_list in by_file.items():
         base, f_locks = base_files[rel], locks_by_file.get(rel, [])
         file_surfaces = {f.surface_type for f in f_list}
+        if len(file_surfaces) > 1:
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Mixed surface_type values {sorted(s.value for s in file_surfaces)} "
+                f"targeting the same file {rel!r} are forbidden.",
+                {"file_path": rel, "surface_types": sorted(s.value for s in file_surfaces)},
+            )
         if len(file_surfaces) == 1:
             only_surface = next(iter(file_surfaces))
             if only_surface not in (
@@ -1119,6 +1237,13 @@ def build_arm_payload(
             continue
         mod = modified_files[rel]
         rel_surfaces = {f.surface_type for f in campaign.factors if f.file_path == rel}
+        if len(rel_surfaces) > 1:
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Mixed surface_type values {sorted(s.value for s in rel_surfaces)} "
+                f"targeting the same file {rel!r} are forbidden.",
+                {"file_path": rel, "surface_types": sorted(s.value for s in rel_surfaces)},
+            )
         adapter_surface: SurfaceType | None = None
         if len(rel_surfaces) == 1:
             cand_surface = next(iter(rel_surfaces))

@@ -24,6 +24,8 @@ def _compact_bounded_json(
     payload: Dict[str, Any], *, max_bytes: int = _MAX_CLI_JSON_BYTES
 ) -> str:
     """Serialize ``payload`` compactly to UTF-8 JSON guaranteed ``<= max_bytes``."""
+    from ...agent.errors import AgentHarnessError, ErrorCode
+
     out = dict(payload)
 
     def _encode(obj: Dict[str, Any]) -> str:
@@ -33,14 +35,79 @@ def _compact_bounded_json(
     if len(encoded.encode("utf-8")) <= max_bytes:
         return encoded
 
-    for trim_key in ("warnings", "selected_levels", "artifact_paths", "failure_codes"):
+    for trim_key in (
+        "warnings",
+        "accepted_factor_ids",
+        "selected_levels",
+        "artifact_paths",
+        "failure_codes",
+    ):
         if trim_key in out and out[trim_key]:
             out[trim_key] = {} if isinstance(out[trim_key], dict) else []
             out["truncated"] = True
             encoded = _encode(out)
             if len(encoded.encode("utf-8")) <= max_bytes:
                 return encoded
+
+    if len(encoded.encode("utf-8")) > max_bytes:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"CLI JSON payload ({len(encoded.encode('utf-8'))} bytes) exceeds hard bound of {max_bytes} bytes even after compaction.",
+            {"size_bytes": len(encoded.encode("utf-8")), "max_bytes": max_bytes},
+        )
     return encoded
+
+
+def _parse_operations_arg(raw_ops: Any) -> Tuple[Any, ...]:
+    """Parse ``--operations`` CLI values (comma-separated or repeated) into ``FactorOperation`` tuple."""
+    from ...agent.errors import AgentHarnessError, ErrorCode
+    from ...agent.models import FactorOperation
+
+    if not raw_ops:
+        return (FactorOperation.ADD, FactorOperation.REPLACE)
+    tokens: list[str] = []
+    items = [raw_ops] if isinstance(raw_ops, str) else list(raw_ops)
+    for item in items:
+        for part in str(item).split(","):
+            s = part.strip().lower()
+            if s:
+                tokens.append(s)
+    if not tokens:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            "--operations must specify at least one of: add, replace, prune.",
+        )
+    parsed: list[FactorOperation] = []
+    for tok in tokens:
+        try:
+            parsed.append(FactorOperation(tok))
+        except ValueError as exc:
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Invalid --operations entry {tok!r}; expected one of: add, replace, prune.",
+            ) from exc
+    return tuple(dict.fromkeys(parsed))
+
+
+def _load_optional_stability_cert(cert_path_raw: str | None) -> Any:
+    if not cert_path_raw:
+        return None
+    from ...agent.errors import AgentHarnessError, ErrorCode
+
+    cert_path = Path(cert_path_raw).resolve()
+    if not cert_path.is_file():
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"Stability certificate JSON file not found: '{cert_path}'.",
+            {"stability_certificate": str(cert_path)},
+        )
+    try:
+        return json.loads(cert_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"Invalid JSON in --stability-certificate '{cert_path}': {exc}",
+        ) from exc
 
 
 def _handle_distill(args: argparse.Namespace) -> Tuple[str, int]:
@@ -65,6 +132,8 @@ def _handle_distill(args: argparse.Namespace) -> Tuple[str, int]:
         max_total_added_tokens=int(args.max_total_added_tokens),
         max_total_factors=int(args.max_total_factors),
         min_cluster_failures=int(args.min_cluster_failures),
+        operations=_parse_operations_arg(getattr(args, "operations", None)),
+        allow_mock_fallback=bool(getattr(args, "allow_mock_fallback", False)),
     )
 
     audit = AgentAudit(repo_root=repo_root, campaign=campaign)
@@ -123,6 +192,28 @@ def _handle_consolidate(args: argparse.Namespace) -> Tuple[str, int]:
             label="incoming",
         )
 
+    active_holdout_path: Path | None = None
+    if getattr(args, "active_holdout", None):
+        active_holdout_path = _resolve_split_path(
+            args.active_holdout,
+            None,
+            campaign_path=camp_path,
+            repo_root=repo_root,
+            label="active-holdout",
+        )
+    previous_holdout_path: Path | None = None
+    if getattr(args, "previous_holdout", None):
+        previous_holdout_path = _resolve_split_path(
+            args.previous_holdout,
+            None,
+            campaign_path=camp_path,
+            repo_root=repo_root,
+            label="previous-holdout",
+        )
+    stability_cert = _load_optional_stability_cert(
+        getattr(args, "stability_certificate", None)
+    )
+
     use_mock = bool(getattr(args, "mock", False))
     client = None if use_mock else _resolve_client(args.client, use_mock=False)
     distill_client = _resolve_optional_client(getattr(args, "distill_client", None))
@@ -132,6 +223,8 @@ def _handle_consolidate(args: argparse.Namespace) -> Tuple[str, int]:
         max_total_added_tokens=int(args.max_total_added_tokens),
         max_total_factors=int(args.max_total_factors),
         min_cluster_failures=int(args.min_cluster_failures),
+        operations=_parse_operations_arg(getattr(args, "operations", None)),
+        allow_mock_fallback=bool(getattr(args, "allow_mock_fallback", False)),
     )
 
     audit = AgentAudit(repo_root=repo_root, campaign=campaign)
@@ -142,6 +235,7 @@ def _handle_consolidate(args: argparse.Namespace) -> Tuple[str, int]:
         base_ref=args.base_ref,
         distill=not bool(args.no_distill),
         distill_config=distill_cfg,
+        base_alpha=getattr(args, "base_alpha", None),
         holdout_fraction=float(args.holdout_fraction),
         min_holdout_sessions=int(args.min_holdout_sessions),
         max_replay_sessions=args.max_replay_sessions,
@@ -157,6 +251,10 @@ def _handle_consolidate(args: argparse.Namespace) -> Tuple[str, int]:
         max_workers=args.max_workers,
         skip_triage=bool(args.skip_triage),
         verify=not bool(args.no_verify),
+        min_verify_tier=getattr(args, "min_verify_tier", None),
+        active_holdout_checkpoints=active_holdout_path,
+        previous_holdout_checkpoints=previous_holdout_path,
+        stability_certificate=stability_cert,
         on_progress=_log,
     )
 
@@ -168,8 +266,12 @@ def _handle_consolidate(args: argparse.Namespace) -> Tuple[str, int]:
         f"effective_alpha={rec.effective_alpha:.4g}."
     )
 
+    is_noop = (
+        not verdict.promotable
+        and verdict.failure_codes == [ErrorCode.NO_OP_PATCH]
+    )
     exit_code = int(ExitCode.OK)
-    if not verdict.promotable:
+    if not verdict.promotable and not is_noop:
         exit_code = (
             int(exit_code_for(verdict.failure_codes[0]))
             if verdict.failure_codes
@@ -177,8 +279,9 @@ def _handle_consolidate(args: argparse.Namespace) -> Tuple[str, int]:
         )
 
     payload: Dict[str, Any] = {
-        "ok": res.promotable,
+        "ok": True if is_noop else res.promotable,
         "command": "consolidate",
+        "noop": is_noop,
         "epoch_id": rec.epoch_id,
         "epoch_index": rec.epoch_index,
         "campaign_id": res.campaign.campaign_id,
@@ -241,9 +344,22 @@ def _add_distill_limit_args(parser: argparse.ArgumentParser) -> None:
         default=1,
         help="Minimum failures required to emit a failure cluster (default: 1)",
     )
+    parser.add_argument(
+        "--operations",
+        nargs="+",
+        default=None,
+        help="Allowed distillation operations: add, replace, prune (space- or comma-separated; default: add replace)",
+    )
+    parser.add_argument(
+        "--allow-mock-fallback",
+        action="store_true",
+        help="Permit fallback to deterministic offline mock distiller when live distillation client is omitted",
+    )
 
 
-def register_consolidate_subcommands(agent_sub: Any) -> None:
+def register_consolidate_subcommands(
+    agent_sub: Any, *, tier_choices: Any = None
+) -> None:
     """Register ``distill`` and ``consolidate`` on ``agent_sub``."""
     # agent distill
     p_distill = agent_sub.add_parser(
@@ -424,6 +540,37 @@ def register_consolidate_subcommands(agent_sub: Any) -> None:
         type=float,
         default=None,
         help="Optional USD spend cap override (defaults to campaign.max_spend_usd)",
+    )
+    p_cons.add_argument(
+        "--base-alpha",
+        type=float,
+        default=None,
+        help="Optional base alpha override for epoch alpha-spending schedule (defaults to campaign.alpha)",
+    )
+    p_cons.add_argument(
+        "--min-verify-tier",
+        type=str,
+        choices=list(tier_choices) if tier_choices else None,
+        default=None,
+        help="Optional minimum EvidenceTier required by post-confirmation offline verify-promotion",
+    )
+    p_cons.add_argument(
+        "--active-holdout",
+        type=str,
+        default=None,
+        help="Optional explicit active holdout checkpoints JSONL path for low-traffic holdout reuse",
+    )
+    p_cons.add_argument(
+        "--previous-holdout",
+        type=str,
+        default=None,
+        help="Optional explicit previous holdout checkpoints JSONL path to demote into screen_t",
+    )
+    p_cons.add_argument(
+        "--stability-certificate",
+        type=str,
+        default=None,
+        help="Optional path to PromptStabilityCertificate JSON for Tier-2 stability-certified consolidation",
     )
     p_cons.add_argument(
         "--max-workers",

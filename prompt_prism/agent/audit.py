@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, AbstractSet, Any, Callable, Literal, Mapping, 
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from ..core.fs import atomic_write_text
 from ..core.schema import canonical_json_sha256
 from ._audit_verify import (
     _COMMIT_SHA_RE,
@@ -137,6 +138,7 @@ class AgentScreenResult(BaseModel):
     triage: TriageDiagnostics | None = None
     cost_usd: float = Field(default=0.0, ge=0.0)
     cache_hit_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    truncated_count: int = Field(default=0, ge=0)
     patch_path: Path | None = None
     summary_path: Path | None = None
 
@@ -285,6 +287,7 @@ class AgentAudit:
         mcp_granularity: Literal["tool", "tail", "sentence"] = "tail",
         campaign_id: str | None = None,
         allow_uncovered_pruning: bool = False,
+        max_heading_level: int = 3,
     ) -> AgentAudit:
         """Auto-slice target repository artifacts into an ``AgentAudit`` instance."""
         root = Path(repo_root).resolve()
@@ -304,6 +307,7 @@ class AgentAudit:
             extra_lock_patterns=extra_lock_patterns,
             mcp_granularity=mcp_granularity,
             allow_uncovered_pruning=allow_uncovered_pruning,
+            max_heading_level=max_heading_level,
         )
         merged = campaign.model_dump(mode="json")
         merged["equivalence_margin"] = float(equivalence_margin)
@@ -480,6 +484,10 @@ class AgentAudit:
         skip_triage: bool = False,
         seed: int = 42,
         max_spend_usd: float | None = None,
+        spend_tracker: Any | None = None,
+        precomputed_triage_cells: Sequence[ReplayCellResult] | None = None,
+        precomputed_incumbent_cells: Sequence[ReplayCellResult] | None = None,
+        fail_on_truncation: bool = False,
         on_progress: Callable[[str], None] | None = None,
     ) -> AgentScreenResult:
         """Run calibrated screening DoE, active synthesized-vertex check, and emit ``candidate.patch``."""
@@ -526,38 +534,63 @@ class AgentAudit:
         total_cost = 0.0
         total_cells = 0
         total_cached = 0
+        total_truncated = 0
         triage: TriageDiagnostics | None = None
-        inc_control_cells: list[ReplayCellResult] | None = None
+        inc_control_cells: list[ReplayCellResult] | None = (
+            list(precomputed_incumbent_cells)
+            if precomputed_incumbent_cells is not None
+            else None
+        )
         eff_budget = float(
             self.campaign.max_spend_usd if max_spend_usd is None else max_spend_usd
         )
-        spend_tracker = SpendTracker(budget_usd=eff_budget)
+        eff_tracker = (
+            spend_tracker
+            if spend_tracker is not None
+            else SpendTracker(budget_usd=eff_budget)
+        )
 
         if not skip_triage:
-            if on_progress is not None:
-                on_progress(
-                    f"Running 2x incumbent flakiness triage on {len(screen_cps)} checkpoints..."
+            if precomputed_triage_cells is not None:
+                triage_cells = list(precomputed_triage_cells)
+                triage = triage_incumbent_flakiness(
+                    triage_cells, screen_cps, self.campaign.scoring
                 )
-            triage_run = run_replay_matrix(
-                self.campaign,
-                [inc_arm],
-                screen_cps,
-                repeats=2,
-                env_id=env_id_incumbent_triage(),
-                client=eff_client,
-                cache_path=cache_path,
-                repo_root=self.repo_root,
-                max_spend_usd=max_spend_usd,
-                max_workers=max_workers,
-                spend_tracker=spend_tracker,
-            )
-            triage = triage_incumbent_flakiness(
-                triage_run.cells, screen_cps, self.campaign.scoring
-            )
-            inc_control_cells = [c for c in triage_run.cells if c.repeat_idx == 0]
-            total_cost += triage_run.actual_cost_usd
-            total_cells += len(triage_run.cells)
-            total_cached += triage_run.cached_count
+                inc_control_cells = [c for c in triage_cells if c.repeat_idx == 0]
+                total_truncated += sum(
+                    1
+                    for c in triage_cells
+                    if isinstance(c.response.metadata, Mapping)
+                    and str(c.response.metadata.get("finish_reason") or "").lower()
+                    == "length"
+                )
+            else:
+                if on_progress is not None:
+                    on_progress(
+                        f"Running 2x incumbent flakiness triage on {len(screen_cps)} checkpoints..."
+                    )
+                triage_run = run_replay_matrix(
+                    self.campaign,
+                    [inc_arm],
+                    screen_cps,
+                    repeats=2,
+                    env_id=env_id_incumbent_triage(self.campaign.campaign_id, round_id),
+                    client=eff_client,
+                    cache_path=cache_path,
+                    repo_root=self.repo_root,
+                    max_spend_usd=max_spend_usd,
+                    max_workers=max_workers,
+                    spend_tracker=eff_tracker,
+                    fail_on_truncation=fail_on_truncation,
+                )
+                triage = triage_incumbent_flakiness(
+                    triage_run.cells, screen_cps, self.campaign.scoring
+                )
+                inc_control_cells = [c for c in triage_run.cells if c.repeat_idx == 0]
+                total_cost += triage_run.actual_cost_usd
+                total_cells += len(triage_run.cells)
+                total_cached += triage_run.cached_count
+                total_truncated += triage_run.truncated_count
 
         screen_env = env_id_screen_control(self.campaign.campaign_id, round_id)
         if on_progress is not None:
@@ -575,11 +608,13 @@ class AgentAudit:
             repo_root=self.repo_root,
             max_spend_usd=max_spend_usd,
             max_workers=max_workers,
-            spend_tracker=spend_tracker,
+            spend_tracker=eff_tracker,
+            fail_on_truncation=fail_on_truncation,
         )
         total_cost += screen_run.actual_cost_usd
         total_cells += len(screen_run.cells)
         total_cached += screen_run.cached_count
+        total_truncated += screen_run.truncated_count
 
         attribution = run_screening_attribution(
             self.campaign,
@@ -608,12 +643,14 @@ class AgentAudit:
                     repo_root=self.repo_root,
                     max_spend_usd=max_spend_usd,
                     max_workers=max_workers,
-                    spend_tracker=spend_tracker,
+                    spend_tracker=eff_tracker,
+                    fail_on_truncation=fail_on_truncation,
                 )
                 inc_control_cells = inc_run.cells
                 total_cost += inc_run.actual_cost_usd
                 total_cells += len(inc_run.cells)
                 total_cached += inc_run.cached_count
+                total_truncated += inc_run.truncated_count
 
             vertex_arm = ReplayArm(arm_id="synthesized_vertex", levels=synth_levels)
             if on_progress is not None:
@@ -629,11 +666,13 @@ class AgentAudit:
                 repo_root=self.repo_root,
                 max_spend_usd=max_spend_usd,
                 max_workers=max_workers,
-                spend_tracker=spend_tracker,
+                spend_tracker=eff_tracker,
+                fail_on_truncation=fail_on_truncation,
             )
             total_cost += vertex_run.actual_cost_usd
             total_cells += len(vertex_run.cells)
             total_cached += vertex_run.cached_count
+            total_truncated += vertex_run.truncated_count
             vertex = check_synthesized_vertex(
                 self.campaign,
                 inc_control_cells,
@@ -641,6 +680,7 @@ class AgentAudit:
                 screen_cps,
                 expected_additive_delta=attribution.expected_additive_delta,
                 expected_additive_se=attribution.expected_additive_se,
+                session_expected_deltas=attribution.session_expected_deltas,
                 raise_on_conflict=False,
             )
 
@@ -653,13 +693,19 @@ class AgentAudit:
         if out_path is not None:
             patch_path = out_path / "candidate.patch"
             summary_path = out_path / "round_summary.json"
-            patch_path.write_text(patch_text, encoding="utf-8")
+            atomic_write_text(patch_path, patch_text, encoding="utf-8")
             artifact_paths_map = {
                 "candidate_patch": str(patch_path),
                 "round_summary": str(summary_path),
             }
 
         cache_ratio = (total_cached / total_cells) if total_cells > 0 else 0.0
+        extra_warnings: list[str] = []
+        if total_truncated > 0:
+            extra_warnings.append(
+                f"Detected {total_truncated} truncated response(s) with finish_reason='length' "
+                "during screening; increase decoding_config['max_tokens']."
+            )
         summary = build_round_summary(
             self.campaign,
             round_id,
@@ -669,9 +715,12 @@ class AgentAudit:
             cost_usd=round(total_cost, 6),
             cache_hit_ratio=cache_ratio,
             artifact_paths=artifact_paths_map,
+            warnings=extra_warnings,
         )
         if summary_path is not None:
-            summary_path.write_text(summary.to_bounded_json() + "\n", encoding="utf-8")
+            atomic_write_text(
+                summary_path, summary.to_bounded_json() + "\n", encoding="utf-8"
+            )
 
         result = AgentScreenResult(
             summary=summary,
@@ -681,6 +730,7 @@ class AgentAudit:
             triage=triage,
             cost_usd=round(total_cost, 6),
             cache_hit_ratio=cache_ratio,
+            truncated_count=total_truncated,
             patch_path=patch_path,
             summary_path=summary_path,
         )
@@ -754,6 +804,10 @@ class AgentAudit:
         ledger_path: Path | str | None = None,
         max_spend_usd: float | None = None,
         stability_certificate: Any = None,
+        spend_tracker: Any | None = None,
+        allow_noop_patch: bool = False,
+        extra_metadata: Mapping[str, Any] | None = None,
+        fail_on_truncation: bool = False,
         on_progress: Callable[[str], None] | None = None,
     ) -> VerdictV1:
         """Run paired holdout confirmation for ``patch``, ``selected_levels``, or ``summary`` at ``base_ref``."""
@@ -863,12 +917,29 @@ class AgentAudit:
         cand_bundle = {p: patched_files[p] for p in bundle_paths}
         base_bundle_sha = canonical_bundle_sha256(base_bundle)
         cand_bundle_sha = canonical_bundle_sha256(cand_bundle)
+        if not allow_noop_patch and (
+            not patch_bytes.strip() or cand_bundle_sha == base_bundle_sha
+        ):
+            raise AgentHarnessError.from_code(
+                ErrorCode.NO_OP_PATCH,
+                "Candidate patch produces no artifact changes relative to base_ref; "
+                "refusing to burn a holdout lease on a no-op patch "
+                "(pass allow_noop_patch=True to override).",
+                {
+                    "base_bundle_sha256": base_bundle_sha,
+                    "candidate_bundle_sha256": cand_bundle_sha,
+                },
+            )
         holdout_part_sha = canonical_partition_sha256(eval_cps)
 
         out_path: Path | None = Path(out_dir).resolve() if out_dir is not None else None
         if out_path is not None:
             out_path.mkdir(parents=True, exist_ok=True)
-            (out_path / "candidate.patch").write_bytes(patch_bytes)
+            atomic_write_text(
+                out_path / "candidate.patch",
+                patch_bytes.decode("utf-8"),
+                encoding="utf-8",
+            )
 
         eff_ledger: Path | None = (
             Path(ledger_path)
@@ -948,7 +1019,11 @@ class AgentAudit:
         eff_confirm_budget = float(
             self.campaign.max_spend_usd if max_spend_usd is None else max_spend_usd
         )
-        confirm_tracker = SpendTracker(budget_usd=eff_confirm_budget)
+        confirm_tracker = (
+            spend_tracker
+            if spend_tracker is not None
+            else SpendTracker(budget_usd=eff_confirm_budget)
+        )
         if cand_matches_inc and cand_bundle != base_bundle:
             inc_run = run_replay_matrix(
                 self.campaign,
@@ -964,6 +1039,7 @@ class AgentAudit:
                 max_spend_usd=max_spend_usd,
                 max_workers=max_workers,
                 spend_tracker=confirm_tracker,
+                fail_on_truncation=fail_on_truncation,
             )
             cand_run = run_replay_matrix(
                 self.campaign,
@@ -979,11 +1055,13 @@ class AgentAudit:
                 max_spend_usd=max_spend_usd,
                 max_workers=max_workers,
                 spend_tracker=confirm_tracker,
+                fail_on_truncation=fail_on_truncation,
             )
             inc_cells = inc_run.cells
             cand_cells = cand_run.cells
             total_cost = inc_run.actual_cost_usd + cand_run.actual_cost_usd
             total_cells = len(inc_cells) + len(cand_cells)
+            total_truncated = inc_run.truncated_count + cand_run.truncated_count
             cache_ratio = (
                 (inc_run.cached_count + cand_run.cached_count) / total_cells
                 if total_cells > 0
@@ -1002,11 +1080,22 @@ class AgentAudit:
                 max_spend_usd=max_spend_usd,
                 max_workers=max_workers,
                 spend_tracker=confirm_tracker,
+                fail_on_truncation=fail_on_truncation,
             )
             inc_cells = [c for c in run_res.cells if c.arm_id == "incumbent"]
             cand_cells = [c for c in run_res.cells if c.arm_id == "candidate"]
             total_cost = run_res.actual_cost_usd
+            total_truncated = run_res.truncated_count
             cache_ratio = run_res.cache_hit_ratio
+
+        verdict_meta: dict[str, Any] = {
+            "artifact_paths": list(self.campaign.artifact_paths),
+            "cost_usd": total_cost,
+            "cache_hit_ratio": cache_ratio,
+            "truncated_cells": total_truncated,
+        }
+        if extra_metadata:
+            verdict_meta.update(dict(extra_metadata))
 
         verdict = evaluate_confirmation(
             self.campaign,
@@ -1024,19 +1113,13 @@ class AgentAudit:
             required_slices=req_slices,
             stability_certificate=stability_certificate,
             screening_noise_floor_rms=screening_noise_floor_rms,
-        )
-        verdict = verdict.model_copy(
-            update={
-                "metadata": {
-                    "artifact_paths": list(self.campaign.artifact_paths),
-                    "cost_usd": total_cost,
-                    "cache_hit_ratio": cache_ratio,
-                }
-            }
+            extra_metadata=verdict_meta,
         )
         if out_path is not None:
-            (out_path / "verdict.json").write_text(
-                verdict.model_dump_json(indent=2) + "\n", encoding="utf-8"
+            atomic_write_text(
+                out_path / "verdict.json",
+                verdict.model_dump_json(indent=2) + "\n",
+                encoding="utf-8",
             )
         return verdict
 
@@ -1102,11 +1185,19 @@ class AgentAudit:
                 if eff_forbidden_sha is None:
                     eff_forbidden_sha = canonical_partition_sha256(h_cps)
 
+        eff_client = client
+        if not mock and eff_client is None and (
+            config is None or not config.allow_mock_fallback
+        ):
+            from .runner import build_default_litellm_client
+
+            eff_client = build_default_litellm_client(self.campaign)
+
         distill_res = distill_candidates(
             self.campaign,
             self.repo_root,
             screen_arg,
-            client=client,
+            client=eff_client,
             mock=mock,
             config=config,
             incumbent_cells=incumbent_cells,
@@ -1123,8 +1214,8 @@ class AgentAudit:
                     ErrorCode.INVALID_SCHEMA,
                     f"out_campaign_path '{saved_path}' is a directory; expected a file path.",
                 )
-            saved_path.parent.mkdir(parents=True, exist_ok=True)
-            saved_path.write_text(
+            atomic_write_text(
+                saved_path,
                 yaml.safe_dump(
                     distill_res.campaign.model_dump(mode="json"),
                     sort_keys=False,
@@ -1171,12 +1262,22 @@ class AgentAudit:
         min_verify_tier: EvidenceTier | str | None = None,
         active_holdout_checkpoints: CheckpointInput | None = None,
         previous_holdout_checkpoints: CheckpointInput | None = None,
+        stability_certificate: Any = None,
+        spend_tracker: Any | None = None,
+        fail_on_truncation: bool = False,
         on_progress: Callable[[str], None] | None = None,
     ) -> AgentConsolidateResult:
         """Execute one full sleep-time consolidation epoch without mutating live repository files."""
         import yaml
 
         from .epochs import AlphaSpendingPolicy, EpochHoldoutManager
+        from .runner import (
+            ReplayArm,
+            SpendTracker,
+            env_id_incumbent_triage,
+            run_replay_matrix,
+        )
+        from .stats import enforce_session_independence
 
         _ensure_consolidate_result_rebuilt()
 
@@ -1220,6 +1321,8 @@ class AgentAudit:
             on_progress(
                 f"Preparing consolidation epoch (policy={eff_policy.value}, incoming={len(incoming_cps)})..."
             )
+        # Stage epoch without committing so failures in distill/screen/confirm or no-op patches
+        # never crash-burn seen sessions or alpha-spending slots.
         epoch_plan = manager.prepare_epoch(
             incoming_cps,
             base_alpha=eff_base_alpha,
@@ -1232,7 +1335,20 @@ class AgentAudit:
             out_dir=out_path,
             active_holdout_checkpoints=active_h_cps,
             previous_holdout_checkpoints=prev_h_cps,
+            commit=False,
         )
+        if not epoch_plan.screen_checkpoints:
+            raise AgentHarnessError.from_code(
+                ErrorCode.INSUFFICIENT_EVIDENCE,
+                f"Consolidation epoch {epoch_plan.epoch_record.epoch_id} has 0 screening checkpoints "
+                "(no new sessions and no retired holdout replay sessions available); "
+                "refusing to run screening or consume a holdout slot on an empty screen.",
+                {
+                    "epoch_id": epoch_plan.epoch_record.epoch_id,
+                    "holdout_reused": epoch_plan.epoch_record.holdout_reused,
+                    "alpha_policy": eff_policy.value,
+                },
+            )
 
         camp_updates: dict[str, Any] = {}
         if abs(epoch_plan.effective_alpha - self.campaign.alpha) > 1e-15:
@@ -1255,11 +1371,67 @@ class AgentAudit:
         else:
             epoch_campaign = self.campaign
 
+        eff_budget = float(
+            epoch_campaign.max_spend_usd if max_spend_usd is None else max_spend_usd
+        )
+        shared_tracker = (
+            spend_tracker
+            if spend_tracker is not None
+            else SpendTracker(budget_usd=eff_budget)
+        )
+        eff_cache_path = (
+            Path(cache_db)
+            if cache_db is not None
+            else (out_path / "replay_cache.sqlite")
+        )
+
         campaign_path = out_path / "campaign.yaml"
         epoch_audit = AgentAudit(repo_root=self.repo_root, campaign=epoch_campaign)
         distill_out: AgentDistillResult | None = None
+        precomputed_triage_cells: list[ReplayCellResult] | None = None
+        precomputed_inc_cells: list[ReplayCellResult] | None = None
 
         if distill:
+            dedup_screen, _ = enforce_session_independence(
+                epoch_plan.screen_checkpoints, strict=False
+            )
+            inc_cells_for_distill: list[ReplayCellResult] | None = None
+            if dedup_screen:
+                eff_replay_client = epoch_audit._resolve_client(client, mock=mock)
+                inc_arm = ReplayArm(
+                    arm_id="incumbent", levels=epoch_campaign.incumbent_levels()
+                )
+                pre_repeats = 1 if skip_triage else 2
+                pre_env = env_id_incumbent_triage(
+                    epoch_campaign.campaign_id, epoch_plan.epoch_record.epoch_id
+                )
+                if on_progress is not None:
+                    on_progress(
+                        f"Evaluating incumbent baseline ({pre_repeats}x) on {len(dedup_screen)} "
+                        "screen checkpoints before distillation..."
+                    )
+                pre_run = run_replay_matrix(
+                    epoch_campaign,
+                    [inc_arm],
+                    dedup_screen,
+                    repeats=pre_repeats,
+                    env_id=pre_env,
+                    client=eff_replay_client,
+                    cache_path=eff_cache_path,
+                    repo_root=self.repo_root,
+                    max_spend_usd=max_spend_usd,
+                    max_workers=max_workers,
+                    spend_tracker=shared_tracker,
+                    fail_on_truncation=fail_on_truncation,
+                )
+                inc_cells_for_distill = [
+                    c for c in pre_run.cells if c.repeat_idx == 0
+                ]
+                if not skip_triage:
+                    precomputed_triage_cells = list(pre_run.cells)
+                else:
+                    precomputed_inc_cells = list(inc_cells_for_distill)
+
             if on_progress is not None:
                 on_progress(
                     f"Distilling candidate rules on {len(epoch_plan.screen_checkpoints)} screen checkpoints..."
@@ -1271,6 +1443,7 @@ class AgentAudit:
                 client=None if eff_distill_mock else eff_distill_client,
                 mock=eff_distill_mock,
                 config=distill_config,
+                incumbent_cells=inc_cells_for_distill,
                 forbidden_holdout_session_ids=set(
                     epoch_plan.epoch_record.holdout_session_ids
                 ),
@@ -1280,7 +1453,8 @@ class AgentAudit:
             epoch_campaign = distill_out.campaign
             epoch_audit = AgentAudit(repo_root=self.repo_root, campaign=epoch_campaign)
         else:
-            campaign_path.write_text(
+            atomic_write_text(
+                campaign_path,
                 yaml.safe_dump(
                     epoch_campaign.model_dump(mode="json"),
                     sort_keys=False,
@@ -1294,16 +1468,100 @@ class AgentAudit:
             client=client,
             mock=mock,
             out_dir=out_path,
-            cache_db=cache_db,
+            cache_db=eff_cache_path,
             n_sign_flip=int(n_sign_flip),
             max_workers=max_workers,
             round_id=epoch_plan.epoch_record.epoch_id,
             skip_triage=skip_triage,
             seed=int(seed),
             max_spend_usd=max_spend_usd,
+            spend_tracker=shared_tracker,
+            precomputed_triage_cells=precomputed_triage_cells,
+            precomputed_incumbent_cells=precomputed_inc_cells,
+            fail_on_truncation=fail_on_truncation,
             on_progress=on_progress,
         )
 
+        # Short-circuit empty/no-op patches without burning a holdout lease/alpha slot or LLM calls.
+        if not screen_res.patch.strip():
+            base_commit_sha, base_files, bundle_paths = (
+                epoch_audit._read_clean_base_files(base_ref)
+            )
+            base_bundle_sha = canonical_bundle_sha256(
+                {p: base_files[p] for p in bundle_paths}
+            )
+            empty_patch_sha = hashlib.sha256(b"").hexdigest()
+            verdict = VerdictV1(
+                campaign_id=epoch_campaign.campaign_id,
+                spec_sha256=epoch_campaign.spec_sha256(),
+                base_commit_sha=base_commit_sha,
+                base_bundle_sha256=base_bundle_sha,
+                candidate_bundle_sha256=base_bundle_sha,
+                candidate_patch_sha256=empty_patch_sha,
+                model_id=epoch_campaign.model_id,
+                returned_model_version=None,
+                decoding_sha256=epoch_campaign.decoding_sha256(),
+                parser_hash=epoch_campaign.scoring.policy_sha256(),
+                evidence_tier=EvidenceTier.CONTRACT_VERIFIED,
+                safety_passed=screen_res.vertex.safety_regressions == 0,
+                safety_regressions=screen_res.vertex.safety_regressions,
+                promotable=False,
+                failure_codes=[ErrorCode.NO_OP_PATCH],
+                holdout_lease=None,
+                factor_decisions=dict(screen_res.attribution.factor_decisions),
+                selected_levels=dict(screen_res.attribution.synthesized_levels),
+                quality_delta=0.0,
+                quality_ci95=None,
+                noninferiority_p_value=None,
+                noninferiority_lower_bound=None,
+                noninferiority_passed=False,
+                confirmation_se=None,
+                noise_floor_rms=screen_res.summary.noise_floor_rms,
+                token_delta=0,
+                n_confirm_sessions=0,
+                slices_evaluated=[],
+                stability_certificate=None,
+                metadata={
+                    "artifact_paths": list(epoch_campaign.artifact_paths),
+                    "cost_usd": screen_res.cost_usd,
+                    "cache_hit_ratio": screen_res.cache_hit_ratio,
+                    "truncated_cells": screen_res.truncated_count,
+                    "epoch_id": epoch_plan.epoch_record.epoch_id,
+                    "reuse_slot_index": epoch_plan.epoch_record.reuse_slot_index,
+                    "noop_patch": True,
+                },
+            )
+            atomic_write_text(
+                out_path / "verdict.json",
+                verdict.model_dump_json(indent=2) + "\n",
+                encoding="utf-8",
+            )
+            noop_record = epoch_plan.epoch_record.model_copy(
+                update={
+                    "promoted": False,
+                    "verdict_sha256": verdict.verdict_sha256(),
+                }
+            )
+            return AgentConsolidateResult(
+                epoch_plan=epoch_plan,
+                epoch_record=noop_record,
+                campaign=epoch_campaign,
+                distill=distill_out,
+                screen=screen_res,
+                verdict=verdict,
+                verification=None,
+                campaign_path=campaign_path,
+                patch_path=out_path / "candidate.patch",
+                summary_path=out_path / "round_summary.json",
+                verdict_path=out_path / "verdict.json",
+                epoch_ledger_path=ledger_p,
+                promotable=False,
+                verified=False,
+            )
+
+        shared_holdout_ledger = ledger_p.with_name(
+            f"{ledger_p.stem}_holdout_leases.json"
+        )
         verdict = epoch_audit.confirm(
             epoch_plan.holdout_checkpoints,
             patch=screen_res.patch,
@@ -1312,14 +1570,24 @@ class AgentAudit:
             mock=mock,
             screen=epoch_plan.screen_checkpoints,
             out_dir=out_path,
-            cache_db=cache_db,
+            cache_db=eff_cache_path,
             max_workers=max_workers,
+            ledger_path=shared_holdout_ledger,
             max_spend_usd=max_spend_usd,
+            stability_certificate=stability_certificate,
+            spend_tracker=shared_tracker,
+            extra_metadata={
+                "epoch_id": epoch_plan.epoch_record.epoch_id,
+                "reuse_slot_index": epoch_plan.epoch_record.reuse_slot_index,
+            },
+            fail_on_truncation=fail_on_truncation,
             on_progress=on_progress,
         )
 
-        updated_record = manager.record_epoch_outcome(
-            epoch_plan.epoch_record.epoch_id,
+        updated_record = manager.commit_epoch(
+            epoch_plan,
+            base_alpha=eff_base_alpha,
+            max_reuse_budget=int(max_reuse_budget),
             promoted=verdict.promotable,
             verdict_sha256=verdict.verdict_sha256(),
         )

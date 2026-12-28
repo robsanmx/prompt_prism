@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Tuple, cast
 
 from ...core.exit_codes import ExitCode
 from .common import (
@@ -19,6 +19,8 @@ from .common import (
 
 def _handle_screen(args: argparse.Namespace) -> Tuple[str, int]:
     from ...agent.audit import AgentAudit
+    from ...agent.runner import prompt_cache_scope
+    from ...runner.client import PromptCacheMode
 
     camp_path = Path(args.campaign).resolve()
     repo_root = Path(args.repo).resolve()
@@ -33,21 +35,25 @@ def _handle_screen(args: argparse.Namespace) -> Tuple[str, int]:
         label="screen",
     )
     client = _resolve_client(args.client, use_mock=bool(getattr(args, "mock", False)))
+    prompt_cache = cast(
+        PromptCacheMode, str(getattr(args, "prompt_cache", "off") or "off")
+    )
 
     audit = AgentAudit(repo_root=repo_root, campaign=campaign)
-    result = audit.screen(
-        screen_path,
-        client=client,
-        out_dir=out_dir,
-        cache_db=args.cache_db,
-        n_sign_flip=int(args.n_sign_flip),
-        max_workers=args.max_workers,
-        round_id=args.round_id,
-        skip_triage=bool(args.skip_triage),
-        seed=int(args.seed),
-        max_spend_usd=args.max_spend_usd,
-        on_progress=_log,
-    )
+    with prompt_cache_scope(prompt_cache):
+        result = audit.screen(
+            screen_path,
+            client=client,
+            out_dir=out_dir,
+            cache_db=args.cache_db,
+            n_sign_flip=int(args.n_sign_flip),
+            max_workers=args.max_workers,
+            round_id=args.round_id,
+            skip_triage=bool(args.skip_triage),
+            seed=int(args.seed),
+            max_spend_usd=args.max_spend_usd,
+            on_progress=_log,
+        )
 
     compact_json = result.summary.to_bounded_json()
     _log(
@@ -61,6 +67,8 @@ def _handle_confirm(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     from ...agent.audit import AgentAudit
     from ...agent.errors import AgentHarnessError, ErrorCode, exit_code_for
     from ...agent.models import RoundSummaryV1
+    from ...agent.runner import prompt_cache_scope
+    from ...runner.client import PromptCacheMode
 
     camp_path = Path(args.campaign).resolve()
     repo_root = Path(args.repo).resolve()
@@ -94,6 +102,16 @@ def _handle_confirm(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             summary_path.read_text(encoding="utf-8")
         )
 
+    patch_arg: Path | None = (
+        Path(args.patch).resolve() if getattr(args, "patch", None) else None
+    )
+    if patch_arg is not None and not patch_arg.is_file():
+        raise AgentHarnessError.from_code(
+            ErrorCode.SPAN_NOT_FOUND,
+            f"Candidate patch file not found: '{patch_arg}'.",
+            {"patch": str(patch_arg)},
+        )
+
     selected_levels: Dict[str, int] | None = None
     if args.levels_json:
         raw_lvls = json.loads(args.levels_json)
@@ -103,29 +121,53 @@ def _handle_confirm(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 "--levels-json must decode to a JSON object mapping factor_id -> 0|1.",
             )
         selected_levels = {str(k): int(v) for k, v in raw_lvls.items()}
-    elif summary is None:
+    elif patch_arg is None and summary is None:
         raise AgentHarnessError.from_code(
             ErrorCode.INVALID_SCHEMA,
-            f"No round_summary.json found at '{summary_path}' and --levels-json not provided.",
+            f"No round_summary.json found at '{summary_path}' and neither --patch nor --levels-json was provided.",
         )
 
+    stability_cert: Any = None
+    cert_path_raw = getattr(args, "stability_certificate", None)
+    if cert_path_raw:
+        cert_path = Path(cert_path_raw).resolve()
+        if not cert_path.is_file():
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Stability certificate JSON file not found: '{cert_path}'.",
+                {"stability_certificate": str(cert_path)},
+            )
+        try:
+            stability_cert = json.loads(cert_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Invalid JSON in --stability-certificate '{cert_path}': {exc}",
+            ) from exc
+
     client = _resolve_client(args.client, use_mock=bool(getattr(args, "mock", False)))
+    prompt_cache = cast(
+        PromptCacheMode, str(getattr(args, "prompt_cache", "off") or "off")
+    )
 
     audit = AgentAudit(repo_root=repo_root, campaign=campaign)
-    verdict = audit.confirm(
-        holdout_path,
-        selected_levels=selected_levels,
-        summary=summary,
-        base_ref=args.base_ref,
-        client=client,
-        screen=screen_path,
-        out_dir=out_dir,
-        cache_db=args.cache_db,
-        max_workers=args.max_workers,
-        ledger_path=args.ledger,
-        max_spend_usd=args.max_spend_usd,
-        on_progress=_log,
-    )
+    with prompt_cache_scope(prompt_cache):
+        verdict = audit.confirm(
+            holdout_path,
+            patch=patch_arg,
+            selected_levels=selected_levels,
+            summary=summary,
+            base_ref=args.base_ref,
+            client=client,
+            screen=screen_path,
+            out_dir=out_dir,
+            cache_db=args.cache_db,
+            max_workers=args.max_workers,
+            ledger_path=args.ledger,
+            max_spend_usd=args.max_spend_usd,
+            stability_certificate=stability_cert,
+            on_progress=_log,
+        )
 
     patch_path = out_dir / "candidate.patch"
     verdict_path = out_dir / "verdict.json"
@@ -195,6 +237,13 @@ def _add_common_replay_args(parser: argparse.ArgumentParser, *, phase: str) -> N
         type=int,
         default=None,
         help="Optional concurrent replay worker count (defaults to campaign.max_workers)",
+    )
+    parser.add_argument(
+        "--prompt-cache",
+        type=str,
+        choices=("off", "auto", "anthropic"),
+        default="off",
+        help="Prompt caching mode for LiteLLMClient and pre-flight USD budgeting: off, auto, or anthropic (default: off)",
     )
 
 
@@ -287,11 +336,24 @@ def register_screen_confirm_subcommands(agent_sub: Any) -> None:
         default=None,
         help="Path to round_summary.json from screen (default: <out-dir>/round_summary.json)",
     )
-    p_confirm.add_argument(
+    cand_group = p_confirm.add_mutually_exclusive_group()
+    cand_group.add_argument(
+        "--patch",
+        type=str,
+        default=None,
+        help="Optional explicit unified diff candidate.patch path (mutually exclusive with --levels-json)",
+    )
+    cand_group.add_argument(
         "--levels-json",
         type=str,
         default=None,
         help="Optional explicit JSON object mapping factor_id -> 0|1 instead of reading round_summary.json",
+    )
+    p_confirm.add_argument(
+        "--stability-certificate",
+        type=str,
+        default=None,
+        help="Optional path to PromptStabilityCertificate JSON for Tier-2 stability-certified confirmation",
     )
     p_confirm.add_argument(
         "--ledger",

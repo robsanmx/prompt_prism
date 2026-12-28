@@ -201,6 +201,8 @@ def _sample_verdict(**overrides) -> VerdictV1:
         "selected_levels": {"f_keep": 1, "f_harm": 0, "f_prune": 0, "f_unclear": 1},
         "quality_delta": 0.06,
         "quality_ci95": (0.01, 0.11),
+        "noninferiority_p_value": 0.01,
+        "noninferiority_passed": True,
         "noise_floor_rms": 0.015,
         "token_delta": -120,
         "n_confirm_sessions": 20,
@@ -1039,3 +1041,70 @@ def test_untested_decision_compact_rank_and_v22_historical_verdict_compatibility
         assert v22_verdict.noninferiority_p_value is None
         assert v22_camp.spec_sha256() == v22_verdict.spec_sha256
         assert v22_verdict.meets_min_tier(EvidenceTier.CONFIRMATION_VALIDATED) is True
+
+
+def test_verdict_v3_rejects_none_ni_p_value_at_confirmation_tier_while_v2_allowed():
+    # v3.0.0 requires noninferiority_p_value + noninferiority_passed at >= CONFIRMATION_VALIDATED
+    with pytest.raises(ValidationError):
+        _sample_verdict(
+            schema_version="3.0.0",
+            evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
+            promotable=True,
+            noninferiority_p_value=None,
+            noninferiority_passed=False,
+        )
+
+    v3_valid = _sample_verdict(
+        schema_version="3.0.0",
+        evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
+        promotable=True,
+        noninferiority_p_value=0.02,
+        noninferiority_passed=True,
+    )
+    assert v3_valid.meets_min_tier(EvidenceTier.CONFIRMATION_VALIDATED) is True
+    tampered_none = v3_valid.model_copy(update={"noninferiority_p_value": None})
+    assert tampered_none.meets_min_tier(EvidenceTier.CONFIRMATION_VALIDATED) is False
+    assert tampered_none.meets_min_tier(EvidenceTier.SMOKE_NO_REGRESSION) is True
+
+    # Historical v2.2.0 verdict without NI fields remains readable & promotable
+    v2_legacy = _sample_verdict(
+        schema_version="2.2.0",
+        evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
+        promotable=True,
+        noninferiority_p_value=None,
+        noninferiority_passed=False,
+    )
+    assert v2_legacy.meets_min_tier(EvidenceTier.CONFIRMATION_VALIDATED) is True
+
+
+def test_campaign_rejects_mixed_surface_types_on_same_file():
+    f_skill = FactorSpec(
+        factor_id="f_skill",
+        surface_type=SurfaceType.SKILL_MD,
+        file_path="SKILL.md",
+        verbatim_text="Skill clause.",
+        absent_text="",
+    )
+    f_inst = FactorSpec(
+        factor_id="f_inst",
+        surface_type=SurfaceType.INSTRUCTIONS_MD,
+        file_path="SKILL.md",
+        verbatim_text="Instruction clause.",
+        absent_text="",
+    )
+    with pytest.raises(ValidationError, match="Mixed surface_type"):
+        _sample_campaign(factors=[f_skill, f_inst])
+
+
+def test_campaign_model_copy_syncs_auto_min_confirm_sessions_and_preserves_explicit():
+    camp = _sample_campaign(equivalence_margin=0.05)
+    assert camp.min_confirm_sessions == 59
+
+    # Updating equivalence_margin via model_copy syncs the auto-computed default floor (59 -> 29)
+    camp_10 = camp.model_copy(update={"equivalence_margin": 0.10})
+    assert camp_10.min_confirm_sessions == 29
+
+    # Explicitly raised min_confirm_sessions is NOT overwritten by model_copy
+    camp_explicit = _sample_campaign(equivalence_margin=0.05, min_confirm_sessions=80)
+    camp_explicit_10 = camp_explicit.model_copy(update={"equivalence_margin": 0.10})
+    assert camp_explicit_10.min_confirm_sessions == 80

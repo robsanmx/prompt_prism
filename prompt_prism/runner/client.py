@@ -5,10 +5,12 @@ LLM client adapters (MockLLM, LiteLLMClient) and core LLMClient re-exports.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
+import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Union
 
 from ..core.llm import CallableLLM, LLMClient, LLMResponse
 from ..core.retry import (
@@ -22,6 +24,104 @@ from ..core.retry import (
 # required when replaying synthetic or cross-provider assistant tool_calls history on Gemini 3.x.
 _GEMINI_SKIP_THOUGHT_SIGNATURE = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="
 _THOUGHT_SIG_ID_SEPARATOR = "__thought__"
+
+PromptCacheMode = Literal["off", "auto", "anthropic"]
+VALID_PROMPT_CACHE_MODES: tuple[str, ...] = ("off", "auto", "anthropic")
+_ANTHROPIC_CACHE_CONTROL: Dict[str, str] = {"type": "ephemeral"}
+
+
+def _is_anthropic_model(model_id: str) -> bool:
+    """Return True when ``model_id`` targets an Anthropic Claude model."""
+    norm = model_id.strip().lower()
+    return norm.startswith(("anthropic/", "claude-"))
+
+
+def is_anthropic_prompt_cache_active(
+    model_id: str, prompt_cache: PromptCacheMode
+) -> bool:
+    """Return True when Anthropic ephemeral prompt caching should be injected."""
+    if prompt_cache == "anthropic":
+        return True
+    if prompt_cache == "auto":
+        return _is_anthropic_model(model_id)
+    return False
+
+
+def _prepare_anthropic_cached_messages(
+    messages: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Attach Anthropic ephemeral ``cache_control`` to the last static ``system`` block.
+
+    Returns ``messages`` unchanged when no patchable ``role="system"`` message exists,
+    and deep-copies before modifying so caller message lists/dicts are never mutated.
+    """
+    target_idx: Optional[int] = None
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "system":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str) and content:
+            target_idx = idx
+        elif isinstance(content, list) and any(isinstance(b, dict) for b in content):
+            target_idx = idx
+    if target_idx is None:
+        return messages
+
+    patched = copy.deepcopy(messages)
+    sys_msg = patched[target_idx]
+    content = sys_msg.get("content")
+    if isinstance(content, str):
+        sys_msg["content"] = [
+            {
+                "type": "text",
+                "text": content,
+                "cache_control": dict(_ANTHROPIC_CACHE_CONTROL),
+            }
+        ]
+    elif isinstance(content, list):
+        block_idx: Optional[int] = None
+        for idx, block in enumerate(content):
+            if isinstance(block, dict):
+                if block.get("type") == "text" or block_idx is None:
+                    block_idx = idx
+        if block_idx is not None and "cache_control" not in content[block_idx]:
+            content[block_idx]["cache_control"] = dict(_ANTHROPIC_CACHE_CONTROL)
+    return patched
+
+
+def _prepare_anthropic_cached_tools(
+    tools: Optional[List[Dict[str, Any]]],
+) -> Optional[List[Dict[str, Any]]]:
+    """Attach Anthropic ephemeral ``cache_control`` onto the last ``tools[]`` entry without mutating caller dicts."""
+    if not tools:
+        return tools
+    patched = copy.deepcopy(tools)
+    last_tool = patched[-1]
+    if isinstance(last_tool, dict):
+        fn = last_tool.get("function")
+        has_fn_cc = isinstance(fn, dict) and "cache_control" in fn
+        if "cache_control" not in last_tool and not has_fn_cc:
+            last_tool["cache_control"] = dict(_ANTHROPIC_CACHE_CONTROL)
+    return patched
+
+
+def _anthropic_prefix_key(
+    messages: Sequence[Dict[str, Any]],
+    tools: Optional[Sequence[Dict[str, Any]]],
+) -> str:
+    """Compute a stable short key for the static ``(system, tools)`` prefix."""
+    sys_parts = [
+        m.get("content")
+        for m in messages
+        if isinstance(m, dict) and m.get("role") == "system"
+    ]
+    blob = json.dumps(
+        {"sys": sys_parts, "tools": tools or []},
+        sort_keys=True,
+        ensure_ascii=True,
+        default=str,
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
 def _is_gemini_model(model_id: str) -> bool:
@@ -219,10 +319,19 @@ class LiteLLMClient(LLMClient):
         timeout: Optional[float] = 60.0,
         tools: Optional[Sequence[Dict[str, Any]]] = None,
         tool_choice: Optional[Any] = None,
+        prompt_cache: PromptCacheMode = "off",
         extra_kwargs: Optional[Dict[str, Any]] = None,
     ):
         if not isinstance(model, str) or not model.strip():
             raise ValueError("LiteLLMClient requires a non-empty model string.")
+        if (
+            not isinstance(prompt_cache, str)
+            or prompt_cache not in VALID_PROMPT_CACHE_MODES
+        ):
+            raise ValueError(
+                f"LiteLLMClient prompt_cache must be one of {VALID_PROMPT_CACHE_MODES}, "
+                f"got {prompt_cache!r}."
+            )
         if timeout is not None:
             timeout_val = float(timeout)
             if not math.isfinite(timeout_val) or timeout_val <= 0.0:
@@ -253,7 +362,19 @@ class LiteLLMClient(LLMClient):
         self.tool_choice: Optional[Any] = (
             copy.deepcopy(tool_choice) if tool_choice is not None else None
         )
+        self.prompt_cache: PromptCacheMode = prompt_cache
         self.extra_kwargs = dict(extra_kwargs or {})
+        self._prefix_locks_guard = threading.Lock()
+        self._prefix_locks: Dict[str, threading.Lock] = {}
+        self._warmed_prefixes: set[str] = set()
+
+    def _get_prefix_lock(self, key: str) -> threading.Lock:
+        with self._prefix_locks_guard:
+            lock = self._prefix_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._prefix_locks[key] = lock
+            return lock
 
     def generate(
         self,
@@ -263,7 +384,6 @@ class LiteLLMClient(LLMClient):
         tool_choice: Optional[Any] = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        start_t = time.perf_counter()
         messages: List[Dict[str, Any]] = (
             prompt
             if isinstance(prompt, list)
@@ -271,6 +391,21 @@ class LiteLLMClient(LLMClient):
         )
         if self.model_id and _is_gemini_model(self.model_id):
             messages = _prepare_gemini_messages(messages)
+
+        eff_tools = (
+            copy.deepcopy(list(tools))
+            if tools is not None
+            else (copy.deepcopy(self.tools) if self.tools is not None else None)
+        )
+        use_anthropic_cache = bool(
+            self.model_id
+            and is_anthropic_prompt_cache_active(self.model_id, self.prompt_cache)
+        )
+        prefix_key: Optional[str] = None
+        if use_anthropic_cache:
+            messages = _prepare_anthropic_cached_messages(messages)
+            eff_tools = _prepare_anthropic_cached_tools(eff_tools)
+            prefix_key = _anthropic_prefix_key(messages, eff_tools)
 
         call_kwargs: Dict[str, Any] = {
             "model": self.model_id,
@@ -284,11 +419,6 @@ class LiteLLMClient(LLMClient):
             call_kwargs["max_tokens"] = self.max_tokens
         call_kwargs.update(self.extra_kwargs)
 
-        eff_tools = (
-            copy.deepcopy(list(tools))
-            if tools is not None
-            else (copy.deepcopy(self.tools) if self.tools is not None else None)
-        )
         if eff_tools is not None:
             call_kwargs["tools"] = eff_tools
 
@@ -308,6 +438,21 @@ class LiteLLMClient(LLMClient):
         if "temperature" in call_kwargs and call_kwargs["temperature"] is None:
             call_kwargs.pop("temperature")
 
+        # Serialize only the FIRST call for each unique Anthropic cached prefix so
+        # concurrent workers hit the warm ephemeral cache instead of racing creation.
+        if prefix_key is not None and prefix_key not in self._warmed_prefixes:
+            plock = self._get_prefix_lock(prefix_key)
+            with plock:
+                if prefix_key not in self._warmed_prefixes:
+                    resp_obj = self._execute_completion(call_kwargs)
+                    if not resp_obj.error:
+                        self._warmed_prefixes.add(prefix_key)
+                    return resp_obj
+
+        return self._execute_completion(call_kwargs)
+
+    def _execute_completion(self, call_kwargs: Dict[str, Any]) -> LLMResponse:
+        start_t = time.perf_counter()
         try:
             try:
                 resp = self._litellm.completion(**call_kwargs)
@@ -628,4 +773,7 @@ __all__ = [
     "CallableLLM",
     "MockLLM",
     "LiteLLMClient",
+    "PromptCacheMode",
+    "VALID_PROMPT_CACHE_MODES",
+    "is_anthropic_prompt_cache_active",
 ]

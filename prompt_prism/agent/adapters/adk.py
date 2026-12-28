@@ -1782,6 +1782,25 @@ def lock_adk_routing_spans(
     return locks
 
 
+_ADK_GLOBAL_SLICE_MARKERS: frozenset[str] = frozenset(
+    {"global", "default", "all", "shared", "common", "user", "system"}
+)
+
+
+def _extract_adk_active_slices(entry: Mapping[str, Any]) -> list[str] | None:
+    """Derive ``FactorSpec.active_slices`` from explicit ADK entry metadata or agent/node scoping."""
+    raw_slices = entry.get("active_slices")
+    if isinstance(raw_slices, list):
+        cleaned = [str(s).strip() for s in raw_slices if isinstance(s, str) and s.strip()]
+        if cleaned:
+            return list(dict.fromkeys(cleaned))
+    for key in ("agent_name", "author", "node_name", "node"):
+        cand = _clean_agent_name(entry.get(key))
+        if cand and cand.lower() not in _ADK_GLOBAL_SLICE_MARKERS:
+            return [cand]
+    return None
+
+
 class ADKSurfaceAdapter:
     """Zero-SDK :class:`SurfaceAdapter` for ``SurfaceType.ADK_MEMORY_JSON``."""
 
@@ -1852,6 +1871,7 @@ class ADKSurfaceAdapter:
                     if isinstance(t, str) and t.strip():
                         tags.append(t.strip())
 
+            active_slices = _extract_adk_active_slices(entry)
             factors.append(
                 FactorSpec(
                     factor_id=_slugify(f"adk_mem_{label}", used),
@@ -1861,6 +1881,7 @@ class ADKSurfaceAdapter:
                     absent_text="",
                     operation=FactorOperation.PRUNE,
                     target_tags=list(dict.fromkeys(tags)),
+                    active_slices=active_slices,
                     token_estimate=_est_tokens(mem_text),
                 )
             )
@@ -2099,6 +2120,21 @@ class ADKSurfaceAdapter:
                 break
 
         if not replaced:
+            stale_header = f"[ADK Memory Bank: {rel_path}]"
+            for role in ("system", "tool"):
+                for msg in out_messages:
+                    content = msg.get("content")
+                    if (
+                        msg.get("role") == role
+                        and isinstance(content, str)
+                        and stale_header in content
+                    ):
+                        raise AgentHarnessError.from_code(
+                            ErrorCode.SPAN_NOT_FOUND,
+                            f"Stale or drifted ADK memory bank {rel_path!r} already present in {role!r} "
+                            "message without verbatim base match; refusing to append duplicate.",
+                            {"file_path": rel_path, "role": role, "marker": stale_header},
+                        )
             sys_msg = next(
                 (
                     m

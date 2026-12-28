@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any, Dict, Sequence, Tuple
+from typing import Any, Dict, Sequence, Tuple, cast
 
 from ...core.exit_codes import ExitCode
 from .common import _load_campaign_yaml, _log, _resolve_split_path, _run_handler
@@ -72,6 +72,7 @@ def _handle_init(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         model_id=args.model,
         extra_lock_patterns=args.lock_pattern,
         mcp_granularity=args.mcp_granularity,
+        max_heading_level=int(getattr(args, "max_heading_level", 3)),
     )
 
     updates: Dict[str, Any] = {
@@ -93,17 +94,18 @@ def _handle_init(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     merged.update(updates)
     campaign = CampaignSpecV1.model_validate(merged)
 
+    from ...core.fs import atomic_write_text
+
     out_path = Path(args.out)
     if out_path.exists() and out_path.is_dir():
         raise AgentHarnessError.from_code(
             ErrorCode.INVALID_SCHEMA,
             f"Output path '{out_path}' is a directory; expected a file path.",
         )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     yaml_text = yaml.safe_dump(
         campaign.model_dump(mode="json"), sort_keys=False, allow_unicode=True
     )
-    out_path.write_text(yaml_text, encoding="utf-8")
+    atomic_write_text(out_path, yaml_text, encoding="utf-8")
 
     _log(
         f"Wrote {out_path} ({len(campaign.factors)} mutable factor(s), "
@@ -131,10 +133,15 @@ def _handle_init(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
 
 def _handle_plan(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     from ...agent.audit import AgentAudit
+    from ...agent.runner import prompt_cache_scope
+    from ...runner.client import PromptCacheMode
 
     camp_path = Path(args.campaign).resolve()
     repo_root = Path(args.repo).resolve()
     campaign = _load_campaign_yaml(camp_path)
+    prompt_cache = cast(
+        PromptCacheMode, str(getattr(args, "prompt_cache", "off") or "off")
+    )
 
     screen_path = _resolve_split_path(
         args.screen,
@@ -154,13 +161,14 @@ def _handle_plan(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         )
 
     audit = AgentAudit(repo_root=repo_root, campaign=campaign)
-    plan = audit.plan(
-        screen_path,
-        holdout=holdout_path,
-        cache_db=args.cache_db,
-        round_id=args.round_id,
-        max_spend_usd=args.max_spend_usd,
-    )
+    with prompt_cache_scope(prompt_cache):
+        plan = audit.plan(
+            screen_path,
+            holdout=holdout_path,
+            cache_db=args.cache_db,
+            round_id=args.round_id,
+            max_spend_usd=args.max_spend_usd,
+        )
 
     _log(
         f"Planned '{plan.campaign_id}': design={plan.design_plan_id} ({plan.num_arms} arms) x "
@@ -201,6 +209,8 @@ def _handle_plan(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
 
 def _handle_schema(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     from ...agent.business_impact import BusinessImpactReport, PortfolioBusinessImpact
+    from ...agent.distill import DistillConfig, DistillResult
+    from ...agent.epochs import EpochPlan, EpochRecordV1
     from ...agent.models import (
         CampaignSpecV1,
         CheckpointRecordV1,
@@ -215,6 +225,10 @@ def _handle_schema(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         "verdict": VerdictV1,
         "business_impact": BusinessImpactReport,
         "business_portfolio": PortfolioBusinessImpact,
+        "epoch_record": EpochRecordV1,
+        "epoch_plan": EpochPlan,
+        "distill_config": DistillConfig,
+        "distill_result": DistillResult,
     }
     model_cls = model_map[args.model]
     raw_schema: Dict[str, Any] = model_cls.model_json_schema()
@@ -322,6 +336,13 @@ def register_init_plan_subcommands(
         help="MCP tool description slicing granularity: tool, tail, or sentence (default: tail)",
     )
     p_init.add_argument(
+        "--max-heading-level",
+        type=int,
+        choices=(1, 2, 3, 4, 5, 6),
+        default=3,
+        help="Maximum Markdown heading level to split into independent factors (1..6, default: 3)",
+    )
+    p_init.add_argument(
         "--equivalence-margin",
         type=float,
         default=None,
@@ -383,6 +404,13 @@ def register_init_plan_subcommands(
         default=None,
         help="Optional USD spend cap override for pre-flight budget check (defaults to campaign.max_spend_usd)",
     )
+    p_plan.add_argument(
+        "--prompt-cache",
+        type=str,
+        choices=("off", "auto", "anthropic"),
+        default="off",
+        help="Prompt caching mode for cache-aware pre-flight USD bounds: off, auto, or anthropic (default: off)",
+    )
     p_plan.set_defaults(_handler=lambda a: _run_handler(_handle_plan, a))
 
     # agent schema
@@ -400,10 +428,15 @@ def register_init_plan_subcommands(
             "verdict",
             "business_impact",
             "business_portfolio",
+            "epoch_record",
+            "epoch_plan",
+            "distill_config",
+            "distill_result",
         ),
         help=(
             "Agent contract model name to emit JSON Schema for "
-            "(choices: campaign, checkpoint, round_summary, verdict, business_impact, business_portfolio)"
+            "(choices: campaign, checkpoint, round_summary, verdict, business_impact, "
+            "business_portfolio, epoch_record, epoch_plan, distill_config, distill_result)"
         ),
     )
     p_schema.set_defaults(_handler=lambda a: _run_handler(_handle_schema, a))

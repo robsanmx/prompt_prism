@@ -8,6 +8,17 @@ description: >-
   JSONL transcripts, or OTel GenAI spans with --rules into session-stratified splits, run safe
   pruning under locked safety spans, run the offline demo, export 2-arm Promptfoo or skills
   eval bundles, emit contract JSON schemas, or gate PRs offline in CI.
+version: "3.2.1"
+author: Roberto Sanchez
+license: MIT
+compatibility: >-
+  Requires Python >=3.11 and prompt-prism (or uvx prompt-prism) via CLI; offline demo and
+  verify-promotion require no LLM API keys.
+platforms: [macos, linux, windows]
+metadata:
+  hermes:
+    category: software-development
+    tags: [prompt-engineering, agent-skills, context-rot, prompt-pruning, mcp-tools, llm-evals, doe, mlops]
 ---
 
 # PromptPrism Agent Context-Rot Auditor (v3.0.0)
@@ -54,7 +65,7 @@ prism agent init --repo . --artifacts SKILL.md --surface skill_md --model gemini
   --target-tier confirmation-validated --max-spend-usd 50.0 --out /tmp/prism_audit/campaign.yaml
 ```
 
-Inspect `campaign.yaml` and confirm locked `immutable_spans` before proceeding (`--surface {skill_md,instructions_md,mcp_tools,adk_memory_json,langmem_store_json,agentforce_xml}`, `--campaign-id <id>`, repeatable `--lock-pattern <regex>`, `--mcp-granularity {tool,tail,sentence}`, `--equivalence-margin <float>`, `--allow-uncovered-pruning`; `--target-tier`: `contract-verified`, `smoke-no-regression`, `confirmation-validated`, `stability-certified`).
+Inspect `campaign.yaml` and confirm locked `immutable_spans` before proceeding (`--surface {skill_md,instructions_md,mcp_tools,adk_memory_json,langmem_store_json,agentforce_xml}`, `--campaign-id <id>`, repeatable `--lock-pattern <regex>`, `--max-heading-level <1..6>` default `3`, `--mcp-granularity {tool,tail,sentence}`, `--equivalence-margin <float>`, `--allow-uncovered-pruning`; `--target-tier`: `contract-verified`, `smoke-no-regression`, `confirmation-validated`, `stability-certified`).
 
 ### 3. Dry-Run Design & Pre-Flight Cost Gate (`plan`)
 
@@ -74,6 +85,8 @@ prism agent plan \
   --max-spend-usd 50.0
 ```
 
+Optional planning flags: `--screen <path>`, `--holdout <path>`, `--spec <path>`, `--prompt-cache {off,auto,anthropic}` (default `off`; enables Anthropic cache-aware pre-flight USD bounds).
+
 ### 4. Orthogonal Screening (`screen`)
 
 Run WAL-cached Mode-A screening under one cumulative `SpendTracker` budget, 2x incumbent flakiness triage (diagnostic-only), L1/L2 coverage-gated Gaffke attribution (`--sign-flip 2000` default), and the SE-aware 1-arm synthesized-vertex gate:
@@ -91,7 +104,7 @@ prism agent screen \
   --max-workers 4
 ```
 
-Optional screening flags: `--screen <path>`, `--spec <path>`, `--client <module:callable>`, `--mock`, `--n-sign-flip <n>`, `--skip-triage`.
+Optional screening flags: `--screen <path>`, `--spec <path>`, `--client <module:callable>`, `--mock`, `--prompt-cache {off,auto,anthropic}`, `--n-sign-flip <n>`, `--skip-triage`.
 
 Read **only** the `<= 4,096`-byte `RoundSummaryV1` JSON from stdout (also written to `round_summary.json`, `schema_version = "3.0.0"`, unified `PruningVerdict` taxonomy):
 - `KEEP` / `KEEP_TARGETED` — Essential clause on baseline or targeted checkpoints; keep (`level = 1`).
@@ -116,7 +129,7 @@ prism agent confirm \
   --cache-db /tmp/prism_audit/cache.db
 ```
 
-Optional confirmation flags: `--holdout <path>`, `--screen <path>`, `--summary <path>`, `--levels-json '<json>'`, `--client <module:callable>`, `--mock`, `--max-spend-usd <usd>`, `--max-workers <n>`.
+Optional confirmation flags: `--holdout <path>`, `--screen <path>`, `--summary <path>`, `--levels-json '<json>'`, `--client <module:callable>`, `--mock`, `--prompt-cache {off,auto,anthropic}`, `--max-spend-usd <usd>`, `--max-workers <n>`.
 
 Verify `verdict.json` + `candidate.patch` offline (zero LLM calls) before PR review (`--campaign` or sibling `campaign.yaml` is mandatory; missing `campaign.yaml` fails closed with `SPAN_NOT_FOUND`, exit `4`):
 

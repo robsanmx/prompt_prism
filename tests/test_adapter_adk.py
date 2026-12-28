@@ -780,6 +780,13 @@ def test_adk_surface_adapter_auto_slice_splice_payload_and_infer_levels(tmp_path
         if f.verbatim_text == "Inspect schemas before running SQL. Legacy hint."
     )
     assert "adk_agent:sql_agent" in wf_factor.target_tags
+    assert wf_factor.active_slices == ["sql_agent"]
+    bloat_factor = next(
+        f
+        for f in auto_camp.factors
+        if f.verbatim_text == "Always open with a cheerful three-line poem."
+    )
+    assert bloat_factor.active_slices is None
 
     # Build mixed PRUNE + ADD (full-entry after + inline before) + REPLACE campaign
     mixed_camp = CampaignSpecV1(
@@ -941,6 +948,60 @@ def test_adk_surface_adapter_auto_slice_splice_payload_and_infer_levels(tmp_path
     with pytest.raises(AgentHarnessError) as exc_bad:
         adapter.auto_slice("broken.json", "{not valid json")
     assert exc_bad.value.code == ErrorCode.INVALID_SCHEMA
+
+
+def test_adk_build_payload_rejects_drifted_stale_memory_header_and_slice_scoping() -> None:
+    adapter = ADKSurfaceAdapter()
+    base_text = json.dumps(
+        {
+            "memories": [
+                {
+                    "id": "m_scoped",
+                    "active_slices": ["billing_agent", "refund_agent"],
+                    "content": "Verify invoice number before refunds.",
+                },
+                {
+                    "id": "m_global",
+                    "agent_name": "global",
+                    "content": "Format currency as USD.",
+                },
+            ]
+        },
+        indent=2,
+    )
+    factors, _ = adapter.auto_slice("adk_memory.json", base_text)
+    by_text = {f.verbatim_text: f for f in factors}
+    assert by_text["Verify invoice number before refunds."].active_slices == [
+        "billing_agent",
+        "refund_agent",
+    ]
+    assert by_text["Format currency as USD."].active_slices is None
+
+    mod_text = base_text.replace("Format currency as USD.", "Format currency as EUR.")
+    drifted_msgs = [
+        {
+            "role": "system",
+            "content": "[ADK Memory Bank: adk_memory.json]\n- [m_global] DRIFTED CONTENT",
+        },
+        {"role": "user", "content": "Help"},
+    ]
+    with pytest.raises(AgentHarnessError) as exc_stale:
+        adapter.build_payload("adk_memory.json", mod_text, base_text, drifted_msgs, None)
+    assert exc_stale.value.code == ErrorCode.SPAN_NOT_FOUND
+
+    # Also catches drifted copy inside a tool message
+    drifted_tool_msgs = [
+        {
+            "role": "tool",
+            "content": "[ADK Memory Bank: adk_memory.json]\n- [m_global] OLD TOOL MEMORY",
+        },
+        {"role": "user", "content": "Help"},
+    ]
+    with pytest.raises(AgentHarnessError) as exc_tool_stale:
+        adapter.build_payload(
+            "adk_memory.json", mod_text, base_text, drifted_tool_msgs, None
+        )
+    assert exc_tool_stale.value.code == ErrorCode.SPAN_NOT_FOUND
 
 
 # ---------------------------------------------------------------------------

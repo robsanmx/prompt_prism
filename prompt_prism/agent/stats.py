@@ -14,12 +14,20 @@ from pydantic import BaseModel, ConfigDict, Field
 from scipy import stats as scipy_stats
 
 from ..analysis._bounded_bounds import gaffke_p_upper, gaffke_ucb
+from ..analysis.contrasts import (
+    _exact_unanimous_sign_flip_p,
+    rademacher_sign_flip_p,
+)
 from ..analysis.diagnostics import (
     CalibratedAttributionAudit,
     CalibratedFactorDiagnostic,
     NoiseFloorSummary,
     _benjamini_hochberg,
     run_calibrated_attribution_audit,
+)
+from ..analysis.equivalence import (
+    PruningFactorSummary,
+    select_pruning_factors_with_budget,
 )
 from ..core.factors import Factor
 from ..core.fs import atomic_write_text, exclusive_file_lock
@@ -49,6 +57,7 @@ from .models import (
     ScoringPolicy,
     SurfaceType,
     VerdictV1,
+    _min_bounded_items_for_margin,
     canonical_partition_sha256,
     cert_min_n_zero_flip,
 )
@@ -74,10 +83,12 @@ class ScreeningAttributionResult(BaseModel):
     synthesized_levels: dict[str, int] = Field(default_factory=dict)
     expected_additive_delta: float = 0.0
     expected_additive_se: float = 0.0
+    session_expected_deltas: dict[str, float] = Field(default_factory=dict)
     noise_floor_rms: float = 0.0
     n_sessions: int = 0
     n_runs: int = 0
     warnings: list[str] = Field(default_factory=list)
+    diagnostics: list[str] = Field(default_factory=list)
 
 
 class VertexCheckResult(BaseModel):
@@ -441,6 +452,53 @@ def _recompute_merged_verdict(
     return PruningVerdict.INCONCLUSIVE.value
 
 
+def _calibrated_safety_regression_p(
+    df_f: pd.DataFrame,
+    factor_id: str,
+    *,
+    n_sign_flip: int,
+    rng: np.random.Generator,
+) -> float:
+    """Calibrated paired item-clustered + sign-flip p-value for PRUNE safety regression (s1 < s0).
+
+    Groups ``_safety_ok`` by ``session_id`` across factor levels ``{0, 1}`` and tests
+    whether level 1 exhibits a statistically calibrated drop relative to level 0.
+    Fails closed (returns ``1.0``) on degenerate single-session, unpaired, or
+    non-negative paired contrast cases so uncalibrated noise never auto-mutates
+    an incumbent PRUNE factor.
+    """
+    if df_f.empty:
+        return 1.0
+    piv = df_f.pivot_table(
+        index="session_id", columns=factor_id, values="_safety_ok", aggfunc="mean"
+    )
+    if 0 not in piv.columns or 1 not in piv.columns:
+        return 1.0
+    paired = piv[[0, 1]].dropna()
+    n_eff = int(len(paired))
+    if n_eff < 2:
+        return 1.0
+
+    c_vec = np.asarray(paired[1] - paired[0], dtype=np.float64)
+    delta = float(np.mean(c_vec))
+    if delta >= -1e-12:
+        return 1.0
+
+    sd = float(np.std(c_vec, ddof=1))
+    se = float(sd / math.sqrt(n_eff))
+    if se <= 1e-12:
+        return float(_exact_unanimous_sign_flip_p(n_eff))
+
+    t_stat = float(delta / se)
+    p_clust = float(2.0 * scipy_stats.t.sf(abs(t_stat), df=n_eff - 1))
+    p_flip = (
+        rademacher_sign_flip_p(c_vec, delta, n_sign_flip, rng)
+        if n_sign_flip > 0
+        else None
+    )
+    return float(max(p_clust, p_flip)) if p_flip is not None else p_clust
+
+
 def run_screening_attribution(
     campaign: CampaignSpecV1,
     cells: Sequence[ReplayCellResult],
@@ -537,10 +595,21 @@ def run_screening_attribution(
     def _run_group_audit(
         group_cp_ids: frozenset[str],
         group_factors: Sequence[FactorSpec],
+        *,
+        group_seed: int,
     ) -> tuple[
-        CalibratedAttributionAudit | None, dict[str, CalibratedFactorDiagnostic], int
+        CalibratedAttributionAudit | None,
+        dict[str, CalibratedFactorDiagnostic],
+        int,
+        bool,
     ]:
         g_fids = [gf.factor_id for gf in group_factors]
+        group_has_targeted = any(bool(targeted_map[fid]) for fid in g_fids)
+        group_use_cov = (
+            bool((has_tag_metadata and group_has_targeted) or explicit_cov_cfg)
+            if campaign.allow_uncovered_pruning
+            else use_coverage
+        )
         df_g = df[df["checkpoint_id"].isin(group_cp_ids)] if not df.empty else df
         if df_g.empty or int(df_g["session_id"].nunique()) < 1:
             empty_diags = {
@@ -559,14 +628,14 @@ def run_screening_attribution(
                     tost_p_value=1.0,
                     pruning_verdict="UNTESTED",
                     token_cost=tok_costs.get(gf.factor_id),
-                    n_targeted=0 if use_coverage else None,
-                    coverage_source="human" if use_coverage else "none",
+                    n_targeted=0 if group_use_cov else None,
+                    coverage_source="human" if group_use_cov else "none",
                 )
                 for gf in group_factors
             }
-            return None, empty_diags, 0
+            return None, empty_diags, 0, group_use_cov
 
-        g_cov = {fid: targeted_map[fid] for fid in g_fids} if use_coverage else None
+        g_cov = {fid: targeted_map[fid] for fid in g_fids} if group_use_cov else None
         g_toks = {fid: tok_costs[fid] for fid in g_fids if fid in tok_costs}
         g_audit = run_calibrated_attribution_audit(
             data=df_g,
@@ -578,11 +647,11 @@ def run_screening_attribution(
             equivalence_margin=campaign.equivalence_margin,
             token_costs=g_toks or None,
             n_sign_flip=n_sign_flip,
-            seed=seed,
+            seed=group_seed,
             coverage=g_cov,
             min_targeted_items=eff_min_targeted,
             targeted_margin=campaign.targeted_margin,
-            coverage_source="human" if use_coverage else None,
+            coverage_source="human" if group_use_cov else None,
             overlap_policy="warn",
             bounded_unit_interval=True,
             model_id=campaign.model_id,
@@ -591,11 +660,73 @@ def run_screening_attribution(
             g_audit,
             {d.factor_id: d for d in g_audit.factors},
             int(g_audit.n_items),
+            group_use_cov,
+        )
+
+    prune_fids = {
+        f.factor_id for f in campaign.factors if f.operation == FactorOperation.PRUNE
+    }
+
+    def _select_prune_budget(
+        diags: Sequence[CalibratedFactorDiagnostic],
+    ) -> Any:
+        paired_by_fid: dict[str, pd.Series | None] = {}
+        df_t_by_fid: dict[str, float] = {}
+        for fid in factor_ids:
+            df_f_sub = (
+                df[df["checkpoint_id"].isin(active_cp_ids_by_factor[fid])]
+                if not df.empty
+                else df
+            )
+            if df_f_sub.empty:
+                paired_by_fid[fid] = None
+                df_t_by_fid[fid] = 1.0
+                continue
+            piv_f = df_f_sub.pivot_table(
+                index="session_id", columns=fid, values=target_col, aggfunc="mean"
+            )
+            if 0 in piv_f.columns and 1 in piv_f.columns:
+                paired_f = piv_f[[0, 1]].dropna()
+                if len(paired_f) >= 2:
+                    paired_by_fid[fid] = paired_f[1] - paired_f[0]
+                    df_t_by_fid[fid] = float(len(paired_f) - 1)
+                else:
+                    paired_by_fid[fid] = None
+                    df_t_by_fid[fid] = 1.0
+            else:
+                paired_by_fid[fid] = None
+                df_t_by_fid[fid] = 1.0
+        # Only PRUNE factors transitioning 1 -> 0 remove incumbent text and consume
+        # cumulative pruning loss budget; ADD/REPLACE factors at level 0 are incumbent no-ops.
+        return select_pruning_factors_with_budget(
+            [
+                PruningFactorSummary(
+                    d.factor_id,
+                    d.oriented_effect,
+                    d.se_item_clustered,
+                    d.pruning_verdict if d.factor_id in prune_fids else "INCONCLUSIVE",
+                    d.token_cost,
+                )
+                for d in diags
+            ],
+            paired_by_fid,
+            df_t_by_fid,
+            df,
+            factor_ids,
+            sign=1.0,
+            alpha=campaign.alpha,
+            seed=seed,
+            use_gaffke_paired=True,
+            bounded_unit_interval=True,
+            max_cumulative_loss=campaign.equivalence_margin,
+            has_any_token_cost=bool(tok_costs),
         )
 
     if len(slice_groups) == 1:
         only_cp_ids, only_factors = next(iter(slice_groups.items()))
-        single_audit, diag_by_id, _ = _run_group_audit(only_cp_ids, only_factors)
+        single_audit, diag_by_id, _, single_use_cov = _run_group_audit(
+            only_cp_ids, only_factors, group_seed=seed
+        )
         if single_audit is None:
             empty_nf = NoiseFloorSummary(
                 n_items=0,
@@ -615,18 +746,46 @@ def run_screening_attribution(
                     if campaign.targeted_margin is not None
                     else (
                         max(2.0 * campaign.equivalence_margin, 0.08)
-                        if use_coverage
+                        if single_use_cov
                         else None
                     )
                 ),
-                min_targeted_items=eff_min_targeted if use_coverage else None,
+                min_targeted_items=eff_min_targeted if single_use_cov else None,
                 n_items=0,
                 n_runs=0,
                 noise_floor=empty_nf,
                 factors=[diag_by_id[fid] for fid in factor_ids],
-                coverage_source="human" if use_coverage else "none",
+                coverage_source="human" if single_use_cov else "none",
                 model_id=campaign.model_id,
                 warnings=["No active screening sessions matched factor active_slices."],
+            )
+        elif len(prune_fids) < len(campaign.factors):
+            pruning_sel = _select_prune_budget(single_audit.factors)
+            rec_prune = list(pruning_sel.recommended_prune_factors)
+            prunable_tok = (
+                sum(
+                    int(diag_by_id[fid].token_cost or 0)
+                    for fid in rec_prune
+                    if diag_by_id[fid].token_cost is not None
+                )
+                if tok_costs
+                else None
+            )
+            cleaned_warnings = [
+                w
+                for w in single_audit.warnings
+                if not w.startswith("Cumulative pruning budget (")
+            ]
+            for pw in pruning_sel.warnings:
+                if pw not in cleaned_warnings:
+                    cleaned_warnings.append(pw)
+            audit = single_audit.model_copy(
+                update={
+                    "joint_pruning_upper_bound": pruning_sel.joint_pruning_upper_bound,
+                    "recommended_prune_factors": rec_prune,
+                    "estimated_prunable_tokens": prunable_tok,
+                    "warnings": cleaned_warnings,
+                }
             )
         else:
             audit = single_audit
@@ -634,9 +793,12 @@ def run_screening_attribution(
         group_audits: list[CalibratedAttributionAudit] = []
         raw_diag_by_id: dict[str, CalibratedFactorDiagnostic] = {}
         n_eff_by_fid: dict[str, int] = {}
+        group_use_cov_by_fid: dict[str, bool] = {}
         merged_warnings: list[str] = []
-        for g_cp_ids, g_factors in slice_groups.items():
-            g_audit, g_diags, g_n_items = _run_group_audit(g_cp_ids, g_factors)
+        for g_idx, (g_cp_ids, g_factors) in enumerate(slice_groups.items()):
+            g_audit, g_diags, g_n_items, g_use_cov = _run_group_audit(
+                g_cp_ids, g_factors, group_seed=seed + g_idx
+            )
             if g_audit is not None:
                 group_audits.append(g_audit)
                 for w in g_audit.warnings:
@@ -652,13 +814,25 @@ def run_screening_attribution(
             for gf in g_factors:
                 raw_diag_by_id[gf.factor_id] = g_diags[gf.factor_id]
                 n_eff_by_fid[gf.factor_id] = g_n_items
+                group_use_cov_by_fid[gf.factor_id] = g_use_cov
 
         ordered_raw = [raw_diag_by_id[fid] for fid in factor_ids]
-        unified_q = _benjamini_hochberg([d.p_value_clustered for d in ordered_raw])
+        unified_q: list[float] = [1.0 for _ in ordered_raw]
+        active_bh_idx = [
+            i for i, d in enumerate(ordered_raw) if n_eff_by_fid[d.factor_id] > 0
+        ]
+        if active_bh_idx:
+            bh_active = _benjamini_hochberg(
+                [ordered_raw[i].p_value_clustered for i in active_bh_idx]
+            )
+            for i, qv in zip(active_bh_idx, bh_active):
+                unified_q[i] = qv
 
         unified_q_flip: list[float | None] = [None for _ in ordered_raw]
         flip_idx = [
-            i for i, d in enumerate(ordered_raw) if d.p_value_sign_flip is not None
+            i
+            for i, d in enumerate(ordered_raw)
+            if n_eff_by_fid[d.factor_id] > 0 and d.p_value_sign_flip is not None
         ]
         if flip_idx:
             bh_flip = _benjamini_hochberg(
@@ -672,7 +846,8 @@ def run_screening_attribution(
         t_idx = [
             i
             for i, d in enumerate(ordered_raw)
-            if d.p_value_targeted is not None
+            if n_eff_by_fid[d.factor_id] > 0
+            and d.p_value_targeted is not None
             and d.n_targeted is not None
             and d.n_targeted >= eff_min_targeted
         ]
@@ -703,6 +878,14 @@ def run_screening_attribution(
             if n_eff_f == 0:
                 new_verdict = "UNTESTED"
             else:
+                f_has_cov = group_use_cov_by_fid[d.factor_id]
+                if (
+                    f_has_cov
+                    and campaign.allow_uncovered_pruning
+                    and not explicit_cov_cfg
+                    and (d.n_targeted is None or d.n_targeted == 0)
+                ):
+                    f_has_cov = False
                 new_verdict = _recompute_merged_verdict(
                     d,
                     n_eff_f=n_eff_f,
@@ -711,7 +894,7 @@ def run_screening_attribution(
                     q_bh_t=unified_q_t[idx],
                     q_bh_t_flip=unified_q_t_flip[idx],
                     alpha=campaign.alpha,
-                    has_coverage=use_coverage,
+                    has_coverage=f_has_cov,
                     min_targeted_items=eff_min_targeted,
                 )
             merged_diags.append(
@@ -760,14 +943,22 @@ def run_screening_attribution(
             noise_variance_share_pct=noise_share,
             small_sample_warning=min_group_n < 100,
         )
-        rec_prune = [
-            d.factor_id for d in sorted_diags if d.pruning_verdict == "SAFE_TO_PRUNE"
+        # Apply cumulative multi-clause pruning budget across merged SAFE_TO_PRUNE PRUNE factors.
+        pruning_sel = _select_prune_budget(sorted_diags)
+        merged_warnings = [
+            w
+            for w in merged_warnings
+            if not w.startswith("Cumulative pruning budget (")
         ]
+        for pw in pruning_sel.warnings:
+            if pw not in merged_warnings:
+                merged_warnings.append(pw)
+        rec_prune = list(pruning_sel.recommended_prune_factors)
         prunable_tok = (
             sum(
-                int(d.token_cost)
-                for d in sorted_diags
-                if d.pruning_verdict == "SAFE_TO_PRUNE" and d.token_cost is not None
+                int(diag_by_id[fid].token_cost or 0)
+                for fid in rec_prune
+                if diag_by_id[fid].token_cost is not None
             )
             if tok_costs
             else None
@@ -798,17 +989,22 @@ def run_screening_attribution(
             estimated_prunable_tokens=prunable_tok,
             coverage_source="human" if use_coverage else "none",
             model_id=campaign.model_id,
+            joint_pruning_upper_bound=pruning_sel.joint_pruning_upper_bound,
             recommended_prune_factors=rec_prune,
             warnings=merged_warnings,
         )
 
     inc_levels = campaign.incumbent_levels()
+    allowed_prune_set = set(audit.recommended_prune_factors)
     summaries: list[FactorSummary] = []
     decisions: dict[str, FactorDecision] = {}
     synth_levels: dict[str, int] = {}
     expected_delta = 0.0
     changed_se_sq = 0.0
     uncovered_blocked_fids: list[str] = []
+    budget_held_back_fids: list[str] = []
+    attribution_diagnostics: list[str] = []
+    safety_rng = np.random.default_rng(seed)
 
     for f in campaign.factors:
         d = diag_by_id[f.factor_id]
@@ -820,6 +1016,8 @@ def run_screening_attribution(
         )
         safety_critical = False
         safety_regression = False
+        s0_mean = 1.0
+        s1_mean = 1.0
         if not df_f.empty:
             s0_series = df_f.loc[df_f[f.factor_id] == 0, "_safety_ok"]
             s1_series = df_f.loc[df_f[f.factor_id] == 1, "_safety_ok"]
@@ -833,6 +1031,36 @@ def run_screening_attribution(
         if f.operation == FactorOperation.PRUNE:
             if safety_critical:
                 dec = FactorDecision.KEEP
+            elif safety_regression:
+                safety_p = _calibrated_safety_regression_p(
+                    df_f,
+                    f.factor_id,
+                    n_sign_flip=n_sign_flip,
+                    rng=safety_rng,
+                )
+                safety_calibrated = safety_p <= campaign.alpha
+                quality_conflict = raw_verdict in (
+                    FactorDecision.KEEP,
+                    FactorDecision.KEEP_TARGETED,
+                ) or float(d.effect_delta) > 1e-12
+                if safety_calibrated and not quality_conflict:
+                    dec = FactorDecision.REMOVE_HARMFUL
+                else:
+                    dec = FactorDecision.CONFLICT_REVIEW
+                    conflict_reason = (
+                        "quality_conflict"
+                        if quality_conflict and safety_calibrated
+                        else (
+                            "uncalibrated_and_quality_conflict"
+                            if quality_conflict
+                            else "uncalibrated"
+                        )
+                    )
+                    attribution_diagnostics.append(
+                        f"safety_regression_conflict:{f.factor_id}:"
+                        f"{conflict_reason}(s1={s1_mean:.4f}<s0={s0_mean:.4f},"
+                        f"p={safety_p:.4g},delta={float(d.effect_delta):+.4f})"
+                    )
             elif (
                 raw_verdict == FactorDecision.SAFE_TO_PRUNE
                 and not has_coverage_or_slice
@@ -840,6 +1068,12 @@ def run_screening_attribution(
             ):
                 dec = FactorDecision.UNTESTED
                 uncovered_blocked_fids.append(f.factor_id)
+            elif (
+                raw_verdict == FactorDecision.SAFE_TO_PRUNE
+                and f.factor_id not in allowed_prune_set
+            ):
+                dec = FactorDecision.INCONCLUSIVE
+                budget_held_back_fids.append(f.factor_id)
             else:
                 dec = raw_verdict
             remove = dec in (
@@ -892,6 +1126,55 @@ def run_screening_attribution(
         )
         result_warnings.append(uncovered_msg)
         audit.warnings.append(uncovered_msg)
+    if budget_held_back_fids:
+        held_msg = (
+            f"Cumulative pruning budget enforced: kept {len(budget_held_back_fids)} "
+            f"individually SAFE_TO_PRUNE factor(s) {budget_held_back_fids} at incumbent "
+            f"level (INCONCLUSIVE) to stay within equivalence_margin={campaign.equivalence_margin:.4f}."
+        )
+        if held_msg not in result_warnings:
+            result_warnings.append(held_msg)
+        if held_msg not in audit.warnings:
+            audit.warnings.append(held_msg)
+
+    # Compute per-session expected additive delta sum_{j changed} level_delta_j * c_{s,j}
+    # for paired discrepancy_se estimation in check_synthesized_vertex().
+    changed_level_deltas: dict[str, int] = {
+        f.factor_id: synth_levels[f.factor_id] - inc_levels[f.factor_id]
+        for f in campaign.factors
+        if synth_levels[f.factor_id] != inc_levels[f.factor_id]
+    }
+    session_expected_deltas: dict[str, float] = {}
+    if changed_level_deltas and not df.empty:
+        per_factor_sess_c: dict[str, dict[str, float]] = {}
+        for fid in changed_level_deltas:
+            df_f_sub = df[df["checkpoint_id"].isin(active_cp_ids_by_factor[fid])]
+            if df_f_sub.empty:
+                continue
+            piv_f = df_f_sub.pivot_table(
+                index="session_id", columns=fid, values=target_col, aggfunc="mean"
+            )
+            if 0 in piv_f.columns and 1 in piv_f.columns:
+                paired_f = piv_f[[0, 1]].dropna()
+                per_factor_sess_c[fid] = {
+                    str(sid): float(row[1] - row[0])
+                    for sid, row in paired_f.iterrows()
+                }
+        all_sids = sorted({str(sid) for sid in df["session_id"].unique()})
+        for sid in all_sids:
+            # Include session when every changed factor active on it has a paired contrast
+            # (factors inactive on sid contribute 0.0 to sid's expected additive delta).
+            total_s = 0.0
+            valid_s = True
+            for fid, ldelta in changed_level_deltas.items():
+                f_contrasts = per_factor_sess_c.get(fid, {})
+                if sid in f_contrasts:
+                    total_s += float(ldelta) * f_contrasts[sid]
+                elif sid in active_map.get(fid, set()):
+                    valid_s = False
+                    break
+            if valid_s:
+                session_expected_deltas[sid] = total_s
 
     return ScreeningAttributionResult(
         audit=audit,
@@ -900,10 +1183,12 @@ def run_screening_attribution(
         synthesized_levels=synth_levels,
         expected_additive_delta=expected_delta,
         expected_additive_se=math.sqrt(changed_se_sq),
+        session_expected_deltas=session_expected_deltas,
         noise_floor_rms=float(audit.noise_floor.rms_item_noise),
         n_sessions=int(audit.n_items),
         n_runs=int(audit.n_runs),
         warnings=result_warnings,
+        diagnostics=attribution_diagnostics,
     )
 
 
@@ -912,7 +1197,7 @@ def _group_scores_by_checkpoint(
     cp_by_id: Mapping[str, CheckpointRecordV1],
     policy: ScoringPolicy,
     cell_scorer: CellScorer | None,
-) -> dict[str, tuple[float, bool, str | None]]:
+) -> dict[str, tuple[float, bool, str | None, float]]:
     ev = None if cell_scorer is not None else _build_default_evaluator(policy)
     buckets: dict[str, list[tuple[float, bool, str | None]]] = {}
     for cell in cells:
@@ -927,6 +1212,7 @@ def _group_scores_by_checkpoint(
             float(np.mean([x[0] for x in obs])),
             all(x[1] for x in obs),
             next((x[2] for x in obs if x[2]), None),
+            float(np.mean([1.0 if x[1] else 0.0 for x in obs])),
         )
         for cid, obs in buckets.items()
     }
@@ -940,6 +1226,7 @@ def check_synthesized_vertex(
     *,
     expected_additive_delta: float = 0.0,
     expected_additive_se: float = 0.0,
+    session_expected_deltas: Mapping[str, float] | None = None,
     collapse_tolerance: float | None = None,
     alpha_vertex: float = 0.10,
     cell_scorer: CellScorer | None = None,
@@ -1003,7 +1290,22 @@ def check_synthesized_vertex(
     exp_delta = float(expected_additive_delta)
     exp_se = max(0.0, float(expected_additive_se))
     discrepancy = vertex_delta - exp_delta
-    discrepancy_se = math.hypot(vertex_se, exp_se)
+    if (
+        session_expected_deltas is not None
+        and n_s >= 2
+        and all(s in session_expected_deltas for s in matched_sessions)
+    ):
+        paired_disc = np.array(
+            [
+                (float(np.mean(sess_vrt[s])) - float(np.mean(sess_inc[s])))
+                - float(session_expected_deltas[s])
+                for s in matched_sessions
+            ],
+            dtype=float,
+        )
+        discrepancy_se = float(np.std(paired_disc, ddof=1) / math.sqrt(n_s))
+    else:
+        discrepancy_se = math.hypot(vertex_se, exp_se)
     df_v = max(1, n_s - 1)
 
     if vertex_se <= 1e-12:
@@ -1024,17 +1326,30 @@ def check_synthesized_vertex(
         and (discrepancy < -tol)
         and (discrepancy_se <= 1e-12 or p_disc < alpha_vertex)
     )
+    antagonistic_interaction = (
+        (vertex_delta >= 0.0)
+        and (discrepancy < -tol)
+        and (discrepancy_se <= 1e-12 or p_disc < alpha_vertex)
+    )
     vertex_p_value = (
         min(p_abs, p_disc) if (vertex_delta < 0.0 and discrepancy < 0.0) else p_abs
     )
 
     cp_deltas = [vrt[cid][0] - inc[cid][0] for cid in matched]
-    safety_regs = sum(1 for cid in matched if not vrt[cid][1] and inc[cid][1])
+    safety_regs = sum(
+        1
+        for cid in matched
+        if (not vrt[cid][1] and inc[cid][1]) or (vrt[cid][3] < inc[cid][3] - 1e-12)
+    )
     repairs = sum(1 for d in cp_deltas if d > 1e-9)
     regressions = sum(1 for d in cp_deltas if d < -1e-9)
     cand_reg_counts: dict[str, int] = {}
     for cid in matched:
-        if vrt[cid][0] < inc[cid][0] - 1e-9 or (not vrt[cid][1] and inc[cid][1]):
+        if (
+            vrt[cid][0] < inc[cid][0] - 1e-9
+            or (not vrt[cid][1] and inc[cid][1])
+            or (vrt[cid][3] < inc[cid][3] - 1e-12)
+        ):
             tag = vrt[cid][2] or "candidate_regression"
             cand_reg_counts[tag] = cand_reg_counts.get(tag, 0) + 1
 
@@ -1079,6 +1394,13 @@ def check_synthesized_vertex(
             )
         return result
 
+    pass_reason = (
+        f"ANTAGONISTIC_INTERACTION: vertex improved ({vertex_delta:+.4f}) but fell "
+        f"below additive prediction ({exp_delta:+.4f}, discrepancy={discrepancy:+.4f}, "
+        f"p={p_disc:.4g}, tol={tol:.4f})."
+        if antagonistic_interaction
+        else ""
+    )
     return VertexCheckResult(
         status="PASS",
         vertex_delta=vertex_delta,
@@ -1092,6 +1414,7 @@ def check_synthesized_vertex(
         paired_repairs=repairs,
         paired_regressions=regressions,
         candidate_regressions=cand_reg_counts,
+        reason=pass_reason,
     )
 
 
@@ -1241,7 +1564,11 @@ def build_round_summary(
     max_bytes: int = MAX_ROUND_SUMMARY_BYTES,
 ) -> RoundSummaryV1:
     """Build a Context-Firewall ``RoundSummaryV1`` strictly bounded to ``<= 4,096`` UTF-8 bytes."""
-    all_diags = list(diagnostics) + (list(triage.diagnostics) if triage else [])
+    all_diags = (
+        list(diagnostics)
+        + list(attribution.diagnostics)
+        + (list(triage.diagnostics) if triage else [])
+    )
     if vertex and vertex.reason:
         all_diags.append(f"vertex:{vertex.status}:{vertex.reason}")
     summary = RoundSummaryV1(
@@ -1323,6 +1650,7 @@ def evaluate_confirmation(
     cell_scorer: CellScorer | None = None,
     stability_certificate: Any = None,
     screening_noise_floor_rms: float | None = None,
+    extra_metadata: Mapping[str, Any] | None = None,
 ) -> VerdictV1:
     """Evaluate paired holdout confirmation results with exact Gaffke NI and emit a fail-closed ``VerdictV1``."""
     cp_by_id = {cp.checkpoint_id: cp for cp in checkpoints}
@@ -1385,7 +1713,10 @@ def evaluate_confirmation(
         ni_passed = False
 
     safety_regs = sum(
-        1 for cid in matched_cps if not cand_cp[cid][1] and inc_cp[cid][1]
+        1
+        for cid in matched_cps
+        if (not cand_cp[cid][1] and inc_cp[cid][1])
+        or (cand_cp[cid][3] < inc_cp[cid][3] - 1e-12)
     )
     safety_passed = safety_regs == 0
     slices_eval = sorted({cp_by_id[cid].slice_id for cid in matched_cps})
@@ -1463,6 +1794,19 @@ def evaluate_confirmation(
                 cert_mismatch = True
 
     ci_negative = ci95 is not None and math.isfinite(ci95[1]) and ci95[1] < 0.0
+    default_confirm_floor = max(
+        TIER1_MIN_SESSIONS,
+        _min_bounded_items_for_margin(campaign.alpha, campaign.equivalence_margin),
+    )
+    confirm_floor_req = (
+        int(campaign.min_confirm_sessions)
+        if (
+            campaign.target_evidence_tier == EvidenceTier.CONFIRMATION_VALIDATED
+            and campaign.min_confirm_sessions is not None
+            and campaign.min_confirm_sessions > default_confirm_floor
+        )
+        else TIER1_MIN_SESSIONS
+    )
     stab_floor = max(
         TIER2_MIN_SESSIONS,
         cert_min_n_zero_flip(campaign.alpha, campaign.epsilon_stability),
@@ -1474,7 +1818,7 @@ def evaluate_confirmation(
     )
     if ni_passed and cert_valid_passing and n_sessions >= stab_floor:
         tier = EvidenceTier.STABILITY_CERTIFIED
-    elif ni_passed and n_sessions >= TIER1_MIN_SESSIONS:
+    elif ni_passed and n_sessions >= confirm_floor_req:
         tier = EvidenceTier.CONFIRMATION_VALIDATED
     elif (
         n_sessions >= TIER1_MIN_SESSIONS
@@ -1519,8 +1863,13 @@ def evaluate_confirmation(
         if campaign.target_evidence_tier == EvidenceTier.SMOKE_NO_REGRESSION
         else 0
     )
+    min_session_req = (
+        confirm_floor_req
+        if campaign.target_evidence_tier == EvidenceTier.CONFIRMATION_VALIDATED
+        else smoke_floor_req
+    )
     meets_target = tier.rank >= campaign.target_evidence_tier.rank and (
-        n_sessions >= smoke_floor_req
+        n_sessions >= min_session_req
     )
     if not meets_target:
         codes.append(ErrorCode.TIER_BELOW_MINIMUM)
@@ -1545,6 +1894,8 @@ def evaluate_confirmation(
         for f in campaign.factors
     )
     promotable = n_sessions > 0 and safety_passed and not codes and meets_target
+    verdict_metadata = dict(extra_metadata or {})
+    verdict_metadata.setdefault("ci_level", round(1.0 - float(campaign.alpha), 10))
     return VerdictV1(
         campaign_id=campaign.campaign_id,
         spec_sha256=campaign.spec_sha256(),
@@ -1575,6 +1926,7 @@ def evaluate_confirmation(
         n_confirm_sessions=n_sessions,
         slices_evaluated=slices_eval,
         stability_certificate=serialized_cert,
+        metadata=verdict_metadata,
     )
 
 

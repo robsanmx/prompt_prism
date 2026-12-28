@@ -76,15 +76,15 @@ def _clone_checkpoints_with_prefix(
 def _make_non_warehouse_checkpoints(
     prefix: str, count: int, *, slice_id: str = "default"
 ) -> list[CheckpointRecordV1]:
-    """Deterministic checkpoints that pass ClauseAwareMockClient cleanly (plain-text no-tool baseline)."""
+    """Deterministic checkpoints for non-warehouse adapters; includes a small failing slice for non-blind distill."""
     return [
         CheckpointRecordV1(
             checkpoint_id=f"{prefix}_cp_{i:03d}",
             session_id=f"{prefix}_sess_{i:03d}",
             slice_id=slice_id,
             messages=[{"role": "user", "content": f"Explain metric definition #{i}"}],
-            expected_tools=[],
-            allowed_tools=[],
+            expected_tools=["lookup_metric"] if i % 10 == 0 else [],
+            allowed_tools=["lookup_metric"] if i % 10 == 0 else [],
             forbidden_tools=["delete_database"],
             should_trigger_skill=False,
         )
@@ -496,13 +496,105 @@ def test_consolidate_non_promotable_records_false_and_skips_verify(tmp_path: Pat
         equivalence_margin=0.10,
         allow_uncovered_pruning=True,
     )
-    # Only 10 sessions -> 5 holdout sessions (< TIER1_MIN_SESSIONS), so not promotable at CONFIRMATION_VALIDATED
-    small_batch = load_checkpoints_jsonl(repo / "screen.jsonl")[:10]
+    # 20 sessions -> 10 screen (prunes harmful clause) & 10 holdout (< TIER1_MIN_SESSIONS), so not promotable
+    small_batch = load_checkpoints_jsonl(repo / "screen.jsonl")[:20]
     ledger = tmp_path / "small_ledger.json"
     res = audit.consolidate(
         small_batch,
         epoch_ledger_path=ledger,
         out_dir=tmp_path / "small_out",
+        distill=False,
+        min_holdout_sessions=2,
+        mock=True,
+        n_sign_flip=100,
+        max_workers=1,
+    )
+    assert res.promotable is False
+    assert ErrorCode.NO_OP_PATCH not in res.verdict.failure_codes
+    assert ErrorCode.TIER_BELOW_MINIMUM in res.verdict.failure_codes
+    assert res.verified is False
+    assert res.verification is None
+    assert res.epoch_record.promoted is False
+    assert res.epoch_record.verdict_sha256 == res.verdict.verdict_sha256()
+    assert res.verdict.evidence_tier == EvidenceTier.CONTRACT_VERIFIED
+    assert len(EpochHoldoutManager(ledger).load_epochs()) == 1
+    assert _git_is_clean(repo)
+
+
+# ---------------------------------------------------------------------------
+# 7. WP-1 / WP-2 Consolidation Atomicity, No-Op Short-Circuit & Ledger Sync
+# ---------------------------------------------------------------------------
+
+
+def test_consolidate_crash_in_screen_or_stale_ref_preserves_epoch_ledger_and_sessions(
+    tmp_path: Path,
+):
+    repo = scaffold_demo_workspace(tmp_path / "crash_repo")
+    audit = AgentAudit.from_artifacts(
+        repo,
+        ["SKILL.md"],
+        equivalence_margin=0.10,
+        allow_uncovered_pruning=True,
+    )
+    batch = [
+        *load_checkpoints_jsonl(repo / "screen.jsonl"),
+        *load_checkpoints_jsonl(repo / "holdout.jsonl"),
+    ]
+    ledger = tmp_path / "crash_epochs.json"
+
+    # Simulated failure mid-epoch (invalid base_ref fails in screen/distill after prepare_epoch)
+    with pytest.raises(AgentHarnessError):
+        audit.consolidate(
+            batch,
+            epoch_ledger_path=ledger,
+            out_dir=tmp_path / "failed_out",
+            base_ref="refs/heads/definitely-nonexistent-branch",
+            distill=False,
+            min_holdout_sessions=25,
+            mock=True,
+            n_sign_flip=50,
+            max_workers=1,
+        )
+
+    mgr = EpochHoldoutManager(ledger)
+    assert mgr.load_epochs() == []
+    assert mgr.seen_session_ids() == set()
+
+    # Re-running the EXACT same batch after recovery succeeds as epoch_0001 with zero filtered sessions
+    res = audit.consolidate(
+        batch,
+        epoch_ledger_path=ledger,
+        out_dir=tmp_path / "recovered_out",
+        base_ref="HEAD",
+        distill=False,
+        min_holdout_sessions=25,
+        mock=True,
+        n_sign_flip=50,
+        max_workers=1,
+    )
+    assert res.epoch_record.epoch_index == 1
+    assert res.epoch_plan.new_session_count == len({cp.session_id for cp in batch})
+    assert res.epoch_plan.warnings == []
+    assert res.promotable is True
+    assert len(mgr.load_epochs()) == 1
+
+
+def test_consolidate_noop_patch_skips_holdout_and_does_not_promote(tmp_path: Path):
+    repo = scaffold_demo_workspace(tmp_path / "noop_repo")
+    audit = AgentAudit.from_artifacts(
+        repo,
+        ["SKILL.md"],
+        equivalence_margin=0.10,
+        allow_uncovered_pruning=True,
+    )
+    tiny_batch = load_checkpoints_jsonl(repo / "screen.jsonl")[:8]
+    ledger = tmp_path / "noop_epochs.json"
+    out_dir = tmp_path / "noop_out"
+
+    res = audit.consolidate(
+        tiny_batch,
+        epoch_ledger_path=ledger,
+        out_dir=out_dir,
         distill=False,
         min_holdout_sessions=2,
         mock=True,
@@ -512,7 +604,270 @@ def test_consolidate_non_promotable_records_false_and_skips_verify(tmp_path: Pat
     assert res.promotable is False
     assert res.verified is False
     assert res.verification is None
-    assert res.epoch_record.promoted is False
-    assert res.epoch_record.verdict_sha256 == res.verdict.verdict_sha256()
-    assert res.verdict.evidence_tier == EvidenceTier.CONTRACT_VERIFIED
-    assert _git_is_clean(repo)
+    assert res.verdict.failure_codes == [ErrorCode.NO_OP_PATCH]
+    assert res.verdict.holdout_lease is None
+    assert res.verdict.n_confirm_sessions == 0
+    assert res.verdict.metadata.get("noop_patch") is True
+    assert res.verdict.metadata.get("epoch_id") == "epoch_0001"
+    # No-op patch must NOT commit to the epoch ledger or burn holdout/seen sessions
+    mgr = EpochHoldoutManager(ledger)
+    assert mgr.load_epochs() == []
+    assert mgr.seen_session_ids() == set()
+
+    # Explicit confirm() fails closed with NO_OP_PATCH unless allow_noop_patch=True
+    with pytest.raises(AgentHarnessError) as exc_noop:
+        audit.confirm(
+            repo / "holdout.jsonl",
+            patch="",
+            out_dir=tmp_path / "confirm_noop",
+            mock=True,
+            max_workers=1,
+        )
+    assert exc_noop.value.code == ErrorCode.NO_OP_PATCH
+
+
+def test_consolidate_empty_screen_on_reuse_fails_closed(tmp_path: Path):
+    repo = scaffold_demo_workspace(tmp_path / "empty_screen_repo")
+    audit = AgentAudit.from_artifacts(
+        repo,
+        ["SKILL.md"],
+        equivalence_margin=0.10,
+        allow_uncovered_pruning=True,
+    )
+    batch = [
+        *load_checkpoints_jsonl(repo / "screen.jsonl"),
+        *load_checkpoints_jsonl(repo / "holdout.jsonl"),
+    ]
+    ledger = tmp_path / "empty_screen_epochs.json"
+
+    res1 = audit.consolidate(
+        batch,
+        epoch_ledger_path=ledger,
+        out_dir=tmp_path / "ep1",
+        distill=False,
+        min_holdout_sessions=25,
+        alpha_policy=AlphaSpendingPolicy.BONFERRONI,
+        max_reuse_budget=2,
+        mock=True,
+        n_sign_flip=200,
+        max_workers=1,
+    )
+    assert res1.promotable is True
+
+    # Epoch 2 with 0 incoming checkpoints and NO retired holdout bank has 0 screen checkpoints -> fail closed!
+    with pytest.raises(AgentHarnessError) as exc_empty:
+        audit.consolidate(
+            [],
+            epoch_ledger_path=ledger,
+            out_dir=tmp_path / "ep2_empty",
+            distill=False,
+            min_holdout_sessions=25,
+            alpha_policy=AlphaSpendingPolicy.BONFERRONI,
+            max_reuse_budget=2,
+            mock=True,
+            n_sign_flip=200,
+            max_workers=1,
+        )
+    assert exc_empty.value.code == ErrorCode.INSUFFICIENT_EVIDENCE
+    # Must NOT have burned reuse slot 2/2
+    assert len(EpochHoldoutManager(ledger).load_epochs()) == 1
+
+
+def test_consolidate_shared_holdout_lease_slot_sync_and_metadata_in_verdict_sha(
+    tmp_path: Path,
+):
+    from prompt_prism.agent.models import VerdictV1
+
+    repo = scaffold_demo_workspace(tmp_path / "lease_sync_repo")
+    base_cps = [
+        *load_checkpoints_jsonl(repo / "screen.jsonl"),
+        *load_checkpoints_jsonl(repo / "holdout.jsonl"),
+    ]
+    batch_e1 = _clone_checkpoints_with_prefix(base_cps, "ls1")
+    batch_e2 = _clone_checkpoints_with_prefix(base_cps, "ls2")
+    audit = AgentAudit.from_artifacts(
+        repo,
+        ["SKILL.md"],
+        equivalence_margin=0.10,
+        allow_uncovered_pruning=True,
+    )
+    ledger = tmp_path / "lease_sync_epochs.json"
+
+    audit.consolidate(
+        batch_e1,
+        epoch_ledger_path=ledger,
+        out_dir=tmp_path / "ls_e1",
+        distill=False,
+        min_holdout_sessions=25,
+        mock=True,
+        n_sign_flip=50,
+        max_workers=1,
+    )
+    res2 = audit.consolidate(
+        batch_e2,
+        epoch_ledger_path=ledger,
+        out_dir=tmp_path / "ls_e2",
+        distill=False,
+        min_holdout_sessions=25,
+        alpha_policy=AlphaSpendingPolicy.BONFERRONI,
+        max_reuse_budget=2,
+        mock=True,
+        n_sign_flip=200,
+        max_workers=1,
+    )
+    res3 = audit.consolidate(
+        [],
+        epoch_ledger_path=ledger,
+        out_dir=tmp_path / "ls_e3",
+        distill=False,
+        min_holdout_sessions=25,
+        alpha_policy=AlphaSpendingPolicy.BONFERRONI,
+        max_reuse_budget=2,
+        mock=True,
+        n_sign_flip=200,
+        max_workers=1,
+    )
+
+    # Shared lease ledger must track both reads on the reused holdout partition
+    assert res2.verdict.holdout_lease is not None
+    assert res3.verdict.holdout_lease is not None
+    assert res2.verdict.holdout_lease.slot_index == 1
+    assert res3.verdict.holdout_lease.slot_index == 2
+    assert (tmp_path / "lease_sync_epochs_holdout_leases.json").is_file()
+
+    # epoch_id, reuse_slot_index, truncated_cells must be stamped BEFORE verdict_sha256 & verdict.json write
+    disk_verdict = VerdictV1.model_validate_json(
+        (tmp_path / "ls_e3" / "verdict.json").read_text(encoding="utf-8")
+    )
+    assert disk_verdict.metadata["epoch_id"] == "epoch_0003"
+    assert disk_verdict.metadata["reuse_slot_index"] == 1
+    assert disk_verdict.metadata["truncated_cells"] == 0
+    assert disk_verdict.verdict_sha256() == res3.verdict.verdict_sha256()
+    assert disk_verdict.verdict_sha256() == res3.epoch_record.verdict_sha256
+
+
+def test_consolidate_passes_incumbent_cells_to_distill_without_double_billing(
+    tmp_path: Path,
+):
+    from prompt_prism.agent.mock import ClauseAwareMockClient
+    from prompt_prism.core.llm import CallableLLM, LLMResponse
+
+    repo = scaffold_demo_workspace(tmp_path / "nobill_repo")
+    audit = AgentAudit.from_artifacts(
+        repo,
+        ["SKILL.md"],
+        equivalence_margin=0.10,
+        allow_uncovered_pruning=True,
+    )
+    batch = [
+        *load_checkpoints_jsonl(repo / "screen.jsonl"),
+        *load_checkpoints_jsonl(repo / "holdout.jsonl"),
+    ]
+
+    inner = ClauseAwareMockClient()
+    call_count = {"n": 0}
+
+    class _CountingMockClient:
+        def generate(self, prompt: str, **kwargs):
+            call_count["n"] += 1
+            return inner.generate(prompt, **kwargs)
+
+    distill_stub = CallableLLM(
+        lambda _p, **_kw: LLMResponse(
+            content=json.dumps(
+                {
+                    "proposals": [
+                        {
+                            "surface_type": "skill_md",
+                            "operation": "add",
+                            "file_path": "SKILL.md",
+                            "verbatim_text": "\n## Distilled Check\nVerify table columns before querying.\n",
+                            "absent_text": "",
+                            "anchor_text": "# Warehouse Query Skill\n",
+                            "anchor_position": "after",
+                        }
+                    ]
+                }
+            ),
+            token_usage={"prompt_tokens": 50, "completion_tokens": 30},
+        )
+    )
+
+    # Pre-distill incumbent baseline MUST be reused by screen() (zero extra triage calls).
+    res = audit.consolidate(
+        batch,
+        epoch_ledger_path=tmp_path / "nobill_epochs.json",
+        out_dir=tmp_path / "nobill_out",
+        distill=True,
+        distill_config=DistillConfig(max_proposals=1),
+        min_holdout_sessions=25,
+        client=_CountingMockClient(),
+        distill_client=distill_stub,
+        mock=False,
+        n_sign_flip=50,
+        max_workers=1,
+        seed=42,
+    )
+    assert res.distill is not None
+    assert res.distill.accepted_count >= 1
+    # Verify distillation was non-blind (found real failing sessions from precomputed incumbent cells)
+    assert len(res.distill.distill_result.failure_clusters) >= 1
+    assert any(
+        c.failure_count > 0 for c in res.distill.distill_result.failure_clusters
+    )
+    n_screen = len(res.epoch_plan.screen_checkpoints)
+    n_holdout = len(res.epoch_plan.holdout_checkpoints)
+    # Expected LLM calls: 2*n_screen (triage ONCE, not twice!) + screening DoE arms*n_screen + confirm(2*repeats*n_holdout)
+    # With 5 factors -> PB-8 or 2^(5-1)=16 arms; triage is 2*n_screen (NOT 4*n_screen).
+    triage_plus_screen_max = (2 + 16 + 1) * n_screen + 4 * n_holdout
+    assert call_count["n"] <= triage_plus_screen_max
+
+
+def test_consolidate_shares_single_spend_tracker_across_phases(tmp_path: Path):
+    from prompt_prism.agent.runner import SpendTracker
+
+    repo = scaffold_demo_workspace(tmp_path / "spend_repo")
+    audit = AgentAudit.from_artifacts(
+        repo,
+        ["SKILL.md"],
+        equivalence_margin=0.10,
+        allow_uncovered_pruning=True,
+    )
+    batch = [
+        *load_checkpoints_jsonl(repo / "screen.jsonl"),
+        *load_checkpoints_jsonl(repo / "holdout.jsonl"),
+    ]
+    # Measure full cost first with a generous tracker
+    probe_tracker = SpendTracker(budget_usd=100.0)
+    res_full = audit.consolidate(
+        batch,
+        epoch_ledger_path=tmp_path / "probe_epochs.json",
+        out_dir=tmp_path / "probe_out",
+        distill=False,
+        min_holdout_sessions=25,
+        mock=True,
+        n_sign_flip=50,
+        max_workers=1,
+        spend_tracker=probe_tracker,
+    )
+    assert res_full.promotable is True
+    assert probe_tracker.spent_usd > 0.0
+
+    # Set budget to half of full consolidate cost: passes screen partially / fails combined budget!
+    tight_ledger = tmp_path / "tight_epochs.json"
+    tight_tracker = SpendTracker(budget_usd=probe_tracker.spent_usd * 0.5)
+    with pytest.raises(AgentHarnessError) as exc_cost:
+        audit.consolidate(
+            batch,
+            epoch_ledger_path=tight_ledger,
+            out_dir=tmp_path / "tight_out",
+            distill=False,
+            min_holdout_sessions=25,
+            mock=True,
+            n_sign_flip=50,
+            max_workers=1,
+            spend_tracker=tight_tracker,
+        )
+    assert exc_cost.value.code == ErrorCode.COST_LIMIT_EXCEEDED
+    # Budget abort must not leave a burnt epoch in the ledger
+    assert EpochHoldoutManager(tight_ledger).load_epochs() == []

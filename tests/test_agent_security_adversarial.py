@@ -165,6 +165,9 @@ def _build_signed_promotion_bundle(
         selected_levels=levels,
         quality_delta=0.25,
         quality_ci95=(0.10, 0.40),
+        noninferiority_p_value=0.001,
+        noninferiority_lower_bound=0.05,
+        noninferiority_passed=True,
         noise_floor_rms=0.01,
         token_delta=-40,
         n_confirm_sessions=n_confirm_sessions,
@@ -1218,3 +1221,406 @@ def test_export_skills_eval_edge_cases_empty_patch_overwrite_and_symlink_dir(
         export_skills_eval(repo, "", [cp], tmp_path / "e4")
     assert exc_dir.value.code == ErrorCode.IMPORT_ERROR
     assert "external symlink directory" in exc_dir.value.message.lower()
+
+
+# ---------------------------------------------------------------------------
+# 10. WP-4: Post-apply surface schema validation, lease binding & ledger lineage
+# ---------------------------------------------------------------------------
+
+
+def _commit_custom_repo(repo: Path, files: Dict[str, str]) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    for rel, content in files.items():
+        dest = repo / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "test@example.com"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "commit.gpgsign", "false"], check=True
+    )
+    subprocess.run(["git", "-C", str(repo), "add", *sorted(files.keys())], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "--no-verify", "-m", "baseline"],
+        check=True,
+    )
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _make_forged_verdict(
+    camp: CampaignSpecV1,
+    base_sha: str,
+    base_files: Dict[str, str],
+    mod_files: Dict[str, str],
+    patch_bytes: bytes,
+    *,
+    lease: HoldoutLease | None = None,
+) -> VerdictV1:
+    cand_sha = canonical_bundle_sha256(mod_files)
+    if lease is None:
+        lease = HoldoutLease(
+            lease_id="lease_wp4_01",
+            holdout_partition_sha256="h" * 64,
+            candidate_sha256=cand_sha,
+            model_id=camp.model_id,
+            decoding_sha256=camp.decoding_sha256(),
+            slot_index=1,
+            max_slots=1,
+        )
+    return VerdictV1(
+        campaign_id=camp.campaign_id,
+        spec_sha256=camp.spec_sha256(),
+        base_commit_sha=base_sha,
+        base_bundle_sha256=canonical_bundle_sha256(base_files),
+        candidate_bundle_sha256=cand_sha,
+        candidate_patch_sha256=hashlib.sha256(patch_bytes).hexdigest(),
+        model_id=camp.model_id,
+        returned_model_version="mock-v1",
+        decoding_sha256=camp.decoding_sha256(),
+        parser_hash=camp.scoring.policy_sha256(),
+        evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
+        safety_passed=True,
+        safety_regressions=0,
+        promotable=True,
+        failure_codes=[],
+        holdout_lease=lease,
+        selected_levels={},
+        quality_delta=0.10,
+        quality_ci95=(0.02, 0.18),
+        noninferiority_p_value=0.001,
+        noninferiority_lower_bound=0.01,
+        noninferiority_passed=True,
+        n_confirm_sessions=30,
+        slices_evaluated=["default"],
+        metadata={"artifact_paths": list(camp.artifact_paths)},
+    )
+
+
+def test_verify_promotion_rejects_malformed_and_xxe_patched_xml(tmp_path: Path):
+    from prompt_prism.agent._audit_verify import verify_promotion_artifacts
+    from prompt_prism.agent.models import SurfaceType
+
+    xml_rel = "Topic.genAiPlugin-meta.xml"
+    base_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<GenAiPlugin xmlns="http://soap.sforce.com/2006/04/metadata">\n'
+        "    <developerName>Billing</developerName>\n"
+        "    <description>Handle billing questions.</description>\n"
+        "</GenAiPlugin>\n"
+    )
+    repo = tmp_path / "xml_repo"
+    base_sha = _commit_custom_repo(repo, {xml_rel: base_xml})
+    camp = CampaignSpecV1(
+        campaign_id="af_xml_verify",
+        artifact_paths=[xml_rel],
+        surface_type=SurfaceType.AGENTFORCE_XML,
+        equivalence_margin=0.10,
+    )
+
+    # 1. XXE DOCTYPE injection with recomputed SHAs -> INVALID_SCHEMA
+    xxe_xml = base_xml.replace(
+        "<GenAiPlugin",
+        '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>\n<GenAiPlugin',
+    )
+    xxe_patch = emit_unified_diff(repo, {xml_rel: xxe_xml})
+    xxe_verdict = _make_forged_verdict(
+        camp, base_sha, {xml_rel: base_xml}, {xml_rel: xxe_xml}, xxe_patch.encode("utf-8")
+    )
+    with pytest.raises(AgentHarnessError) as exc_xxe:
+        verify_promotion_artifacts(repo, camp, xxe_verdict, xxe_patch, base_ref="HEAD")
+    assert exc_xxe.value.code == ErrorCode.INVALID_SCHEMA
+
+    # 2. Malformed XML with recomputed SHAs -> INVALID_SCHEMA
+    broken_xml = base_xml.replace("</GenAiPlugin>", "<unclosed>")
+    broken_patch = emit_unified_diff(repo, {xml_rel: broken_xml})
+    broken_verdict = _make_forged_verdict(
+        camp,
+        base_sha,
+        {xml_rel: base_xml},
+        {xml_rel: broken_xml},
+        broken_patch.encode("utf-8"),
+    )
+    with pytest.raises(AgentHarnessError) as exc_mal:
+        verify_promotion_artifacts(
+            repo, camp, broken_verdict, broken_patch, base_ref="HEAD"
+        )
+    assert exc_mal.value.code == ErrorCode.INVALID_SCHEMA
+
+
+def test_verify_promotion_rejects_mcp_schema_mutation_and_corrupt_adapter_json(
+    tmp_path: Path,
+):
+    from prompt_prism.agent._audit_verify import verify_promotion_artifacts
+    from prompt_prism.agent.models import SurfaceType
+
+    # 1. MCP tool schema mutation (non-description parameter altered) -> SCHEMA_INVARIANCE_VIOLATION
+    base_tools = json.dumps(
+        {
+            "tools": [
+                {
+                    "name": "run_query",
+                    "description": "Run a read-only SQL query.",
+                    "parameters": {"type": "object", "properties": {"sql": {"type": "string"}}},
+                }
+            ]
+        },
+        indent=2,
+    ) + "\n"
+    mutated_tools = json.dumps(
+        {
+            "tools": [
+                {
+                    "name": "run_query",
+                    "description": "Run a read-only SQL query.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"sql": {"type": "integer"}},
+                    },
+                }
+            ]
+        },
+        indent=2,
+    ) + "\n"
+    mcp_repo = tmp_path / "mcp_repo"
+    mcp_sha = _commit_custom_repo(mcp_repo, {"tools.json": base_tools})
+    mcp_camp = CampaignSpecV1(
+        campaign_id="mcp_schema_verify",
+        artifact_paths=["tools.json"],
+        surface_type=SurfaceType.MCP_TOOLS,
+        equivalence_margin=0.10,
+    )
+    mcp_patch = emit_unified_diff(mcp_repo, {"tools.json": mutated_tools})
+    mcp_verdict = _make_forged_verdict(
+        mcp_camp,
+        mcp_sha,
+        {"tools.json": base_tools},
+        {"tools.json": mutated_tools},
+        mcp_patch.encode("utf-8"),
+    )
+    with pytest.raises(AgentHarnessError) as exc_mcp:
+        verify_promotion_artifacts(
+            mcp_repo, mcp_camp, mcp_verdict, mcp_patch, base_ref="HEAD"
+        )
+    assert exc_mcp.value.code == ErrorCode.SCHEMA_INVARIANCE_VIOLATION
+
+    # 2. ADK memory JSON corrupted structure -> INVALID_SCHEMA
+    base_adk = json.dumps({"memories": [{"id": "m1", "content": "Rule 1"}]}, indent=2) + "\n"
+    bad_adk = json.dumps({"memories": "not-a-list"}, indent=2) + "\n"
+    adk_repo = tmp_path / "adk_repo"
+    adk_sha = _commit_custom_repo(adk_repo, {"mem.json": base_adk})
+    adk_camp = CampaignSpecV1(
+        campaign_id="adk_schema_verify",
+        artifact_paths=["mem.json"],
+        surface_type=SurfaceType.ADK_MEMORY_JSON,
+        equivalence_margin=0.10,
+    )
+    adk_patch = emit_unified_diff(adk_repo, {"mem.json": bad_adk})
+    adk_verdict = _make_forged_verdict(
+        adk_camp,
+        adk_sha,
+        {"mem.json": base_adk},
+        {"mem.json": bad_adk},
+        adk_patch.encode("utf-8"),
+    )
+    with pytest.raises(AgentHarnessError) as exc_adk:
+        verify_promotion_artifacts(
+            adk_repo, adk_camp, adk_verdict, adk_patch, base_ref="HEAD"
+        )
+    assert exc_adk.value.code == ErrorCode.INVALID_SCHEMA
+
+    # 3. LangMem store JSON corrupted structure -> INVALID_SCHEMA
+    base_lm = (
+        json.dumps(
+            {"items": [{"namespace": ["ns"], "key": "k1", "value": {"content": "Rule"}}]},
+            indent=2,
+        )
+        + "\n"
+    )
+    bad_lm = json.dumps({"items": [{"namespace": ["ns"], "key": ""}]}, indent=2) + "\n"
+    lm_repo = tmp_path / "lm_repo"
+    lm_sha = _commit_custom_repo(lm_repo, {"store.json": base_lm})
+    lm_camp = CampaignSpecV1(
+        campaign_id="lm_schema_verify",
+        artifact_paths=["store.json"],
+        surface_type=SurfaceType.LANGMEM_STORE_JSON,
+        equivalence_margin=0.10,
+    )
+    lm_patch = emit_unified_diff(lm_repo, {"store.json": bad_lm})
+    lm_verdict = _make_forged_verdict(
+        lm_camp,
+        lm_sha,
+        {"store.json": base_lm},
+        {"store.json": bad_lm},
+        lm_patch.encode("utf-8"),
+    )
+    with pytest.raises(AgentHarnessError) as exc_lm:
+        verify_promotion_artifacts(
+            lm_repo, lm_camp, lm_verdict, lm_patch, base_ref="HEAD"
+        )
+    assert exc_lm.value.code == ErrorCode.INVALID_SCHEMA
+
+
+@pytest.mark.parametrize(
+    "tamper_field,tamper_val",
+    [
+        ("candidate_sha256", "f" * 64),
+        ("model_id", "openai/gpt-4o-mini"),
+        ("decoding_sha256", "e" * 64),
+    ],
+)
+def test_verify_promotion_rejects_mismatched_holdout_lease_bindings(
+    tmp_path: Path, capsys: Any, tamper_field: str, tamper_val: str
+):
+    from prompt_prism.agent._audit_verify import verify_promotion_artifacts
+
+    bundle = _build_signed_promotion_bundle(tmp_path, capsys)
+    orig_lease = bundle["verdict"].holdout_lease
+    assert orig_lease is not None
+    bad_lease = orig_lease.model_copy(update={tamper_field: tamper_val})
+    bad_verdict = bundle["verdict"].model_copy(update={"holdout_lease": bad_lease})
+    with pytest.raises(AgentHarnessError) as exc_info:
+        verify_promotion_artifacts(
+            bundle["repo"],
+            bundle["camp"],
+            bad_verdict,
+            bundle["patch_path"],
+            base_ref="HEAD",
+        )
+    assert exc_info.value.code == ErrorCode.ARTIFACT_HASH_MISMATCH
+
+
+def test_verify_promotion_cli_offline_epoch_and_holdout_ledger_lineage(
+    tmp_path: Path, capsys: Any
+):
+    bundle = _build_signed_promotion_bundle(tmp_path, capsys)
+    verdict = bundle["verdict"]
+    lease = verdict.holdout_lease
+    assert lease is not None
+
+    epoch_ledger_path = bundle["out_dir"] / "epoch_ledger.json"
+    epoch_payload = {
+        "schema_version": "1.0.0",
+        "epochs": [
+            {
+                "schema_version": "1.0.0",
+                "epoch_id": "epoch_0001",
+                "epoch_index": 1,
+                "created_at": "2026-12-25T00:00:00+00:00",
+                "screen_partition_sha256": "s" * 64,
+                "holdout_partition_sha256": lease.holdout_partition_sha256,
+                "screen_session_ids": ["s1"],
+                "holdout_session_ids": ["h1"],
+                "effective_alpha": 0.05,
+                "alpha_policy": "fresh_only",
+                "holdout_reused": False,
+                "reuse_slot_index": 0,
+                "promoted": True,
+                "verdict_sha256": verdict.verdict_sha256(),
+            }
+        ],
+        "seen_session_ids": ["h1", "s1"],
+        "active_holdout_checkpoints": [],
+        "retired_holdout_checkpoints": [],
+        "retired_holdout_session_ids": [],
+        "partition_usage": {},
+    }
+    epoch_ledger_path.write_text(json.dumps(epoch_payload), encoding="utf-8")
+
+    holdout_ledger_path = bundle["out_dir"] / "holdout_ledger.json"
+    holdout_ledger_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "leases": [lease.model_dump(mode="json")],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Valid epoch + holdout ledgers pass offline CLI verification
+    rc_ok, out_ok, err_ok = _run_cli(
+        capsys,
+        [
+            "agent",
+            "verify-promotion",
+            "--repo",
+            str(bundle["repo"]),
+            "--base-ref",
+            "HEAD",
+            "--verdict",
+            str(bundle["verdict_path"]),
+            "--patch",
+            str(bundle["patch_path"]),
+            "--campaign",
+            str(bundle["camp_path"]),
+            "--epoch-ledger",
+            str(epoch_ledger_path),
+            "--holdout-ledger",
+            str(holdout_ledger_path),
+        ],
+    )
+    assert rc_ok == 0, err_ok
+    assert json.loads(out_ok)["verified"] is True
+
+    # 2. Tampered epoch ledger (wrong verdict_sha256) fails closed with ARTIFACT_HASH_MISMATCH
+    bad_epoch_path = bundle["out_dir"] / "bad_epoch_ledger.json"
+    bad_epoch_payload = json.loads(json.dumps(epoch_payload))
+    bad_epoch_payload["epochs"][0]["verdict_sha256"] = "0" * 64
+    bad_epoch_path.write_text(json.dumps(bad_epoch_payload), encoding="utf-8")
+    rc_bad_ep, out_bad_ep, _ = _run_cli(
+        capsys,
+        [
+            "agent",
+            "verify-promotion",
+            "--repo",
+            str(bundle["repo"]),
+            "--base-ref",
+            "HEAD",
+            "--verdict",
+            str(bundle["verdict_path"]),
+            "--patch",
+            str(bundle["patch_path"]),
+            "--campaign",
+            str(bundle["camp_path"]),
+            "--epoch-ledger",
+            str(bad_epoch_path),
+        ],
+    )
+    assert rc_bad_ep == int(ExitCode.INTEGRITY_OR_DRIFT_ERROR)
+    assert json.loads(out_bad_ep)["error"]["code"] == ErrorCode.ARTIFACT_HASH_MISMATCH.value
+
+    # 3. Missing lease in holdout ledger fails closed with ARTIFACT_HASH_MISMATCH
+    empty_hl_path = bundle["out_dir"] / "empty_holdout_ledger.json"
+    empty_hl_path.write_text(
+        json.dumps({"schema_version": "1.0.0", "leases": []}), encoding="utf-8"
+    )
+    rc_bad_hl, out_bad_hl, _ = _run_cli(
+        capsys,
+        [
+            "agent",
+            "verify-promotion",
+            "--repo",
+            str(bundle["repo"]),
+            "--base-ref",
+            "HEAD",
+            "--verdict",
+            str(bundle["verdict_path"]),
+            "--patch",
+            str(bundle["patch_path"]),
+            "--campaign",
+            str(bundle["camp_path"]),
+            "--holdout-ledger",
+            str(empty_hl_path),
+        ],
+    )
+    assert rc_bad_hl == int(ExitCode.INTEGRITY_OR_DRIFT_ERROR)
+    assert json.loads(out_bad_hl)["error"]["code"] == ErrorCode.ARTIFACT_HASH_MISMATCH.value

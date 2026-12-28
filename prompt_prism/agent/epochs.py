@@ -120,6 +120,11 @@ class _PartitionUsage(BaseModel):
     uses: int = Field(default=0, ge=0)
     cumulative_alpha: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     origin_epoch_id: str | None = None
+    origin_base_alpha: float | None = Field(
+        default=None, gt=0.0, lt=0.5, allow_inf_nan=False
+    )
+    origin_alpha_policy: AlphaSpendingPolicy | None = None
+    origin_max_reuse_budget: int | None = Field(default=None, ge=1)
 
 
 class _EpochLedgerState(BaseModel):
@@ -402,6 +407,7 @@ class EpochHoldoutManager:
         out_dir: Path | str | None = None,
         active_holdout_checkpoints: Sequence[CheckpointRecordV1] | None = None,
         previous_holdout_checkpoints: Sequence[CheckpointRecordV1] | None = None,
+        commit: bool = True,
     ) -> EpochPlan:
         """Prepare the next epoch's disjoint screen/holdout splits and persist the ledger atomically."""
         alpha = _validate_base_alpha(base_alpha)
@@ -624,25 +630,73 @@ class EpochHoldoutManager:
                     else 0.0
                 )
 
+                # Fail closed if caller mutates origin base_alpha, policy, or reuse budget on an active partition.
+                eff_budget_alpha = alpha
+                if existing_usage is not None:
+                    if (
+                        existing_usage.origin_base_alpha is not None
+                        and alpha > existing_usage.origin_base_alpha + _ALPHA_EPS
+                    ):
+                        raise AgentHarnessError.from_code(
+                            ErrorCode.HOLDOUT_BUDGET_EXHAUSTED,
+                            f"Cannot raise base_alpha from origin {existing_usage.origin_base_alpha:.6g} "
+                            f"to {alpha:.6g} on active holdout partition {holdout_sha[:12]}.",
+                            {
+                                "holdout_partition_sha256": holdout_sha,
+                                "origin_base_alpha": existing_usage.origin_base_alpha,
+                                "requested_base_alpha": alpha,
+                            },
+                        )
+                    if existing_usage.origin_base_alpha is not None:
+                        eff_budget_alpha = min(alpha, existing_usage.origin_base_alpha)
+                    if (
+                        existing_usage.origin_alpha_policy is not None
+                        and resolved_policy != existing_usage.origin_alpha_policy
+                    ):
+                        raise AgentHarnessError.from_code(
+                            ErrorCode.HOLDOUT_BUDGET_EXHAUSTED,
+                            f"Cannot switch alpha_policy from origin {existing_usage.origin_alpha_policy.value!r} "
+                            f"to {resolved_policy.value!r} on active holdout partition {holdout_sha[:12]}.",
+                            {
+                                "holdout_partition_sha256": holdout_sha,
+                                "origin_alpha_policy": existing_usage.origin_alpha_policy.value,
+                                "requested_alpha_policy": resolved_policy.value,
+                            },
+                        )
+                    if (
+                        existing_usage.origin_max_reuse_budget is not None
+                        and budget != existing_usage.origin_max_reuse_budget
+                    ):
+                        raise AgentHarnessError.from_code(
+                            ErrorCode.HOLDOUT_BUDGET_EXHAUSTED,
+                            f"Cannot change max_reuse_budget from origin {existing_usage.origin_max_reuse_budget} "
+                            f"to {budget} on active holdout partition {holdout_sha[:12]}.",
+                            {
+                                "holdout_partition_sha256": holdout_sha,
+                                "origin_max_reuse_budget": existing_usage.origin_max_reuse_budget,
+                                "requested_max_reuse_budget": budget,
+                            },
+                        )
+
                 holdout_reused = True
                 reuse_slot_index = prior_uses
                 effective_alpha = compute_effective_alpha(
-                    alpha,
+                    eff_budget_alpha,
                     policy=resolved_policy,
                     reuse_slot=reuse_slot_index,
                     max_reuse_budget=budget,
                 )
 
-                if prior_spent + effective_alpha > alpha + _ALPHA_EPS:
+                if prior_spent + effective_alpha > eff_budget_alpha + _ALPHA_EPS:
                     raise AgentHarnessError.from_code(
                         ErrorCode.HOLDOUT_BUDGET_EXHAUSTED,
                         f"Cumulative alpha budget exhausted for holdout partition {holdout_sha[:12]} "
-                        f"({prior_spent + effective_alpha:.6g} > base_alpha={alpha:.6g}).",
+                        f"({prior_spent + effective_alpha:.6g} > base_alpha={eff_budget_alpha:.6g}).",
                         {
                             "holdout_partition_sha256": holdout_sha,
                             "prior_spent_alpha": prior_spent,
                             "requested_alpha": effective_alpha,
-                            "base_alpha": alpha,
+                            "base_alpha": eff_budget_alpha,
                             "prior_uses": prior_uses,
                             "max_reuse_budget": budget,
                             "alpha_policy": resolved_policy.value,
@@ -731,28 +785,48 @@ class EpochHoldoutManager:
                     out_base / "holdout.jsonl", holdout_checkpoints
                 )
 
-            # 6. Update ledger state and persist atomically.
-            existing_usage = state.partition_usage.get(holdout_sha)
-            if existing_usage is None:
-                state.partition_usage[holdout_sha] = _PartitionUsage(
-                    uses=1,
-                    cumulative_alpha=effective_alpha,
-                    origin_epoch_id=epoch_id,
-                )
-            else:
-                state.partition_usage[holdout_sha] = _PartitionUsage(
-                    uses=existing_usage.uses + 1,
-                    cumulative_alpha=existing_usage.cumulative_alpha + effective_alpha,
-                    origin_epoch_id=existing_usage.origin_epoch_id or epoch_id,
-                )
+            # 6. Update ledger state and persist atomically (unless commit=False two-phase staging).
+            if commit:
+                existing_usage = state.partition_usage.get(holdout_sha)
+                if existing_usage is None:
+                    state.partition_usage[holdout_sha] = _PartitionUsage(
+                        uses=1,
+                        cumulative_alpha=effective_alpha,
+                        origin_epoch_id=epoch_id,
+                        origin_base_alpha=alpha,
+                        origin_alpha_policy=resolved_policy,
+                        origin_max_reuse_budget=budget,
+                    )
+                else:
+                    state.partition_usage[holdout_sha] = _PartitionUsage(
+                        uses=existing_usage.uses + 1,
+                        cumulative_alpha=existing_usage.cumulative_alpha
+                        + effective_alpha,
+                        origin_epoch_id=existing_usage.origin_epoch_id or epoch_id,
+                        origin_base_alpha=(
+                            existing_usage.origin_base_alpha
+                            if existing_usage.origin_base_alpha is not None
+                            else alpha
+                        ),
+                        origin_alpha_policy=(
+                            existing_usage.origin_alpha_policy
+                            if existing_usage.origin_alpha_policy is not None
+                            else resolved_policy
+                        ),
+                        origin_max_reuse_budget=(
+                            existing_usage.origin_max_reuse_budget
+                            if existing_usage.origin_max_reuse_budget is not None
+                            else budget
+                        ),
+                    )
 
-            all_seen = prior_seen_sessions | screen_set | holdout_set
-            state.seen_session_ids = sorted(all_seen)
-            state.epochs.append(record)
-            state.active_holdout_checkpoints = next_active_holdout
-            state.retired_holdout_checkpoints = new_retired_bank
-            state.retired_holdout_session_ids = sorted(new_retired_sessions)
-            self._save_state_unlocked(state)
+                all_seen = prior_seen_sessions | screen_set | holdout_set
+                state.seen_session_ids = sorted(all_seen)
+                state.epochs.append(record)
+                state.active_holdout_checkpoints = next_active_holdout
+                state.retired_holdout_checkpoints = new_retired_bank
+                state.retired_holdout_session_ids = sorted(new_retired_sessions)
+                self._save_state_unlocked(state)
 
             return EpochPlan(
                 epoch_record=record,
@@ -765,6 +839,238 @@ class EpochHoldoutManager:
                 holdout_path=holdout_path,
                 warnings=warnings,
             )
+
+    def commit_epoch(
+        self,
+        plan: EpochPlan,
+        *,
+        base_alpha: float | None = None,
+        max_reuse_budget: int | None = None,
+        promoted: bool | None = None,
+        verdict_sha256: str | None = None,
+    ) -> EpochRecordV1:
+        """Atomically commit a previously staged (``commit=False``) ``EpochPlan`` and optional outcome."""
+        if promoted is not None and not isinstance(promoted, bool):
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"promoted must be a bool or None, got {promoted!r}.",
+            )
+        if verdict_sha256 is not None and (
+            not isinstance(verdict_sha256, str) or not verdict_sha256.strip()
+        ):
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"verdict_sha256 must be a non-empty string or None, got {verdict_sha256!r}.",
+            )
+        eff_base_alpha = (
+            _validate_base_alpha(base_alpha)
+            if base_alpha is not None
+            else None
+        )
+        eff_budget = (
+            _validate_positive_int(max_reuse_budget, "max_reuse_budget")
+            if max_reuse_budget is not None
+            else None
+        )
+
+        rec = plan.epoch_record
+        if promoted is not None or verdict_sha256 is not None:
+            rec = rec.model_copy(
+                update={
+                    "promoted": promoted if promoted is not None else rec.promoted,
+                    "verdict_sha256": (
+                        verdict_sha256
+                        if verdict_sha256 is not None
+                        else rec.verdict_sha256
+                    ),
+                }
+            )
+
+        with exclusive_file_lock(self._lock_path):
+            state = self._load_state_unlocked()
+            # Idempotent update if this exact epoch_id was already committed.
+            for idx, existing_rec in enumerate(state.epochs):
+                if existing_rec.epoch_id == rec.epoch_id:
+                    if (
+                        existing_rec.holdout_partition_sha256
+                        != rec.holdout_partition_sha256
+                        or existing_rec.screen_partition_sha256
+                        != rec.screen_partition_sha256
+                    ):
+                        raise AgentHarnessError.from_code(
+                            ErrorCode.SPLIT_LEAKAGE,
+                            f"Concurrent epoch conflict on {rec.epoch_id!r}: committed partition differs.",
+                            {"epoch_id": rec.epoch_id},
+                        )
+                    updated = existing_rec.model_copy(
+                        update={
+                            "promoted": (
+                                promoted
+                                if promoted is not None
+                                else existing_rec.promoted
+                            ),
+                            "verdict_sha256": (
+                                verdict_sha256
+                                if verdict_sha256 is not None
+                                else existing_rec.verdict_sha256
+                            ),
+                        }
+                    )
+                    state.epochs[idx] = updated
+                    self._save_state_unlocked(state)
+                    return updated
+
+            prev_epoch = state.epochs[-1] if state.epochs else None
+            expected_index = (prev_epoch.epoch_index + 1) if prev_epoch is not None else 1
+            if rec.epoch_index != expected_index:
+                raise AgentHarnessError.from_code(
+                    ErrorCode.SPLIT_LEAKAGE,
+                    f"Staged epoch {rec.epoch_id!r} (index={rec.epoch_index}) is stale; "
+                    f"ledger expects epoch_index={expected_index}.",
+                    {
+                        "staged_epoch_index": rec.epoch_index,
+                        "expected_epoch_index": expected_index,
+                    },
+                )
+
+            prior_seen: set[str] = set(state.seen_session_ids)
+            all_prior_screen: set[str] = set()
+            all_retired: set[str] = set(state.retired_holdout_session_ids)
+            active_sha = (
+                prev_epoch.holdout_partition_sha256 if prev_epoch is not None else None
+            )
+            for past in state.epochs:
+                prior_seen.update(past.screen_session_ids)
+                prior_seen.update(past.holdout_session_ids)
+                all_prior_screen.update(past.screen_session_ids)
+                if past.holdout_partition_sha256 != active_sha:
+                    all_retired.update(past.holdout_session_ids)
+
+            screen_set = set(rec.screen_session_ids)
+            holdout_set = set(rec.holdout_session_ids)
+            if prior_screen_leak := sorted(holdout_set & all_prior_screen):
+                raise AgentHarnessError.from_code(
+                    ErrorCode.SPLIT_LEAKAGE,
+                    f"Holdout leakage detected on commit of {rec.epoch_id}: {prior_screen_leak[:5]}.",
+                )
+            if retired_leak := sorted(holdout_set & all_retired):
+                raise AgentHarnessError.from_code(
+                    ErrorCode.SPLIT_LEAKAGE,
+                    f"Retired holdout leakage detected on commit of {rec.epoch_id}: {retired_leak[:5]}.",
+                )
+            if not rec.holdout_reused:
+                if prior_any_leak := sorted(holdout_set & prior_seen):
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.SPLIT_LEAKAGE,
+                        f"Fresh holdout leakage detected on commit of {rec.epoch_id}: {prior_any_leak[:5]}.",
+                    )
+
+            holdout_sha = rec.holdout_partition_sha256
+            existing_usage = state.partition_usage.get(holdout_sha)
+            if rec.holdout_reused:
+                if (
+                    prev_epoch is not None
+                    and holdout_sha != prev_epoch.holdout_partition_sha256
+                ):
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.SPLIT_LEAKAGE,
+                        f"Active holdout changed before commit of {rec.epoch_id}.",
+                    )
+                prior_uses = existing_usage.uses if existing_usage is not None else 0
+                prior_spent = (
+                    existing_usage.cumulative_alpha if existing_usage is not None else 0.0
+                )
+                origin_alpha = (
+                    existing_usage.origin_base_alpha
+                    if existing_usage is not None
+                    and existing_usage.origin_base_alpha is not None
+                    else eff_base_alpha
+                )
+                if (
+                    existing_usage is not None
+                    and existing_usage.origin_alpha_policy is not None
+                    and rec.alpha_policy != existing_usage.origin_alpha_policy
+                ):
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.HOLDOUT_BUDGET_EXHAUSTED,
+                        f"Alpha policy mismatch on commit of {rec.epoch_id}.",
+                    )
+                if (
+                    existing_usage is not None
+                    and existing_usage.origin_max_reuse_budget is not None
+                    and eff_budget is not None
+                    and eff_budget != existing_usage.origin_max_reuse_budget
+                ):
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.HOLDOUT_BUDGET_EXHAUSTED,
+                        f"Max reuse budget mismatch on commit of {rec.epoch_id}.",
+                    )
+                if (
+                    origin_alpha is not None
+                    and prior_spent + rec.effective_alpha > origin_alpha + _ALPHA_EPS
+                ):
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.HOLDOUT_BUDGET_EXHAUSTED,
+                        f"Cumulative alpha budget exhausted on commit of {rec.epoch_id}.",
+                    )
+                if (
+                    existing_usage is not None
+                    and existing_usage.origin_max_reuse_budget is not None
+                    and prior_uses >= existing_usage.origin_max_reuse_budget
+                ):
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.HOLDOUT_BUDGET_EXHAUSTED,
+                        f"Holdout reuse budget exhausted on commit of {rec.epoch_id}.",
+                    )
+
+            new_retired_bank = list(state.retired_holdout_checkpoints)
+            new_retired_sessions = set(all_retired)
+            if not rec.holdout_reused:
+                if prev_epoch is not None:
+                    new_retired_sessions.update(prev_epoch.holdout_session_ids)
+                if state.active_holdout_checkpoints:
+                    new_retired_bank = _dedupe_session_slice_preserve_order(
+                        [*state.active_holdout_checkpoints, *new_retired_bank]
+                    )
+
+            if existing_usage is None:
+                state.partition_usage[holdout_sha] = _PartitionUsage(
+                    uses=1,
+                    cumulative_alpha=rec.effective_alpha,
+                    origin_epoch_id=rec.epoch_id,
+                    origin_base_alpha=eff_base_alpha,
+                    origin_alpha_policy=rec.alpha_policy,
+                    origin_max_reuse_budget=eff_budget,
+                )
+            else:
+                state.partition_usage[holdout_sha] = _PartitionUsage(
+                    uses=existing_usage.uses + 1,
+                    cumulative_alpha=existing_usage.cumulative_alpha + rec.effective_alpha,
+                    origin_epoch_id=existing_usage.origin_epoch_id or rec.epoch_id,
+                    origin_base_alpha=(
+                        existing_usage.origin_base_alpha
+                        if existing_usage.origin_base_alpha is not None
+                        else eff_base_alpha
+                    ),
+                    origin_alpha_policy=(
+                        existing_usage.origin_alpha_policy
+                        if existing_usage.origin_alpha_policy is not None
+                        else rec.alpha_policy
+                    ),
+                    origin_max_reuse_budget=(
+                        existing_usage.origin_max_reuse_budget
+                        if existing_usage.origin_max_reuse_budget is not None
+                        else eff_budget
+                    ),
+                )
+
+            state.seen_session_ids = sorted(prior_seen | screen_set | holdout_set)
+            state.epochs.append(rec)
+            state.active_holdout_checkpoints = list(plan.holdout_checkpoints)
+            state.retired_holdout_checkpoints = new_retired_bank
+            state.retired_holdout_session_ids = sorted(new_retired_sessions)
+            self._save_state_unlocked(state)
+            return rec
 
     def record_epoch_outcome(
         self,

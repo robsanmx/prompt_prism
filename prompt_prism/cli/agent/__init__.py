@@ -73,7 +73,7 @@ def register_subcommands(subparsers: Any) -> None:
         agent_sub, tier_choices=tier_choices, default_tier=default_tier
     )
     register_import_export_subcommands(agent_sub)
-    register_consolidate_subcommands(agent_sub)
+    register_consolidate_subcommands(agent_sub, tier_choices=tier_choices)
     register_business_subcommands(agent_sub)
 
 

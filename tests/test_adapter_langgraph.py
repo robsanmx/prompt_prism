@@ -945,12 +945,41 @@ def test_e2e_langmem_mock_screen_confirm_verify_promotion_and_store_sync(
     )
     assert sync_res["verified"] is True
     assert sync_res["synced_to_store"] is True
+    assert sync_res["items_total"] == 5
     assert sorted(sync_res["deleted_keys"]) == [
         "instructions/global::aggressive_auto_export",
         "instructions/global::conversational_tone",
     ]
     deleted_names = sorted(k for _, k in duck_store.deletes)
     assert deleted_names == ["aggressive_auto_export", "conversational_tone"]
+    # Persisted snapshot JSON has zero empty-string husks and matches store 1:1
+    synced_doc = json.loads(sync_snap.read_text(encoding="utf-8"))
+    synced_keys = {it["key"] for it in synced_doc["items"]}
+    assert "aggressive_auto_export" not in synced_keys
+    assert "conversational_tone" not in synced_keys
+    assert len(synced_doc["items"]) == 5
+
+    # Fail-closed check: omitting campaign_path/repo_root is rejected by default
+    with pytest.raises(AgentHarnessError) as exc_no_camp:
+        apply_verified_store_patch(
+            sync_snap,
+            out_dir / "verdict.json",
+            patch_path=out_dir / "candidate.patch",
+        )
+    assert exc_no_camp.value.code == ErrorCode.INVALID_SCHEMA
+
+    # Explicit allow_unverified_bundle=True opt-out succeeds on fresh standalone copy
+    optout_snap = tmp_path / "prod_store_optout" / "langmem_store.json"
+    optout_snap.parent.mkdir(parents=True, exist_ok=True)
+    optout_snap.write_text((repo / snap_rel).read_text(encoding="utf-8"), encoding="utf-8")
+    optout_res = apply_verified_store_patch(
+        optout_snap,
+        out_dir / "verdict.json",
+        patch_path=out_dir / "candidate.patch",
+        allow_unverified_bundle=True,
+    )
+    assert optout_res["verified"] is True
+    assert optout_res["items_total"] == 5
 
     # Fail-closed check: tampered candidate.patch is rejected with ARTIFACT_HASH_MISMATCH
     tampered_patch = tmp_path / "tampered.patch"
@@ -974,3 +1003,262 @@ def test_e2e_langmem_mock_screen_confirm_verify_promotion_and_store_sync(
             patch_path=out_dir / "candidate.patch",
         )
     assert exc_unprom.value.code == ErrorCode.INSUFFICIENT_EVIDENCE
+
+
+def test_apply_verified_store_patch_rollback_and_multifile_exact_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify transactional store rollback on mid-sync or disk error, plus multi-file exact path matching."""
+    from prompt_prism.agent import (
+        HoldoutLease,
+        VerdictV1,
+        canonical_bundle_sha256,
+        emit_unified_diff,
+    )
+    import hashlib
+
+    store_a = {
+        "schema_version": "1.0.0",
+        "items": [
+            {"namespace": ["ns"], "key": "keep_me", "value": {"content": "Keep this."}},
+            {"namespace": ["ns"], "key": "drop_1", "value": {"content": "Bloat one."}},
+            {"namespace": ["ns"], "key": "drop_2", "value": {"content": "Bloat two."}},
+        ],
+    }
+    store_b = {
+        "schema_version": "1.0.0",
+        "items": [
+            {"namespace": ["ns"], "key": "other", "value": {"content": "Other store."}},
+            {"namespace": ["ns"], "key": "drop_b", "value": {"content": "Other bloat."}},
+        ],
+    }
+    base_a = json.dumps(store_a, indent=2) + "\n"
+    base_b = json.dumps(store_b, indent=2) + "\n"
+    base_md = "# Notes\n\nOld note.\n"
+
+    repo = tmp_path / "multi_repo"
+    _git_init_and_commit(
+        repo,
+        {
+            "dir_a/store.json": base_a,
+            "dir_b/store.json": base_b,
+            "INSTRUCTIONS.md": base_md,
+        },
+    )
+    base_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    camp = CampaignSpecV1(
+        campaign_id="multi_store_sync",
+        artifact_paths=["dir_a/store.json", "dir_b/store.json", "INSTRUCTIONS.md"],
+        surface_type=SurfaceType.LANGMEM_STORE_JSON,
+        equivalence_margin=0.10,
+        factors=[
+            FactorSpec(
+                factor_id="f_drop_1",
+                surface_type=SurfaceType.LANGMEM_STORE_JSON,
+                file_path="dir_a/store.json",
+                verbatim_text="Bloat one.",
+                operation=FactorOperation.PRUNE,
+            ),
+            FactorSpec(
+                factor_id="f_drop_2",
+                surface_type=SurfaceType.LANGMEM_STORE_JSON,
+                file_path="dir_a/store.json",
+                verbatim_text="Bloat two.",
+                operation=FactorOperation.PRUNE,
+            ),
+            FactorSpec(
+                factor_id="f_drop_b",
+                surface_type=SurfaceType.LANGMEM_STORE_JSON,
+                file_path="dir_b/store.json",
+                verbatim_text="Other bloat.",
+                operation=FactorOperation.PRUNE,
+            ),
+            FactorSpec(
+                factor_id="f_md",
+                surface_type=SurfaceType.INSTRUCTIONS_MD,
+                file_path="INSTRUCTIONS.md",
+                verbatim_text="Old note.\n",
+                operation=FactorOperation.PRUNE,
+            ),
+        ],
+    )
+    mod_files = splice_campaign(
+        camp, repo, {"f_drop_1": 0, "f_drop_2": 0, "f_drop_b": 0, "f_md": 0}
+    )
+    patch_text = emit_unified_diff(repo, mod_files)
+    out_dir = tmp_path / "artifacts"
+    out_dir.mkdir()
+    camp_yaml = out_dir / "campaign.yaml"
+    camp_yaml.write_text(
+        yaml.safe_dump(camp.model_dump(mode="json"), sort_keys=False), encoding="utf-8"
+    )
+    patch_path = out_dir / "candidate.patch"
+    patch_path.write_text(patch_text, encoding="utf-8")
+    cand_sha = canonical_bundle_sha256(mod_files)
+    verdict = VerdictV1(
+        campaign_id=camp.campaign_id,
+        spec_sha256=camp.spec_sha256(),
+        base_commit_sha=base_sha,
+        base_bundle_sha256=canonical_bundle_sha256(
+            {
+                "dir_a/store.json": base_a,
+                "dir_b/store.json": base_b,
+                "INSTRUCTIONS.md": base_md,
+            }
+        ),
+        candidate_bundle_sha256=cand_sha,
+        candidate_patch_sha256=hashlib.sha256(patch_path.read_bytes()).hexdigest(),
+        model_id=camp.model_id,
+        returned_model_version="mock-v1",
+        decoding_sha256=camp.decoding_sha256(),
+        parser_hash=camp.scoring.policy_sha256(),
+        evidence_tier=EvidenceTier.CONFIRMATION_VALIDATED,
+        safety_passed=True,
+        safety_regressions=0,
+        promotable=True,
+        failure_codes=[],
+        holdout_lease=HoldoutLease(
+            lease_id="lease_multi_01",
+            holdout_partition_sha256="h" * 64,
+            candidate_sha256=cand_sha,
+            model_id=camp.model_id,
+            decoding_sha256=camp.decoding_sha256(),
+            slot_index=1,
+            max_slots=1,
+        ),
+        selected_levels={"f_drop_1": 0, "f_drop_2": 0, "f_drop_b": 0, "f_md": 0},
+        quality_delta=0.1,
+        quality_ci95=(0.02, 0.18),
+        noninferiority_p_value=0.001,
+        noninferiority_lower_bound=0.01,
+        noninferiority_passed=True,
+        n_confirm_sessions=30,
+        slices_evaluated=["default"],
+        metadata={"artifact_paths": list(camp.artifact_paths)},
+    )
+    verdict_path = out_dir / "verdict.json"
+    verdict_path.write_text(verdict.model_dump_json(indent=2), encoding="utf-8")
+
+    # 1. Ambiguous standalone basename across dir_a/store.json & dir_b/store.json -> SPAN_AMBIGUOUS
+    ambig_snap = tmp_path / "external" / "store.json"
+    ambig_snap.parent.mkdir(parents=True, exist_ok=True)
+    ambig_snap.write_text(base_a, encoding="utf-8")
+    with pytest.raises(AgentHarnessError) as exc_amb:
+        apply_verified_store_patch(
+            ambig_snap,
+            verdict_path,
+            patch_path=patch_path,
+            campaign_path=camp_yaml,
+            repo_root=repo,
+        )
+    assert exc_amb.value.code == ErrorCode.SPAN_AMBIGUOUS
+
+    # 2. Mid-sync store failure rolls back 1st delete AND preserves snapshot on disk
+    class _FailingSecondDeleteStore(_InMemoryDuckStore):
+        def __init__(self, initial: dict[tuple[tuple[str, ...], str], dict[str, Any]]) -> None:
+            super().__init__(initial)
+            self._del_calls = 0
+
+        def delete(self, namespace: tuple[str, ...], key: str) -> None:
+            self._del_calls += 1
+            if self._del_calls == 2:
+                raise RuntimeError("Simulated store outage on second delete")
+            super().delete(namespace, key)
+
+    initial_data = {
+        (("ns",), "keep_me"): {"content": "Keep this."},
+        (("ns",), "drop_1"): {"content": "Bloat one."},
+        (("ns",), "drop_2"): {"content": "Bloat two."},
+    }
+    failing_store = _FailingSecondDeleteStore(initial_data)
+    target_out = tmp_path / "synced_a.json"
+    with pytest.raises(RuntimeError, match="Simulated store outage"):
+        apply_verified_store_patch(
+            repo / "dir_a/store.json",
+            verdict_path,
+            patch_path=patch_path,
+            campaign_path=camp_yaml,
+            repo_root=repo,
+            store=failing_store,
+            out_path=target_out,
+        )
+    # Rolled back: drop_1 restored in store, and target_out was never written
+    assert failing_store._data == initial_data
+    assert not target_out.exists()
+
+    # 3. Exact repo-relative match on multi-file patch succeeds cleanly
+    good_store = _InMemoryDuckStore(initial_data)
+    res_ok = apply_verified_store_patch(
+        repo / "dir_a/store.json",
+        verdict_path,
+        patch_path=patch_path,
+        campaign_path=camp_yaml,
+        repo_root=repo,
+        store=good_store,
+        out_path=target_out,
+    )
+    assert res_ok["items_total"] == 1
+    assert sorted(res_ok["deleted_keys"]) == ["ns::drop_1", "ns::drop_2"]
+    assert list(good_store._data.keys()) == [(("ns",), "keep_me")]
+    assert [it["key"] for it in json.loads(target_out.read_text(encoding="utf-8"))["items"]] == [
+        "keep_me"
+    ]
+
+    # 4. Disk write failure after store sync rolls back store
+    import prompt_prism.agent.adapters.langgraph as lg_mod
+
+    disk_fail_store = _InMemoryDuckStore(initial_data)
+    monkeypatch.setattr(
+        lg_mod,
+        "atomic_write_text",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("Simulated disk full")),
+    )
+    with pytest.raises(OSError, match="Simulated disk full"):
+        apply_verified_store_patch(
+            repo / "dir_a/store.json",
+            verdict_path,
+            patch_path=patch_path,
+            campaign_path=camp_yaml,
+            repo_root=repo,
+            store=disk_fail_store,
+            out_path=tmp_path / "never_written.json",
+        )
+    assert disk_fail_store._data == initial_data
+
+
+def test_langmem_build_payload_rejects_drifted_stale_store_header_and_no_mutation() -> None:
+    base_text = json.dumps(
+        {
+            "items": [
+                {"namespace": ["ns"], "key": "k1", "value": {"content": "Current rule."}}
+            ]
+        },
+        indent=2,
+    )
+    mod_text = json.dumps(
+        {
+            "items": [
+                {"namespace": ["ns"], "key": "k1", "value": {"content": "Updated rule."}}
+            ]
+        },
+        indent=2,
+    )
+    adapter = LangMemSurfaceAdapter()
+    orig_msgs = [
+        {
+            "role": "system",
+            "content": "# LangMem Store (memory/store.json)\n[ns :: k1] DRIFTED OLD RULE.",
+        },
+        {"role": "user", "content": "Hello"},
+    ]
+    orig_copy = json.dumps(orig_msgs)
+    with pytest.raises(AgentHarnessError) as exc_stale:
+        adapter.build_payload("memory/store.json", mod_text, base_text, orig_msgs, None)
+    assert exc_stale.value.code == ErrorCode.SPAN_NOT_FOUND
+    assert json.dumps(orig_msgs) == orig_copy

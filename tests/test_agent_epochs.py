@@ -738,3 +738,151 @@ class TestPersistenceAndOutcomes:
         with pytest.raises(AgentHarnessError) as schema_exc:
             mgr.load_epochs()
         assert schema_exc.value.code == ErrorCode.INVALID_SCHEMA
+
+
+def _mp_reuse_worker(args: tuple[str, int]) -> tuple[bool, str]:
+    ledger_str, worker_id = args
+    mgr = EpochHoldoutManager(Path(ledger_str))
+    try:
+        plan = mgr.prepare_epoch(
+            [],
+            base_alpha=0.05,
+            min_holdout_sessions=2,
+            alpha_policy=AlphaSpendingPolicy.BONFERRONI,
+            max_reuse_budget=3,
+            seed=100 + worker_id,
+        )
+        return True, plan.epoch_record.epoch_id
+    except AgentHarnessError as exc:
+        return False, exc.code.value
+
+
+def test_partition_usage_pins_origin_base_alpha_policy_and_budget(
+    tmp_path: Path,
+) -> None:
+    ledger = tmp_path / "pinned_epochs.json"
+    mgr = EpochHoldoutManager(ledger)
+    mgr.prepare_epoch(
+        _make_batch("pin", 6),
+        base_alpha=0.05,
+        min_holdout_sessions=2,
+        alpha_policy=AlphaSpendingPolicy.BONFERRONI,
+        max_reuse_budget=3,
+    )
+
+    # Inflating base_alpha on active partition reuse must fail closed
+    with pytest.raises(AgentHarnessError) as exc_alpha:
+        mgr.prepare_epoch(
+            [],
+            base_alpha=0.20,
+            min_holdout_sessions=2,
+            alpha_policy=AlphaSpendingPolicy.BONFERRONI,
+            max_reuse_budget=3,
+        )
+    assert exc_alpha.value.code == ErrorCode.HOLDOUT_BUDGET_EXHAUSTED
+
+    # Switching alpha_policy on active partition reuse must fail closed
+    with pytest.raises(AgentHarnessError) as exc_pol:
+        mgr.prepare_epoch(
+            [],
+            base_alpha=0.05,
+            min_holdout_sessions=2,
+            alpha_policy=AlphaSpendingPolicy.GEOMETRIC,
+            max_reuse_budget=3,
+        )
+    assert exc_pol.value.code == ErrorCode.HOLDOUT_BUDGET_EXHAUSTED
+
+    # Inflating max_reuse_budget on active partition reuse must fail closed
+    with pytest.raises(AgentHarnessError) as exc_budget:
+        mgr.prepare_epoch(
+            [],
+            base_alpha=0.05,
+            min_holdout_sessions=2,
+            alpha_policy=AlphaSpendingPolicy.BONFERRONI,
+            max_reuse_budget=10,
+        )
+    assert exc_budget.value.code == ErrorCode.HOLDOUT_BUDGET_EXHAUSTED
+
+    # Matching origin parameters succeeds on slot 2/3
+    plan2 = mgr.prepare_epoch(
+        [],
+        base_alpha=0.05,
+        min_holdout_sessions=2,
+        alpha_policy=AlphaSpendingPolicy.BONFERRONI,
+        max_reuse_budget=3,
+    )
+    assert plan2.epoch_record.holdout_reused is True
+    assert plan2.epoch_record.reuse_slot_index == 1
+    assert plan2.effective_alpha == pytest.approx(0.05 / 3.0)
+
+
+def test_prepare_epoch_two_phase_commit_does_not_burn_budget_on_abort(
+    tmp_path: Path,
+) -> None:
+    ledger = tmp_path / "two_phase.json"
+    mgr = EpochHoldoutManager(ledger)
+    batch = _make_batch("tp", 6)
+
+    staged1 = mgr.prepare_epoch(batch, min_holdout_sessions=2, commit=False)
+    assert not ledger.exists()
+    assert mgr.load_epochs() == []
+    assert mgr.seen_session_ids() == set()
+
+    # Re-staging the same batch after an aborted run sees zero filtered sessions
+    staged2 = mgr.prepare_epoch(batch, min_holdout_sessions=2, commit=False)
+    assert staged2.epoch_record.epoch_id == "epoch_0001"
+    assert staged2.new_session_count == len(batch)
+    assert staged2.warnings == []
+    assert staged2.epoch_record.holdout_partition_sha256 == staged1.epoch_record.holdout_partition_sha256
+
+    committed = mgr.commit_epoch(
+        staged2,
+        promoted=True,
+        verdict_sha256="a" * 64,
+    )
+    assert committed.epoch_id == "epoch_0001"
+    assert committed.promoted is True
+    assert committed.verdict_sha256 == "a" * 64
+    assert len(mgr.load_epochs()) == 1
+    assert len(mgr.seen_session_ids()) == 6
+
+    # Conflicting staged plan for the same epoch_id with different partition fails closed
+    conflicting_staged = mgr.prepare_epoch(
+        _make_batch("tp_alt", 6), min_holdout_sessions=2, commit=False
+    )
+    # Force stale epoch_id collision as in a concurrent race before commit
+    stale_conflict = conflicting_staged.model_copy(
+        update={
+            "epoch_record": conflicting_staged.epoch_record.model_copy(
+                update={"epoch_id": "epoch_0001", "epoch_index": 1}
+            )
+        }
+    )
+    with pytest.raises(AgentHarnessError) as exc_stale:
+        mgr.commit_epoch(stale_conflict, promoted=False)
+    assert exc_stale.value.code == ErrorCode.SPLIT_LEAKAGE
+
+
+def test_epoch_holdout_manager_multiprocess_race(tmp_path: Path) -> None:
+    import multiprocessing as mp
+
+    ledger = tmp_path / "mp_epochs.json"
+    mgr = EpochHoldoutManager(ledger)
+    mgr.prepare_epoch(
+        _make_batch("mp", 6),
+        base_alpha=0.05,
+        min_holdout_sessions=2,
+        alpha_policy=AlphaSpendingPolicy.BONFERRONI,
+        max_reuse_budget=3,
+    )
+
+    ctx = mp.get_context("spawn")
+    with ctx.Pool(processes=6) as pool:
+        results = pool.map(_mp_reuse_worker, [(str(ledger), i) for i in range(6)])
+
+    ok_ids = sorted(msg for ok, msg in results if ok)
+    fail_codes = [msg for ok, msg in results if not ok]
+    assert len(ok_ids) == 2
+    assert len(fail_codes) == 4
+    assert all(code == ErrorCode.HOLDOUT_BUDGET_EXHAUSTED.value for code in fail_codes)
+    assert len(mgr.load_epochs()) == 3

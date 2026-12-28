@@ -1017,3 +1017,330 @@ def test_runner_rate_limit_coordinator_litellm_pricing_budget_bound_and_locked_c
     )
     assert seen_cells == 8
     assert max_concurrent == 1
+
+
+def test_omitted_temperature_not_reinjected_in_litellm_client(monkeypatch) -> None:
+    import prompt_prism.agent.runner as runner_mod
+    from prompt_prism.agent.runner import build_default_litellm_client
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeLiteLLMClient:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.append(dict(kwargs))
+
+    monkeypatch.setattr(runner_mod, "LiteLLMClient", _FakeLiteLLMClient)
+
+    camp_no_temp = _make_campaign().model_copy(
+        update={"decoding_config": {"max_tokens": 512}}
+    )
+    build_default_litellm_client(camp_no_temp)
+    assert captured[-1]["temperature"] is None
+    assert captured[-1]["max_tokens"] == 512
+
+    camp_with_temp = _make_campaign().model_copy(
+        update={"decoding_config": {"temperature": 0.0, "max_tokens": 256}}
+    )
+    build_default_litellm_client(camp_with_temp)
+    assert captured[-1]["temperature"] == 0.0
+    assert captured[-1]["max_tokens"] == 256
+
+
+def test_replay_run_reports_and_optionally_fails_on_finish_reason_length_truncation() -> None:
+    trunc_client = _RecordingClient(
+        handler=lambda _p, _kw, _n: LLMResponse(
+            content="partial answer...",
+            token_usage={"prompt_tokens": 20, "completion_tokens": 1024},
+            metadata={"finish_reason": "length"},
+        )
+    )
+    camp = _make_campaign(max_workers=1)
+    res = run_replay_matrix(
+        camp,
+        {"inc": {"F1": 1}},
+        [_make_checkpoint(0)],
+        client=trunc_client,
+        arm_payload_builder=_simple_builder,
+    )
+    assert res.truncated_count == 1
+
+    with pytest.raises(AgentHarnessError) as exc_trunc:
+        run_replay_matrix(
+            camp,
+            {"inc": {"F1": 1}},
+            [_make_checkpoint(0)],
+            client=trunc_client,
+            arm_payload_builder=_simple_builder,
+            fail_on_truncation=True,
+        )
+    assert exc_trunc.value.code == ErrorCode.PROVIDER_ERROR
+
+
+def test_incumbent_triage_env_id_scoped_by_campaign_and_round() -> None:
+    from prompt_prism.agent.runner import env_id_incumbent_triage
+
+    assert env_id_incumbent_triage() == "incumbent_triage"
+    id_a1 = env_id_incumbent_triage("camp_a", "round_1")
+    id_b1 = env_id_incumbent_triage("camp_b", "round_1")
+    id_a2 = env_id_incumbent_triage("camp_a", "round_2")
+    assert len({id_a1, id_b1, id_a2, "incumbent_triage"}) == 4
+
+
+def test_litellm_client_anthropic_prompt_cache_injection_and_non_mutation(
+    monkeypatch,
+) -> None:
+    from prompt_prism.runner.client import LiteLLMClient
+
+    captured_calls: list[dict[str, Any]] = []
+
+    def _fake_completion(**kwargs: Any) -> dict[str, Any]:
+        captured_calls.append(copy.deepcopy(kwargs))
+        return {
+            "model": kwargs["model"],
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+        }
+
+    fake_litellm = types.ModuleType("litellm")
+    fake_litellm.completion = _fake_completion  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+
+    # 1. Invalid prompt_cache value fails cleanly
+    with pytest.raises(ValueError, match="prompt_cache"):
+        LiteLLMClient("anthropic/claude-haiku-4-5", prompt_cache="invalid")  # type: ignore[arg-type]
+
+    base_msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": "First system block."},
+        {"role": "system", "content": "Last static system block."},
+        {"role": "user", "content": "Run task 1."},
+    ]
+    base_tools = [copy.deepcopy(TOOL_READ), copy.deepcopy(TOOL_GREP)]
+    orig_msgs_snapshot = copy.deepcopy(base_msgs)
+    orig_tools_snapshot = copy.deepcopy(base_tools)
+
+    # 2. Default prompt_cache="off" preserves exact legacy payload
+    c_off = LiteLLMClient("anthropic/claude-haiku-4-5")
+    assert c_off.prompt_cache == "off"
+    c_off.generate(base_msgs, tools=base_tools)
+    assert captured_calls[-1]["messages"] == orig_msgs_snapshot
+    assert captured_calls[-1]["tools"] == orig_tools_snapshot
+
+    # 3. prompt_cache="auto" skips non-Anthropic models cleanly
+    c_gemini = LiteLLMClient("gemini/gemini-2.5-flash", prompt_cache="auto")
+    c_gemini.generate(base_msgs, tools=base_tools)
+    assert captured_calls[-1]["messages"] == orig_msgs_snapshot
+    assert captured_calls[-1]["tools"] == orig_tools_snapshot
+
+    c_openai = LiteLLMClient("openai/gpt-4o-mini", prompt_cache="auto")
+    c_openai.generate(base_msgs, tools=base_tools)
+    assert captured_calls[-1]["messages"] == orig_msgs_snapshot
+    assert captured_calls[-1]["tools"] == orig_tools_snapshot
+
+    # 4. prompt_cache="auto" on anthropic/* injects ephemeral cache_control on last system + last tool
+    c_auto = LiteLLMClient("anthropic/claude-haiku-4-5", prompt_cache="auto")
+    c_auto.generate(base_msgs, tools=base_tools)
+    sent_msgs = captured_calls[-1]["messages"]
+    sent_tools = captured_calls[-1]["tools"]
+    assert sent_msgs[0] == {"role": "system", "content": "First system block."}
+    assert sent_msgs[1] == {
+        "role": "system",
+        "content": [
+            {
+                "type": "text",
+                "text": "Last static system block.",
+                "cache_control": {"type": "ephemeral"},
+            }
+        ],
+    }
+    assert sent_msgs[2] == {"role": "user", "content": "Run task 1."}
+    assert "cache_control" not in sent_tools[0]
+    assert sent_tools[1]["cache_control"] == {"type": "ephemeral"}
+    # Caller inputs must NEVER be mutated
+    assert base_msgs == orig_msgs_snapshot
+    assert base_tools == orig_tools_snapshot
+
+    # 5. prompt_cache="anthropic" also supports list-based system content blocks without overwriting existing cache_control
+    list_msgs: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": [
+                {"type": "text", "text": "Part A"},
+                {"type": "text", "text": "Part B"},
+            ],
+        },
+        {"role": "user", "content": "Hello"},
+    ]
+    list_snapshot = copy.deepcopy(list_msgs)
+    c_anth = LiteLLMClient("custom/proxy-claude", prompt_cache="anthropic")
+    c_anth.generate(list_msgs)
+    sent_list = captured_calls[-1]["messages"]
+    assert "cache_control" not in sent_list[0]["content"][0]
+    assert sent_list[0]["content"][1]["cache_control"] == {"type": "ephemeral"}
+    assert list_msgs == list_snapshot
+
+
+def test_cache_aware_estimate_run_cost_and_spend_tracker_actual_usage(
+    monkeypatch, tmp_path
+) -> None:
+    import prompt_prism.agent.runner as runner_mod
+    from prompt_prism.agent.runner import prompt_cache_scope
+
+    camp = _make_campaign(
+        model_id="anthropic/claude-haiku-4-5",
+        decoding_config={"temperature": 0.0, "max_tokens": 256},
+        max_spend_usd=5.0,
+    )
+    spec_sha_before = camp.spec_sha256()
+    arms = [
+        ReplayArm(arm_id="arm_0", levels={"F1": 0}),
+        ReplayArm(arm_id="arm_1", levels={"F1": 1}),
+    ]
+    # Fixed-length prompts across all 10 checkpoints so analytical math is exact
+    checkpoints = [
+        _make_checkpoint(i, messages=[{"role": "user", "content": f"Perform task {i:02d}."}])
+        for i in range(10)
+    ]
+
+    # 1. Parameter validation
+    for bad_hit in (-0.01, 0.96, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="expected_prefix_cache_hit_rate"):
+            estimate_run_cost(
+                camp,
+                arms,
+                checkpoints,
+                arm_payload_builder=_simple_builder,
+                expected_prefix_cache_hit_rate=bad_hit,  # type: ignore[arg-type]
+            )
+    for bad_disc in (-0.05, 1.05, float("nan"), True):
+        with pytest.raises(ValueError, match="prefix_cache_read_discount"):
+            estimate_run_cost(
+                camp,
+                arms,
+                checkpoints,
+                arm_payload_builder=_simple_builder,
+                prefix_cache_read_discount=bad_disc,  # type: ignore[arg-type]
+            )
+
+    # 2. Default expected_prefix_cache_hit_rate=0.0 is bit-identical to explicit 0.0
+    est_default = estimate_run_cost(
+        camp,
+        arms,
+        checkpoints,
+        arm_payload_builder=_simple_builder,
+        pricing_override=(1.0, 5.0),
+    )
+    est_zero = estimate_run_cost(
+        camp,
+        arms,
+        checkpoints,
+        arm_payload_builder=_simple_builder,
+        pricing_override=(1.0, 5.0),
+        expected_prefix_cache_hit_rate=0.0,
+    )
+    assert est_default == est_zero
+
+    # 3. Exact cache-aware math: 1st call per arm = 1.25x create, remaining 9 calls per arm = (1 - 0.90)x read
+    est_cached = estimate_run_cost(
+        camp,
+        arms,
+        checkpoints,
+        arm_payload_builder=_simple_builder,
+        pricing_override=(1.0, 5.0),
+        expected_prefix_cache_hit_rate=0.80,
+        prefix_cache_read_discount=0.90,
+    )
+    assert est_cached.est_input_tokens == est_default.est_input_tokens
+    assert est_cached.est_output_tokens == est_default.est_output_tokens
+    per_cell_in = est_default.est_input_tokens / 20.0
+    # Each of the 2 arms: 1 * (0.20 + 1.25*0.80) + 9 * (0.20 + 0.10*0.80) = 1.20 + 2.52 = 3.72
+    expected_billable_in = 2 * per_cell_in * (1.20 + 9 * 0.28)
+    expected_high = round((expected_billable_in * 1.0 + 20 * 256 * 5.0) / 1_000_000.0, 6)
+    expected_mid = round((expected_billable_in * 1.0 + 20 * 256 * 5.0) / 1_000_000.0, 6)
+    expected_low = round((expected_billable_in * 1.0 + 20 * 64 * 5.0) / 1_000_000.0, 6)
+    assert est_cached.est_usd_low == pytest.approx(expected_low, abs=1e-6)
+    assert est_cached.est_usd == pytest.approx(expected_mid, abs=1e-6)
+    assert est_cached.est_usd_high == pytest.approx(expected_high, abs=1e-6)
+    assert est_cached.est_usd_high < est_default.est_usd_high
+
+    # 4. Single-checkpoint arm pays 1.25x creation surcharge with 0 reads (> uncached baseline)
+    est_single_uncached = estimate_run_cost(
+        camp,
+        [arms[0]],
+        [checkpoints[0]],
+        arm_payload_builder=_simple_builder,
+        pricing_override=(1.0, 0.0),
+    )
+    est_single_cached = estimate_run_cost(
+        camp,
+        [arms[0]],
+        [checkpoints[0]],
+        arm_payload_builder=_simple_builder,
+        pricing_override=(1.0, 0.0),
+        expected_prefix_cache_hit_rate=0.80,
+    )
+    assert est_single_cached.est_usd > est_single_uncached.est_usd
+
+    # 5. prompt_cache_scope("auto") activates cache-aware estimates for Anthropic and skips Gemini
+    with prompt_cache_scope("auto"):
+        est_scope_anth = estimate_run_cost(
+            camp,
+            arms,
+            checkpoints,
+            arm_payload_builder=_simple_builder,
+            pricing_override=(1.0, 5.0),
+        )
+    assert est_scope_anth == est_cached
+
+    gem_camp = _make_campaign(
+        model_id="gemini/gemini-2.5-flash",
+        decoding_config={"temperature": 0.0, "max_tokens": 256},
+    )
+    est_gem_off = estimate_run_cost(
+        gem_camp, arms, checkpoints, arm_payload_builder=_simple_builder
+    )
+    with prompt_cache_scope("auto"):
+        est_gem_auto = estimate_run_cost(
+            gem_camp, arms, checkpoints, arm_payload_builder=_simple_builder
+        )
+    assert est_gem_auto == est_gem_off
+
+    # 6. run_replay_matrix forwards prompt_cache to default LiteLLMClient and SpendTracker charges actual cache usage
+    constructed: list[dict[str, Any]] = []
+
+    class _StubCachedLiteLLM(LLMClient):
+        def __init__(self, **kwargs: Any) -> None:
+            constructed.append(dict(kwargs))
+            self.prompt_cache = kwargs.get("prompt_cache", "off")
+
+        def generate(self, prompt: Any, **kwargs: Any) -> LLMResponse:
+            # 1000 prompt_tokens = 200 uncached + 800 cache_read -> effective 280 input tokens at $1/1M = $0.00028
+            return LLMResponse(
+                content="ok",
+                token_usage={
+                    "prompt_tokens": 1000,
+                    "cache_read_tokens": 800,
+                    "cache_creation_tokens": 0,
+                    "completion_tokens": 0,
+                },
+            )
+
+    monkeypatch.setattr(runner_mod, "LiteLLMClient", _StubCachedLiteLLM)
+    tracker = SpendTracker(budget_usd=0.0005)
+    with pytest.raises(AgentHarnessError) as exc_budget:
+        run_replay_matrix(
+            camp,
+            [arms[0]],
+            checkpoints[:3],
+            cache_path=tmp_path / "cached_budget.db",
+            arm_payload_builder=_simple_builder,
+            pricing_override=(1.0, 0.0),
+            spend_tracker=tracker,
+            prompt_cache="anthropic",
+            enforce_cost_gate=True,
+        )
+    # 2 cells * $0.00028 = $0.00056 >= $0.0005 -> SpendTracker aborts before cell 3!
+    assert exc_budget.value.code == ErrorCode.COST_LIMIT_EXCEEDED
+    assert constructed[-1]["prompt_cache"] == "anthropic"
+    assert tracker.charged_cells == 2
+    assert tracker.spent_usd == pytest.approx(0.00056, abs=1e-6)
+    assert camp.spec_sha256() == spec_sha_before

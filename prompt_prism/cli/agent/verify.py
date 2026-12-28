@@ -51,13 +51,32 @@ def _handle_verify_promotion(args: argparse.Namespace) -> Tuple[Dict[str, Any], 
                 },
             )
 
-    audit = AgentAudit.from_campaign(repo_root, campaign_path)
-    result = audit.verify_promotion(
-        verdict_path,
-        patch_path,
-        base_ref=args.base_ref,
-        min_tier=args.min_tier,
-    )
+    epoch_ledger = getattr(args, "epoch_ledger", None)
+    holdout_ledger = getattr(args, "holdout_ledger", None)
+    if epoch_ledger is not None or holdout_ledger is not None:
+        from ...agent._audit_verify import (
+            load_campaign_yaml,
+            verify_promotion_artifacts,
+        )
+
+        result = verify_promotion_artifacts(
+            repo_root,
+            load_campaign_yaml(campaign_path),
+            verdict_path,
+            patch_path,
+            base_ref=args.base_ref,
+            min_tier=args.min_tier,
+            epoch_ledger_path=epoch_ledger,
+            holdout_ledger_path=holdout_ledger,
+        )
+    else:
+        audit = AgentAudit.from_campaign(repo_root, campaign_path)
+        result = audit.verify_promotion(
+            verdict_path,
+            patch_path,
+            base_ref=args.base_ref,
+            min_tier=args.min_tier,
+        )
 
     _log(
         f"VERIFIED promotion for '{result.campaign_id}' at {result.base_ref} "
@@ -128,6 +147,18 @@ def register_verify_subcommands(
         choices=list(tier_choices),
         default=default_tier,
         help="Minimum required evidence tier (default: confirmation-validated)",
+    )
+    p_verify.add_argument(
+        "--epoch-ledger",
+        type=str,
+        default=None,
+        help="Optional epoch_ledger.json path for offline verdict/partition lineage verification (default: none)",
+    )
+    p_verify.add_argument(
+        "--holdout-ledger",
+        type=str,
+        default=None,
+        help="Optional holdout_ledger.json path for offline holdout lease verification (default: none)",
     )
     p_verify.set_defaults(_handler=lambda a: _run_handler(_handle_verify_promotion, a))
 

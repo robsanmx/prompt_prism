@@ -422,6 +422,7 @@ class CampaignSpecV1(_VersionedModel):
     def _check_invariants(self) -> CampaignSpecV1:
         seen: set[str] = set()
         artifacts = set(self.artifact_paths)
+        file_surfaces: dict[str, SurfaceType] = {}
         for factor in self.factors:
             if factor.factor_id in seen:
                 raise ValueError(f"Duplicate factor_id {factor.factor_id!r}.")
@@ -430,6 +431,14 @@ class CampaignSpecV1(_VersionedModel):
                 raise ValueError(
                     f"Factor {factor.factor_id!r} references undeclared path {factor.file_path!r}."
                 )
+            prev_surface = file_surfaces.get(factor.file_path)
+            if prev_surface is not None and prev_surface != factor.surface_type:
+                raise ValueError(
+                    f"Mixed surface_type on {factor.file_path!r}: "
+                    f"{prev_surface.value!r} vs {factor.surface_type.value!r} "
+                    f"(factor {factor.factor_id!r})."
+                )
+            file_surfaces[factor.file_path] = factor.surface_type
         confirm_floor = max(
             TIER1_MIN_SESSIONS,
             _min_bounded_items_for_margin(self.alpha, self.equivalence_margin),
@@ -460,6 +469,77 @@ class CampaignSpecV1(_VersionedModel):
                 f"{self.target_evidence_tier.value} requires min_confirm_sessions >= {min_valid_floor}, got {self.min_confirm_sessions}."
             )
         return self
+
+    @staticmethod
+    def _default_min_confirm_floor(
+        *,
+        alpha: float,
+        equivalence_margin: float,
+        epsilon_stability: float,
+        target_evidence_tier: EvidenceTier,
+    ) -> int:
+        confirm_floor = max(
+            TIER1_MIN_SESSIONS,
+            _min_bounded_items_for_margin(alpha, equivalence_margin),
+        )
+        stab_floor = max(
+            TIER2_MIN_SESSIONS,
+            confirm_floor,
+            cert_min_n_zero_flip(alpha, epsilon_stability),
+        )
+        return {
+            EvidenceTier.CONTRACT_VERIFIED: 0,
+            EvidenceTier.SMOKE_NO_REGRESSION: TIER1_MIN_SESSIONS,
+            EvidenceTier.CONFIRMATION_VALIDATED: confirm_floor,
+            EvidenceTier.STABILITY_CERTIFIED: stab_floor,
+        }[target_evidence_tier]
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> CampaignSpecV1:
+        """Keep auto-computed ``min_confirm_sessions`` in sync when margin/alpha/tier is updated via ``model_copy``."""
+        eff_update: dict[str, Any] | None = dict(update) if update is not None else None
+        if eff_update and "min_confirm_sessions" not in eff_update:
+            floor_keys = {
+                "alpha",
+                "equivalence_margin",
+                "epsilon_stability",
+                "target_evidence_tier",
+            }
+            if floor_keys.intersection(eff_update):
+                old_default = self._default_min_confirm_floor(
+                    alpha=self.alpha,
+                    equivalence_margin=self.equivalence_margin,
+                    epsilon_stability=self.epsilon_stability,
+                    target_evidence_tier=self.target_evidence_tier,
+                )
+                if self.min_confirm_sessions == old_default:
+                    raw_tier = eff_update.get(
+                        "target_evidence_tier", self.target_evidence_tier
+                    )
+                    new_tier = (
+                        raw_tier
+                        if isinstance(raw_tier, EvidenceTier)
+                        else EvidenceTier(raw_tier)
+                    )
+                    eff_update["min_confirm_sessions"] = self._default_min_confirm_floor(
+                        alpha=float(eff_update.get("alpha", self.alpha)),
+                        equivalence_margin=float(
+                            eff_update.get(
+                                "equivalence_margin", self.equivalence_margin
+                            )
+                        ),
+                        epsilon_stability=float(
+                            eff_update.get(
+                                "epsilon_stability", self.epsilon_stability
+                            )
+                        ),
+                        target_evidence_tier=new_tier,
+                    )
+        return super().model_copy(update=eff_update, deep=deep)
 
     def attainable_tier(self, n_sessions: int) -> EvidenceTier:
         smoke_floor = (
@@ -879,14 +959,25 @@ class VerdictV1(_VersionedModel):
                 raise ValueError(
                     f"promotable {self.evidence_tier.value} verdict requires n_confirm_sessions >= {min_n}."
                 )
-            if (
-                self.evidence_tier.rank >= EvidenceTier.CONFIRMATION_VALIDATED.rank
-                and self.noninferiority_p_value is not None
-                and not self.noninferiority_passed
-            ):
-                raise ValueError(
-                    f"promotable {self.evidence_tier.value} verdict requires noninferiority_passed=True."
-                )
+            if self.evidence_tier.rank >= EvidenceTier.CONFIRMATION_VALIDATED.rank:
+                schema_major = int(self.schema_version.split(".", 1)[0])
+                if schema_major >= 3:
+                    if (
+                        self.noninferiority_p_value is None
+                        or not self.noninferiority_passed
+                    ):
+                        raise ValueError(
+                            f"promotable {self.evidence_tier.value} verdict "
+                            "(schema_version >= 3.0.0) requires noninferiority_p_value "
+                            "and noninferiority_passed=True."
+                        )
+                elif (
+                    self.noninferiority_p_value is not None
+                    and not self.noninferiority_passed
+                ):
+                    raise ValueError(
+                        f"promotable {self.evidence_tier.value} verdict requires noninferiority_passed=True."
+                    )
             if (
                 self.evidence_tier == EvidenceTier.STABILITY_CERTIFIED
                 and not _is_passing_stability_certificate(self.stability_certificate)
@@ -902,14 +993,19 @@ class VerdictV1(_VersionedModel):
             and math.isfinite(self.quality_ci95[1])
             and self.quality_ci95[1] < 0.0
         )
-        ni_ok = (
-            True
-            if (
-                min_tier.rank < EvidenceTier.CONFIRMATION_VALIDATED.rank
-                or self.noninferiority_p_value is None
+        schema_major = int(self.schema_version.split(".", 1)[0])
+        if min_tier.rank < EvidenceTier.CONFIRMATION_VALIDATED.rank:
+            ni_ok = True
+        elif schema_major >= 3:
+            ni_ok = self.noninferiority_p_value is not None and bool(
+                self.noninferiority_passed
             )
-            else bool(self.noninferiority_passed)
-        )
+        else:
+            ni_ok = (
+                True
+                if self.noninferiority_p_value is None
+                else bool(self.noninferiority_passed)
+            )
         cert_ok = (
             True
             if min_tier != EvidenceTier.STABILITY_CERTIFIED

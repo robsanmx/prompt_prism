@@ -2004,10 +2004,13 @@ class LangMemSurfaceAdapter:
             _render_store_context(rel_path, base_text) if base_text is not None else None
         )
 
+        out_messages = copy.deepcopy(messages)
+        out_tools = copy.deepcopy(tools)
+
         replaced = False
         if base_text:
             for role in ("system", "tool"):
-                for msg in messages:
+                for msg in out_messages:
                     if msg.get("role") != role or not isinstance(msg.get("content"), str):
                         continue
                     if base_text in msg["content"]:
@@ -2026,10 +2029,25 @@ class LangMemSurfaceAdapter:
                     break
 
         if not replaced:
+            stale_header = f"# LangMem Store ({rel_path})"
+            for role in ("system", "tool"):
+                for msg in out_messages:
+                    content = msg.get("content")
+                    if (
+                        msg.get("role") == role
+                        and isinstance(content, str)
+                        and stale_header in content
+                    ):
+                        raise AgentHarnessError.from_code(
+                            ErrorCode.SPAN_NOT_FOUND,
+                            f"Stale or drifted LangMem store {rel_path!r} already present in {role!r} "
+                            "message without verbatim base match; refusing to append duplicate.",
+                            {"file_path": rel_path, "role": role, "marker": stale_header},
+                        )
             sys_msg = next(
                 (
                     m
-                    for m in messages
+                    for m in out_messages
                     if m.get("role") == "system" and isinstance(m.get("content"), str)
                 ),
                 None,
@@ -2041,8 +2059,8 @@ class LangMemSurfaceAdapter:
                     else rendered_mod
                 )
             else:
-                messages.insert(0, {"role": "system", "content": rendered_mod})
-        return messages, tools
+                out_messages.insert(0, {"role": "system", "content": rendered_mod})
+        return out_messages, out_tools
 
     def infer_levels(
         self,
@@ -2227,6 +2245,163 @@ def _extract_patch_target_paths(patch_text: str) -> list[str]:
     return [m.group(1).strip() for m in _PATCH_HEADER_RE.finditer(patch_text)]
 
 
+def _extract_single_file_patch(patch_text: str, target_rel: str) -> bytes:
+    """Slice out only the ``diff --git`` section targeting ``target_rel`` from a unified diff."""
+    lines = patch_text.splitlines(keepends=True)
+    sections: list[list[str]] = []
+    cur: list[str] = []
+    for line in lines:
+        if line.startswith("diff --git "):
+            if cur:
+                sections.append(cur)
+            cur = [line]
+        elif cur:
+            cur.append(line)
+    if cur:
+        sections.append(cur)
+    expected_header = f"diff --git a/{target_rel} b/{target_rel}"
+    matched = [
+        "".join(sec)
+        for sec in sections
+        if sec[0].rstrip("\r\n") == expected_header
+    ]
+    return "".join(matched).encode("utf-8")
+
+
+def _detect_json_indent(text: str) -> int:
+    match = re.search(r"\n( +)\S", text)
+    return len(match.group(1)) if match else 2
+
+
+def _remove_pruned_empty_items_from_snapshot(
+    raw_json: str,
+    deleted_empty_keys: set[tuple[tuple[str, ...], str]],
+) -> str:
+    """Remove empty-string pruned items from a LangMem snapshot JSON so disk and store stay consistent."""
+    if not deleted_empty_keys:
+        return raw_json
+    doc = json.loads(raw_json)
+    if isinstance(doc, list):
+        doc = [
+            entry
+            for entry in doc
+            if not (
+                isinstance(entry, Mapping)
+                and (
+                    _normalize_namespace(entry.get("namespace", ())),
+                    _clean_non_empty_str(entry.get("key")) or "",
+                )
+                in deleted_empty_keys
+            )
+        ]
+    elif isinstance(doc, dict) and isinstance(doc.get("items"), list):
+        doc = copy.deepcopy(doc)
+        doc["items"] = [
+            entry
+            for entry in doc["items"]
+            if not (
+                isinstance(entry, Mapping)
+                and (
+                    _normalize_namespace(entry.get("namespace", ())),
+                    _clean_non_empty_str(entry.get("key")) or "",
+                )
+                in deleted_empty_keys
+            )
+        ]
+    elif isinstance(doc, dict):
+        doc = copy.deepcopy(doc)
+        container = (
+            doc["namespaces"]
+            if isinstance(doc.get("namespaces"), dict)
+            else doc
+        )
+        ignored_meta_keys = frozenset(
+            {"schema_version", "version", "metadata", "store_id", "updated_at", "created_at"}
+        )
+        for ns_raw, ns_map in list(container.items()):
+            if ns_raw in ignored_meta_keys or not isinstance(ns_map, dict):
+                continue
+            ns = _normalize_namespace(ns_raw)
+            for item_key in list(ns_map.keys()):
+                if (ns, str(item_key)) in deleted_empty_keys:
+                    del ns_map[item_key]
+    return json.dumps(
+        doc,
+        indent=_detect_json_indent(raw_json),
+        ensure_ascii=raw_json.isascii(),
+    ) + ("\n" if raw_json.endswith("\n") else "")
+
+
+def _snapshot_store_values(
+    store: Any,
+    keys: Sequence[tuple[tuple[str, ...], str]],
+    before_items: Mapping[tuple[tuple[str, ...], str], _StoreItemView],
+) -> dict[tuple[tuple[str, ...], str], tuple[bool, Any]]:
+    """Capture pre-mutation ``(exists, value)`` per ``(namespace, key)`` for rollback safety."""
+    snapshots: dict[tuple[tuple[str, ...], str], tuple[bool, Any]] = {}
+    get_fn = getattr(store, "get", None)
+    search_fn = getattr(store, "search", None)
+    searched_ns_cache: dict[tuple[str, ...], dict[str, Any]] = {}
+
+    for ns, key in keys:
+        if callable(get_fn):
+            try:
+                found = get_fn(ns, key)
+                if found is None:
+                    snapshots[(ns, key)] = (False, None)
+                elif hasattr(found, "value"):
+                    snapshots[(ns, key)] = (True, copy.deepcopy(getattr(found, "value")))
+                else:
+                    snapshots[(ns, key)] = (True, copy.deepcopy(found))
+                continue
+            except Exception:
+                pass
+        if callable(search_fn):
+            if ns not in searched_ns_cache:
+                ns_map: dict[str, Any] = {}
+                try:
+                    for item in search_fn(ns):
+                        if hasattr(item, "key") and hasattr(item, "value"):
+                            ns_map[str(getattr(item, "key"))] = copy.deepcopy(
+                                getattr(item, "value")
+                            )
+                        elif isinstance(item, Mapping) and "key" in item and "value" in item:
+                            ns_map[str(item["key"])] = copy.deepcopy(item["value"])
+                except Exception:
+                    ns_map = {}
+                searched_ns_cache[ns] = ns_map
+            if key in searched_ns_cache[ns]:
+                snapshots[(ns, key)] = (True, copy.deepcopy(searched_ns_cache[ns][key]))
+                continue
+            if ns in searched_ns_cache:
+                snapshots[(ns, key)] = (False, None)
+                continue
+        if (ns, key) in before_items:
+            snapshots[(ns, key)] = (True, copy.deepcopy(before_items[(ns, key)].value))
+        else:
+            snapshots[(ns, key)] = (False, None)
+    return snapshots
+
+
+def _rollback_store_ops(
+    store: Any,
+    applied_ops: Sequence[tuple[tuple[str, ...], str, bool, Any]],
+) -> None:
+    """Best-effort reverse rollback of already-applied ``BaseStore`` mutations."""
+    put_fn = getattr(store, "put", None)
+    delete_fn = getattr(store, "delete", None)
+    for ns, key, prev_exists, prev_val in reversed(applied_ops):
+        try:
+            if prev_exists:
+                if callable(put_fn):
+                    put_fn(ns, key, copy.deepcopy(prev_val))
+            else:
+                if callable(delete_fn):
+                    delete_fn(ns, key)
+        except Exception:
+            pass
+
+
 def apply_verified_store_patch(
     snapshot_path: Path | str,
     verdict_path: Path | str,
@@ -2238,12 +2413,16 @@ def apply_verified_store_patch(
     min_tier: EvidenceTier | str = EvidenceTier.CONFIRMATION_VALIDATED,
     store: Any = None,
     out_path: Path | str | None = None,
+    allow_unverified_bundle: bool = False,
 ) -> dict[str, Any]:
-    """Fail-closed offline verification + patch application for a LangMem store snapshot.
+    """Fail-closed offline verification + transactional patch application for a LangMem store snapshot.
 
-    Refuses unpromoted, unsafe, or hash-mismatched verdicts. When an optional
-    duck-typed ``BaseStore`` (exposing ``put(namespace, key, value)`` and
-    ``delete(namespace, key)``) is provided, syncs only the verified mutations.
+    Refuses unpromoted, unsafe, or hash-mismatched verdicts. Requires ``campaign_path``
+    and ``repo_root`` by default so full cryptographic bundle, schema, and locklist
+    verification runs before mutating disk or ``store`` (set ``allow_unverified_bundle=True``
+    only for explicit offline opt-out). When a duck-typed ``BaseStore`` (exposing
+    ``put(namespace, key, value)`` and ``delete(namespace, key)``) is provided, syncs
+    mutations transactionally with rollback on error before writing the cleaned snapshot.
     """
     snap_file = Path(snapshot_path)
     if not snap_file.is_file():
@@ -2314,8 +2493,20 @@ def apply_verified_store_patch(
             },
         )
 
-    # Full repo-level cryptographic + locklist verification when campaign & repo_root are supplied
-    if campaign_path is not None and repo_root is not None:
+    campaign = None
+    if campaign_path is None or repo_root is None:
+        if not allow_unverified_bundle:
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                "apply_verified_store_patch requires both campaign_path and repo_root for full "
+                "cryptographic bundle and locklist verification (pass allow_unverified_bundle=True "
+                "only for explicit offline opt-out).",
+                {
+                    "has_campaign_path": campaign_path is not None,
+                    "has_repo_root": repo_root is not None,
+                },
+            )
+    else:
         campaign = load_campaign_yaml(Path(campaign_path))
         verify_promotion_artifacts(
             Path(repo_root),
@@ -2335,20 +2526,66 @@ def apply_verified_store_patch(
     patch_text = patch_bytes.decode("utf-8")
     if patch_text.strip():
         targets = _extract_patch_target_paths(patch_text)
-        matched_rel = next(
-            (t for t in targets if Path(t).name == snap_file.name), None
-        )
-        if matched_rel is None:
-            raise AgentHarnessError.from_code(
-                ErrorCode.ARTIFACT_HASH_MISMATCH,
-                f"candidate.patch does not target snapshot {snap_file.name!r} (targets={targets}).",
+        matched_rel: str | None = None
+        if repo_root is not None:
+            resolved_root = Path(repo_root).resolve()
+            resolved_snap = snap_file.resolve()
+            if resolved_snap.is_relative_to(resolved_root):
+                exact_rel = resolved_snap.relative_to(resolved_root).as_posix()
+                if exact_rel in targets:
+                    matched_rel = exact_rel
+                elif campaign is not None and exact_rel in campaign.artifact_paths:
+                    matched_rel = None
+                else:
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.ARTIFACT_HASH_MISMATCH,
+                        f"candidate.patch does not target repo-relative snapshot {exact_rel!r} (targets={targets}).",
+                        {"snapshot_rel_path": exact_rel, "targets": targets},
+                    )
+            else:
+                name_matches = [t for t in targets if Path(t).name == snap_file.name]
+                if len(name_matches) > 1:
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.SPAN_AMBIGUOUS,
+                        f"Snapshot basename {snap_file.name!r} ambiguously matches multiple patch targets: {name_matches}.",
+                        {"snapshot_name": snap_file.name, "matches": name_matches},
+                    )
+                if len(name_matches) == 1:
+                    matched_rel = name_matches[0]
+                elif campaign is not None and any(
+                    Path(p).name == snap_file.name for p in campaign.artifact_paths
+                ):
+                    matched_rel = None
+                else:
+                    raise AgentHarnessError.from_code(
+                        ErrorCode.ARTIFACT_HASH_MISMATCH,
+                        f"candidate.patch does not target snapshot {snap_file.name!r} (targets={targets}).",
+                    )
+        else:
+            name_matches = [t for t in targets if Path(t).name == snap_file.name]
+            if len(name_matches) > 1:
+                raise AgentHarnessError.from_code(
+                    ErrorCode.SPAN_AMBIGUOUS,
+                    f"Snapshot basename {snap_file.name!r} ambiguously matches multiple patch targets: {name_matches}.",
+                    {"snapshot_name": snap_file.name, "matches": name_matches},
+                )
+            if not name_matches:
+                raise AgentHarnessError.from_code(
+                    ErrorCode.ARTIFACT_HASH_MISMATCH,
+                    f"candidate.patch does not target snapshot {snap_file.name!r} (targets={targets}).",
+                )
+            matched_rel = name_matches[0]
+
+        if matched_rel is not None:
+            single_patch_bytes = _extract_single_file_patch(patch_text, matched_rel)
+            patched_map = _apply_patch_in_temp_dir(
+                {matched_rel: base_text},
+                single_patch_bytes,
+                allowed_patch_paths={matched_rel},
             )
-        patched_map = _apply_patch_in_temp_dir(
-            {matched_rel: base_text},
-            patch_bytes,
-            allowed_patch_paths={matched_rel},
-        )
-        new_text = patched_map[matched_rel]
+            new_text = patched_map[matched_rel]
+        else:
+            new_text = base_text
     else:
         new_text = base_text
 
@@ -2357,12 +2594,11 @@ def apply_verified_store_patch(
         for it in _parse_store_items(snap_file.name, new_text)
     }
 
-    dest = Path(out_path) if out_path is not None else snap_file
-    atomic_write_text(dest, new_text)
-
     added_keys: list[str] = []
     updated_keys: list[str] = []
     deleted_keys: list[str] = []
+    deleted_empty_keys: set[tuple[tuple[str, ...], str]] = set()
+    planned_store_ops: list[tuple[str, tuple[str, ...], str, Any]] = []
 
     all_keys = sorted(set(before_items) | set(after_items))
     for ns, key in all_keys:
@@ -2371,28 +2607,58 @@ def apply_verified_store_patch(
         a_item = after_items.get((ns, key))
         if b_item is None and a_item is not None:
             added_keys.append(label)
-            if store is not None and callable(getattr(store, "put", None)):
-                store.put(ns, key, copy.deepcopy(a_item.value))
+            planned_store_ops.append(("put", ns, key, copy.deepcopy(a_item.value)))
         elif a_item is None and b_item is not None:
             deleted_keys.append(label)
-            if store is not None and callable(getattr(store, "delete", None)):
-                store.delete(ns, key)
+            planned_store_ops.append(("delete", ns, key, None))
         elif b_item is not None and a_item is not None and b_item.value != a_item.value:
             if a_item.text_value is not None and not a_item.text_value.strip():
                 deleted_keys.append(label)
-                if store is not None and callable(getattr(store, "delete", None)):
-                    store.delete(ns, key)
+                deleted_empty_keys.add((ns, key))
+                planned_store_ops.append(("delete", ns, key, None))
             else:
                 updated_keys.append(label)
-                if store is not None and callable(getattr(store, "put", None)):
-                    store.put(ns, key, copy.deepcopy(a_item.value))
+                planned_store_ops.append(("put", ns, key, copy.deepcopy(a_item.value)))
+
+    cleaned_text = _remove_pruned_empty_items_from_snapshot(
+        new_text, deleted_empty_keys
+    )
+    cleaned_items = _parse_store_items(snap_file.name, cleaned_text)
+
+    dest = Path(out_path) if out_path is not None else snap_file
+    applied_ops: list[tuple[tuple[str, ...], str, bool, Any]] = []
+
+    if store is not None and planned_store_ops:
+        affected_keys = [(ns, key) for _, ns, key, _ in planned_store_ops]
+        pre_snapshots = _snapshot_store_values(store, affected_keys, before_items)
+        put_fn = getattr(store, "put", None)
+        delete_fn = getattr(store, "delete", None)
+        try:
+            for op, ns, key, val in planned_store_ops:
+                prev_exists, prev_val = pre_snapshots[(ns, key)]
+                if op == "put" and callable(put_fn):
+                    put_fn(ns, key, copy.deepcopy(val))
+                    applied_ops.append((ns, key, prev_exists, prev_val))
+                elif op == "delete" and callable(delete_fn):
+                    delete_fn(ns, key)
+                    applied_ops.append((ns, key, prev_exists, prev_val))
+        except Exception:
+            _rollback_store_ops(store, applied_ops)
+            raise
+
+    try:
+        atomic_write_text(dest, cleaned_text)
+    except Exception:
+        if store is not None and applied_ops:
+            _rollback_store_ops(store, applied_ops)
+        raise
 
     return {
         "verified": True,
         "verdict_sha256": verdict.verdict_sha256(),
         "candidate_patch_sha256": actual_patch_sha,
         "snapshot_path": str(dest),
-        "items_total": len(after_items),
+        "items_total": len(cleaned_items),
         "added_keys": added_keys,
         "updated_keys": updated_keys,
         "deleted_keys": deleted_keys,

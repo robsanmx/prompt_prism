@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+from contextvars import ContextVar
 import importlib
 import json
 import math
@@ -12,14 +13,19 @@ import sys
 import threading
 import warnings
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..core.llm import LLMClient, LLMResponse
 from ..core.retry import RateLimitCoordinator, call_with_retry, is_retryable_response
 from ..runner.cache import ResponseCache
-from ..runner.client import LiteLLMClient
+from ..runner.client import (
+    VALID_PROMPT_CACHE_MODES,
+    LiteLLMClient,
+    PromptCacheMode,
+    is_anthropic_prompt_cache_active,
+)
 from .errors import AgentHarnessError, ErrorCode
 from .models import CampaignSpecV1, CheckpointRecordV1
 
@@ -69,6 +75,94 @@ DEFAULT_MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
 }
 FALLBACK_PRICING_PER_1M: tuple[float, float] = (10.00, 40.00)
 TAIL_RETRY_MAX_FRACTION: float = 0.05
+DEFAULT_ANTHROPIC_PREFIX_CACHE_HIT_RATE: float = 0.80
+DEFAULT_PREFIX_CACHE_READ_DISCOUNT: float = 0.90
+MAX_PREFIX_CACHE_HIT_RATE: float = 0.95
+_PREFIX_CACHE_WRITE_MULTIPLIER: float = 1.25
+
+_ACTIVE_PROMPT_CACHE: ContextVar[PromptCacheMode] = ContextVar(
+    "_ACTIVE_PROMPT_CACHE", default="off"
+)
+
+
+@contextlib.contextmanager
+def prompt_cache_scope(mode: PromptCacheMode) -> Iterator[None]:
+    """Bind a CLI/call-scoped ``prompt_cache`` mode for pre-flight budgeting & default clients."""
+    if not isinstance(mode, str) or mode not in VALID_PROMPT_CACHE_MODES:
+        raise ValueError(
+            f"prompt_cache must be one of {VALID_PROMPT_CACHE_MODES}, got {mode!r}."
+        )
+    token = _ACTIVE_PROMPT_CACHE.set(mode)
+    try:
+        yield
+    finally:
+        _ACTIVE_PROMPT_CACHE.reset(token)
+
+
+def _validate_prefix_cache_params(
+    expected_prefix_cache_hit_rate: float,
+    prefix_cache_read_discount: float,
+) -> tuple[float, float]:
+    if (
+        isinstance(expected_prefix_cache_hit_rate, bool)
+        or not isinstance(expected_prefix_cache_hit_rate, (int, float))
+        or not math.isfinite(float(expected_prefix_cache_hit_rate))
+        or not (0.0 <= float(expected_prefix_cache_hit_rate) <= MAX_PREFIX_CACHE_HIT_RATE)
+    ):
+        raise ValueError(
+            f"expected_prefix_cache_hit_rate must be a finite float in "
+            f"[0.0, {MAX_PREFIX_CACHE_HIT_RATE}], got {expected_prefix_cache_hit_rate!r}."
+        )
+    if (
+        isinstance(prefix_cache_read_discount, bool)
+        or not isinstance(prefix_cache_read_discount, (int, float))
+        or not math.isfinite(float(prefix_cache_read_discount))
+        or not (0.0 <= float(prefix_cache_read_discount) <= 1.0)
+    ):
+        raise ValueError(
+            f"prefix_cache_read_discount must be a finite float in [0.0, 1.0], "
+            f"got {prefix_cache_read_discount!r}."
+        )
+    return float(expected_prefix_cache_hit_rate), float(prefix_cache_read_discount)
+
+
+def _resolve_effective_prompt_cache_mode(
+    *,
+    client: LLMClient | None = None,
+    prompt_cache: PromptCacheMode | None = None,
+) -> PromptCacheMode:
+    if prompt_cache is not None:
+        if (
+            not isinstance(prompt_cache, str)
+            or prompt_cache not in VALID_PROMPT_CACHE_MODES
+        ):
+            raise ValueError(
+                f"prompt_cache must be one of {VALID_PROMPT_CACHE_MODES}, "
+                f"got {prompt_cache!r}."
+            )
+        return prompt_cache
+    if client is not None:
+        raw = getattr(client, "prompt_cache", None)
+        if isinstance(raw, str) and raw in VALID_PROMPT_CACHE_MODES:
+            return cast(PromptCacheMode, raw)
+    return _ACTIVE_PROMPT_CACHE.get()
+
+
+def _resolve_effective_prefix_cache_hit_rate(
+    model_id: str,
+    explicit_hit_rate: float,
+    *,
+    client: LLMClient | None = None,
+    prompt_cache: PromptCacheMode | None = None,
+) -> float:
+    if explicit_hit_rate > 0.0:
+        return explicit_hit_rate
+    eff_mode = _resolve_effective_prompt_cache_mode(
+        client=client, prompt_cache=prompt_cache
+    )
+    if is_anthropic_prompt_cache_active(model_id, eff_mode):
+        return DEFAULT_ANTHROPIC_PREFIX_CACHE_HIT_RATE
+    return 0.0
 
 
 class SpendTracker:
@@ -161,8 +255,12 @@ class SpendTracker:
             return total
 
 
-def env_id_incumbent_triage() -> str:
-    return "incumbent_triage"
+def env_id_incumbent_triage(
+    campaign_id: str | None = None, round_id: str | None = None
+) -> str:
+    if campaign_id is None and round_id is None:
+        return "incumbent_triage"
+    return f"incumbent_triage:{campaign_id or ''}:{round_id or ''}"
 
 
 def env_id_screen_control(campaign_id: str, round_id: str) -> str:
@@ -261,6 +359,7 @@ class ReplayRunResult(BaseModel):
     cached_count: int = 0
     live_count: int = 0
     tail_retried_count: int = 0
+    truncated_count: int = 0
     actual_cost_usd: float = 0.0
     cache_hit_ratio: float = 0.0
     returned_model_versions: list[str] = Field(default_factory=list)
@@ -456,6 +555,25 @@ def _compute_cell_cost_usd(
                 pass
     prompt_tokens = int(resp.token_usage.get("prompt_tokens", 0) or 0)
     completion_tokens = int(resp.token_usage.get("completion_tokens", 0) or 0)
+    cache_read = max(0, int(resp.token_usage.get("cache_read_tokens", 0) or 0))
+    cache_create = max(0, int(resp.token_usage.get("cache_creation_tokens", 0) or 0))
+    if cache_read > 0 or cache_create > 0:
+        uncached_prompt = (
+            prompt_tokens - cache_read - cache_create
+            if cache_read + cache_create <= prompt_tokens
+            else prompt_tokens
+        )
+        is_anthropic = is_anthropic_prompt_cache_active(model_id, "auto")
+        read_mult = (
+            1.0 - DEFAULT_PREFIX_CACHE_READ_DISCOUNT if is_anthropic else 0.50
+        )
+        write_mult = _PREFIX_CACHE_WRITE_MULTIPLIER if is_anthropic else 1.0
+        eff_prompt = (
+            float(uncached_prompt)
+            + write_mult * float(cache_create)
+            + read_mult * float(cache_read)
+        )
+        return (eff_prompt * in_rate + completion_tokens * out_rate) / 1_000_000.0
     return (prompt_tokens * in_rate + completion_tokens * out_rate) / 1_000_000.0
 
 
@@ -569,7 +687,12 @@ def _estimate_from_specs(
     pricing_override: tuple[float, float] | None,
     enforce_budget: bool,
     spend_tracker: SpendTracker | None = None,
+    expected_prefix_cache_hit_rate: float = 0.0,
+    prefix_cache_read_discount: float = DEFAULT_PREFIX_CACHE_READ_DISCOUNT,
 ) -> CostEstimate:
+    eff_hit_rate, eff_read_discount = _validate_prefix_cache_params(
+        expected_prefix_cache_hit_rate, prefix_cache_read_discount
+    )
     in_rate, out_rate = _resolve_pricing(campaign.model_id, pricing_override)
     base_budget = float(
         campaign.max_spend_usd if max_spend_usd is None else max_spend_usd
@@ -588,7 +711,9 @@ def _estimate_from_specs(
         or 1024
     )
     cached = uncached = est_in = 0
-    for _, _, cp, _, msgs, tools, params in specs:
+    eff_billable_in = 0.0
+    seen_uncached_arms: set[str] = set()
+    for _, arm, cp, _, msgs, tools, params in specs:
 
         def _probe_cache(
             m: list[dict[str, Any]] = msgs,
@@ -607,11 +732,30 @@ def _estimate_from_specs(
             chars = len(json.dumps(msgs, ensure_ascii=True)) + (
                 len(json.dumps(tools, ensure_ascii=True)) if tools else 0
             )
-            est_in += max(1, (chars + 3) // 4)
+            cell_in = max(1, (chars + 3) // 4)
+            est_in += cell_in
+            if eff_hit_rate > 0.0:
+                if arm.arm_id not in seen_uncached_arms:
+                    seen_uncached_arms.add(arm.arm_id)
+                    eff_billable_in += cell_in * (
+                        (1.0 - eff_hit_rate)
+                        + _PREFIX_CACHE_WRITE_MULTIPLIER * eff_hit_rate
+                    )
+                else:
+                    eff_billable_in += cell_in * (
+                        (1.0 - eff_hit_rate)
+                        + (1.0 - eff_read_discount) * eff_hit_rate
+                    )
+            else:
+                eff_billable_in += float(cell_in)
     out_mid = uncached * min(max_out, 256)
-    est_low = (est_in * in_rate + uncached * min(max_out, 64) * out_rate) / 1_000_000.0
-    est_mid = (est_in * in_rate + out_mid * out_rate) / 1_000_000.0
-    est_high = (est_in * in_rate + uncached * max_out * out_rate) / 1_000_000.0
+    est_low = (
+        eff_billable_in * in_rate + uncached * min(max_out, 64) * out_rate
+    ) / 1_000_000.0
+    est_mid = (eff_billable_in * in_rate + out_mid * out_rate) / 1_000_000.0
+    est_high = (
+        eff_billable_in * in_rate + uncached * max_out * out_rate
+    ) / 1_000_000.0
     budget_bound = getattr(campaign, "budget_bound", "high")
     gated_usd = est_high if budget_bound == "high" else est_mid
     within_budget = (
@@ -663,8 +807,16 @@ def estimate_run_cost(
     pricing_override: tuple[float, float] | None = None,
     enforce_budget: bool = False,
     spend_tracker: SpendTracker | None = None,
+    expected_prefix_cache_hit_rate: float = 0.0,
+    prefix_cache_read_discount: float = DEFAULT_PREFIX_CACHE_READ_DISCOUNT,
 ) -> CostEstimate:
     """Probe WAL ``ResponseCache`` read-only and compute cache-aware USD cost bounds."""
+    validated_hit_rate, validated_discount = _validate_prefix_cache_params(
+        expected_prefix_cache_hit_rate, prefix_cache_read_discount
+    )
+    eff_hit_rate = _resolve_effective_prefix_cache_hit_rate(
+        campaign.model_id, validated_hit_rate
+    )
     builder = arm_payload_builder or make_default_payload_builder(campaign, repo_root)
     specs = _build_cell_specs(
         campaign, _normalize_arms(arms), checkpoints, repeats, env_id, builder
@@ -678,6 +830,8 @@ def estimate_run_cost(
             pricing_override=pricing_override,
             enforce_budget=enforce_budget,
             spend_tracker=spend_tracker,
+            expected_prefix_cache_hit_rate=eff_hit_rate,
+            prefix_cache_read_discount=validated_discount,
         )
 
 
@@ -738,6 +892,26 @@ def _raise_provider_grid_error(
     )
 
 
+def build_default_litellm_client(
+    campaign: CampaignSpecV1,
+    *,
+    prompt_cache: PromptCacheMode | None = None,
+) -> LiteLLMClient:
+    """Build a default ``LiteLLMClient`` from ``campaign``, preserving omitted ``temperature``."""
+    dec = dict(campaign.decoding_config)
+    raw_temp = dec.pop("temperature", None)
+    temp = None if raw_temp is None else float(raw_temp)
+    max_tok = dec.pop("max_tokens", dec.pop("max_output_tokens", None))
+    eff_cache = _resolve_effective_prompt_cache_mode(prompt_cache=prompt_cache)
+    return LiteLLMClient(
+        model=campaign.model_id,
+        temperature=temp,
+        max_tokens=int(max_tok) if max_tok is not None else None,
+        prompt_cache=eff_cache,
+        extra_kwargs=dec,
+    )
+
+
 def _exec_pool(
     specs: Sequence[_CellSpec],
     workers: int,
@@ -787,8 +961,21 @@ def run_replay_matrix(
     on_cell_complete: Callable[[ReplayCellResult], None] | None = None,
     rate_limiter: RateLimitCoordinator | None = None,
     spend_tracker: SpendTracker | None = None,
+    fail_on_truncation: bool = False,
+    expected_prefix_cache_hit_rate: float = 0.0,
+    prefix_cache_read_discount: float = DEFAULT_PREFIX_CACHE_READ_DISCOUNT,
+    prompt_cache: PromptCacheMode | None = None,
 ) -> ReplayRunResult:
     """Execute a balanced Mode-A replay grid with WAL crash-resume, cost gate, and bounded tail retry."""
+    validated_hit_rate, validated_discount = _validate_prefix_cache_params(
+        expected_prefix_cache_hit_rate, prefix_cache_read_discount
+    )
+    eff_hit_rate = _resolve_effective_prefix_cache_hit_rate(
+        campaign.model_id,
+        validated_hit_rate,
+        client=client,
+        prompt_cache=prompt_cache,
+    )
     norm_arms = _normalize_arms(arms)
     builder = arm_payload_builder or make_default_payload_builder(campaign, repo_root)
     eligible, dropped = filter_eligible_checkpoints(
@@ -808,6 +995,8 @@ def run_replay_matrix(
             pricing_override=pricing_override,
             enforce_budget=enforce_cost_gate,
             spend_tracker=spend_tracker,
+            expected_prefix_cache_hit_rate=eff_hit_rate,
+            prefix_cache_read_discount=validated_discount,
         )
         if not specs:
             return ReplayRunResult(
@@ -829,15 +1018,8 @@ def run_replay_matrix(
 
         eff_client = client
         if eff_client is None and estimate.uncached_cells > 0:
-            dec = dict(campaign.decoding_config)
-            raw_temp = dec.pop("temperature", 0.0)
-            temp = None if raw_temp is None else float(raw_temp)
-            max_tok = dec.pop("max_tokens", dec.pop("max_output_tokens", None))
-            eff_client = LiteLLMClient(
-                model=campaign.model_id,
-                temperature=temp,
-                max_tokens=int(max_tok) if max_tok is not None else None,
-                extra_kwargs=dec,
+            eff_client = build_default_litellm_client(
+                campaign, prompt_cache=prompt_cache
             )
 
         def _exec_cell(
@@ -952,6 +1134,22 @@ def run_replay_matrix(
                 )
 
         cached_count = sum(1 for c in final_cells if c.cached)
+        truncated_count = sum(
+            1
+            for c in final_cells
+            if isinstance(c.response.metadata, Mapping)
+            and str(c.response.metadata.get("finish_reason") or "").lower() == "length"
+        )
+        if fail_on_truncation and truncated_count > 0:
+            raise AgentHarnessError.from_code(
+                ErrorCode.PROVIDER_ERROR,
+                f"Replay matrix had {truncated_count}/{len(final_cells)} truncated response(s) "
+                f"(finish_reason='length'); increase decoding_config['max_tokens'].",
+                {
+                    "truncated_count": truncated_count,
+                    "total_cells": len(final_cells),
+                },
+            )
         actual_usd = sum(cost_by_cell.values())
         return ReplayRunResult(
             cells=final_cells,
@@ -960,6 +1158,7 @@ def run_replay_matrix(
             cached_count=cached_count,
             live_count=len(final_cells) - cached_count,
             tail_retried_count=tail_retried,
+            truncated_count=truncated_count,
             actual_cost_usd=round(actual_usd, 6),
             cache_hit_ratio=cached_count / len(final_cells),
             returned_model_versions=sorted(
@@ -974,10 +1173,15 @@ def run_replay_matrix(
 
 __all__ = [
     "ArmPayloadBuilder",
+    "DEFAULT_ANTHROPIC_PREFIX_CACHE_HIT_RATE",
     "DEFAULT_MODEL_PRICING_PER_1M",
+    "DEFAULT_PREFIX_CACHE_READ_DISCOUNT",
     "FALLBACK_PRICING_PER_1M",
+    "MAX_PREFIX_CACHE_HIT_RATE",
     "TAIL_RETRY_MAX_FRACTION",
     "SpendTracker",
+    "prompt_cache_scope",
+    "build_default_litellm_client",
     "env_id_incumbent_triage",
     "env_id_screen_control",
     "env_id_holdout",

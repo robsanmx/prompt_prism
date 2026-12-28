@@ -24,6 +24,7 @@ from .models import (
     EvidenceTier,
     FactorOperation,
     FactorSpec,
+    HoldoutLease,
     SurfaceType,
     VerdictV1,
     _validate_rel_path,
@@ -375,6 +376,216 @@ def _infer_levels_from_patched_files(
     return levels
 
 
+def _resolve_artifact_surface(campaign: CampaignSpecV1, rel: str) -> SurfaceType:
+    factor_surfaces = {f.surface_type for f in campaign.factors if f.file_path == rel}
+    if len(factor_surfaces) > 1:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"Mixed surface_type values {sorted(s.value for s in factor_surfaces)} "
+            f"targeting the same file {rel!r} are forbidden.",
+            {"file_path": rel, "surface_types": sorted(s.value for s in factor_surfaces)},
+        )
+    if len(factor_surfaces) == 1:
+        return next(iter(factor_surfaces))
+    lower = rel.lower()
+    if lower.endswith(".xml"):
+        return SurfaceType.AGENTFORCE_XML
+    if lower.endswith(".json"):
+        if campaign.surface_type in (
+            SurfaceType.MCP_TOOLS,
+            SurfaceType.ADK_MEMORY_JSON,
+            SurfaceType.LANGMEM_STORE_JSON,
+        ):
+            return campaign.surface_type
+        return SurfaceType.MCP_TOOLS
+    return campaign.surface_type
+
+
+def _validate_patched_surfaces(
+    campaign: CampaignSpecV1,
+    base_files: Mapping[str, str],
+    patched_files: Mapping[str, str],
+) -> None:
+    """Validate post-apply structural schema invariants for all patched campaign artifacts."""
+    for rel in campaign.artifact_paths:
+        st = _resolve_artifact_surface(campaign, rel)
+        mod_text = patched_files[rel]
+        if st == SurfaceType.AGENTFORCE_XML or rel.lower().endswith(".xml"):
+            from .adapters.agentforce import validate_agentforce_xml
+
+            validate_agentforce_xml(mod_text, file_path=rel)
+        elif st == SurfaceType.MCP_TOOLS and rel.lower().endswith(".json"):
+            from .workspace import _tool_list, _tool_skeleton
+
+            try:
+                base_doc = json.loads(base_files[rel])
+                mod_doc = json.loads(mod_text)
+            except json.JSONDecodeError as exc:
+                raise AgentHarnessError.from_code(
+                    ErrorCode.INVALID_SCHEMA,
+                    f"Patched MCP tools JSON {rel!r} is not valid JSON: {exc}",
+                    {"file_path": rel},
+                ) from exc
+            base_tools = _tool_list(base_doc)
+            mod_tools = _tool_list(mod_doc)
+            if _tool_skeleton(base_tools) != _tool_skeleton(mod_tools):
+                raise AgentHarnessError.from_code(
+                    ErrorCode.SCHEMA_INVARIANCE_VIOLATION,
+                    f"Patched MCP tools file {rel!r} mutated non-description tool schema.",
+                    {"file_path": rel},
+                )
+        elif st == SurfaceType.ADK_MEMORY_JSON:
+            from .adapters.adk import _parse_adk_memory_doc
+
+            _parse_adk_memory_doc(rel, mod_text)
+        elif st == SurfaceType.LANGMEM_STORE_JSON:
+            from .adapters.langgraph import _parse_store_items
+
+            _parse_store_items(rel, mod_text)
+
+
+def _verify_holdout_lease_binding(
+    resolved_verdict: VerdictV1,
+    campaign: CampaignSpecV1,
+    actual_cand_bundle: str,
+) -> None:
+    """Verify holdout lease candidate digest, model_id, and decoding_sha256 bindings."""
+    lease = resolved_verdict.holdout_lease
+    if lease is None:
+        return
+    if lease.candidate_sha256 != actual_cand_bundle:
+        raise AgentHarnessError.from_code(
+            ErrorCode.ARTIFACT_HASH_MISMATCH,
+            "Verdict holdout_lease.candidate_sha256 does not match patched candidate bundle SHA-256.",
+            {
+                "expected": actual_cand_bundle,
+                "actual": lease.candidate_sha256,
+                "lease_id": lease.lease_id,
+            },
+        )
+    if lease.model_id != campaign.model_id:
+        raise AgentHarnessError.from_code(
+            ErrorCode.ARTIFACT_HASH_MISMATCH,
+            "Verdict holdout_lease.model_id does not match campaign.model_id.",
+            {
+                "expected": campaign.model_id,
+                "actual": lease.model_id,
+                "lease_id": lease.lease_id,
+            },
+        )
+    expected_dec = campaign.decoding_sha256()
+    if lease.decoding_sha256 != expected_dec:
+        raise AgentHarnessError.from_code(
+            ErrorCode.ARTIFACT_HASH_MISMATCH,
+            "Verdict holdout_lease.decoding_sha256 does not match campaign.decoding_sha256().",
+            {
+                "expected": expected_dec,
+                "actual": lease.decoding_sha256,
+                "lease_id": lease.lease_id,
+            },
+        )
+
+
+def _verify_ledger_lineage(
+    resolved_verdict: VerdictV1,
+    campaign: CampaignSpecV1,
+    actual_cand_bundle: str,
+    *,
+    epoch_ledger_path: Path | str | None = None,
+    holdout_ledger_path: Path | str | None = None,
+) -> None:
+    """Offline zero-LLM lineage verification against optional epoch and/or holdout ledgers."""
+    if epoch_ledger_path is not None:
+        e_path = Path(epoch_ledger_path)
+        if not e_path.is_file():
+            raise AgentHarnessError.from_code(
+                ErrorCode.SPAN_NOT_FOUND,
+                f"Epoch ledger file not found: {e_path}",
+                {"epoch_ledger_path": str(e_path)},
+            )
+        from .epochs import EpochHoldoutManager
+
+        epochs = EpochHoldoutManager(e_path).load_epochs()
+        expected_v_sha = resolved_verdict.verdict_sha256()
+        matched_rec = next(
+            (rec for rec in epochs if rec.verdict_sha256 == expected_v_sha), None
+        )
+        if matched_rec is None:
+            raise AgentHarnessError.from_code(
+                ErrorCode.ARTIFACT_HASH_MISMATCH,
+                f"Verdict SHA-256 {expected_v_sha[:12]} not found in epoch ledger {e_path}.",
+                {"verdict_sha256": expected_v_sha, "epoch_ledger_path": str(e_path)},
+            )
+        if matched_rec.promoted is False:
+            raise AgentHarnessError.from_code(
+                ErrorCode.ARTIFACT_HASH_MISMATCH,
+                f"Epoch ledger {e_path} recorded promoted=False for epoch {matched_rec.epoch_id!r}.",
+                {"epoch_id": matched_rec.epoch_id, "epoch_ledger_path": str(e_path)},
+            )
+        if (
+            resolved_verdict.holdout_lease is not None
+            and matched_rec.holdout_partition_sha256
+            != resolved_verdict.holdout_lease.holdout_partition_sha256
+        ):
+            raise AgentHarnessError.from_code(
+                ErrorCode.ARTIFACT_HASH_MISMATCH,
+                f"Epoch ledger {e_path} holdout_partition_sha256 does not match verdict.holdout_lease.",
+                {
+                    "epoch_id": matched_rec.epoch_id,
+                    "expected": matched_rec.holdout_partition_sha256,
+                    "actual": resolved_verdict.holdout_lease.holdout_partition_sha256,
+                },
+            )
+
+    if holdout_ledger_path is not None:
+        h_path = Path(holdout_ledger_path)
+        if not h_path.is_file():
+            raise AgentHarnessError.from_code(
+                ErrorCode.SPAN_NOT_FOUND,
+                f"Holdout ledger file not found: {h_path}",
+                {"holdout_ledger_path": str(h_path)},
+            )
+        lease = resolved_verdict.holdout_lease
+        if lease is None:
+            raise AgentHarnessError.from_code(
+                ErrorCode.ARTIFACT_HASH_MISMATCH,
+                f"Holdout ledger {h_path} was supplied, but verdict contains no holdout_lease.",
+                {"holdout_ledger_path": str(h_path)},
+            )
+        try:
+            raw = json.loads(h_path.read_text(encoding="utf-8"))
+            items = raw.get("leases", []) if isinstance(raw, dict) else None
+            if not isinstance(items, list):
+                raise ValueError("Holdout ledger JSON must contain a 'leases' list.")
+            leases = [HoldoutLease.model_validate(item) for item in items]
+        except Exception as exc:
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Corrupt holdout ledger {h_path}: {exc}",
+                {"holdout_ledger_path": str(h_path)},
+            ) from exc
+        expected_key = lease.lease_key()
+        matched_lease = next(
+            (
+                item
+                for item in leases
+                if item.lease_id == lease.lease_id
+                and item.lease_key() == expected_key
+                and item.candidate_sha256 == actual_cand_bundle
+                and item.holdout_partition_sha256 == lease.holdout_partition_sha256
+                and item.model_id == campaign.model_id
+                and item.decoding_sha256 == campaign.decoding_sha256()
+            ),
+            None,
+        )
+        if matched_lease is None:
+            raise AgentHarnessError.from_code(
+                ErrorCode.ARTIFACT_HASH_MISMATCH,
+                f"Verdict holdout_lease {lease.lease_id!r} not found or mismatched in holdout ledger {h_path}.",
+                {"lease_id": lease.lease_id, "holdout_ledger_path": str(h_path)},
+            )
+
+
 def verify_promotion_artifacts(
     repo_root: Path,
     campaign: CampaignSpecV1,
@@ -383,6 +594,8 @@ def verify_promotion_artifacts(
     *,
     base_ref: str = "HEAD",
     min_tier: EvidenceTier | str = EvidenceTier.CONFIRMATION_VALIDATED,
+    epoch_ledger_path: Path | str | None = None,
+    holdout_ledger_path: Path | str | None = None,
 ) -> AgentVerifyResult:
     """Offline zero-LLM verification of patch integrity, locklist, bundle SHAs, and stability cert."""
     from ..core.models import PromptStabilityCertificate
@@ -516,6 +729,15 @@ def verify_promotion_artifacts(
         )
 
     validate_locklist(campaign, base_files, patched_files)
+    _validate_patched_surfaces(campaign, base_files, patched_files)
+    _verify_holdout_lease_binding(resolved_verdict, campaign, actual_cand_bundle)
+    _verify_ledger_lineage(
+        resolved_verdict,
+        campaign,
+        actual_cand_bundle,
+        epoch_ledger_path=epoch_ledger_path,
+        holdout_ledger_path=holdout_ledger_path,
+    )
 
     if not resolved_verdict.safety_passed or resolved_verdict.safety_regressions > 0:
         raise AgentHarnessError.from_code(
