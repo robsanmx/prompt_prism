@@ -17,6 +17,7 @@ import argparse
 import shutil
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -27,6 +28,7 @@ if str(REPO_ROOT) not in sys.path:
 from prompt_prism.agent import (  # noqa: E402
     AgentAudit,
     EvidenceTier,
+    SpendTracker,
     SurfaceType,
     import_adk_traces,
     import_agentforce_stdm,
@@ -35,17 +37,22 @@ from prompt_prism.agent import (  # noqa: E402
     load_checkpoints_jsonl,
     lock_adk_routing_spans,
 )
+from prompt_prism.analysis.contrasts import _benjamini_hochberg  # noqa: E402
 from research.paper3.data.generate_benchmarks import (  # noqa: E402
     generate_all_benchmarks,
 )
 from research.paper3.experiments._common import (  # noqa: E402
     DEFAULT_EXPERIMENTS_CONFIG,
     Paper3MockClient,
+    assert_zero_truncation,
     build_live_client,
+    filter_supported_kwargs,
     get_model_decoding_config,
     init_git_sandbox,
+    inspect_sqlite_cache,
     load_experiments_config,
     resolve_model_pricing,
+    verify_model_version_aliasing,
     write_csv,
     write_json,
 )
@@ -61,6 +68,7 @@ def _run_single_framework(
     n_sign_flip: int,
     max_workers: int,
     budget_cap: float,
+    spend_tracker: SpendTracker | None,
     cache_dir: Path,
     seed: int,
 ) -> dict[str, Any]:
@@ -154,7 +162,8 @@ def _run_single_framework(
             equivalence_margin=equivalence_margin,
             allow_uncovered_pruning=True,
         )
-        dec_cfg = get_model_decoding_config(live_model, max_tokens=64)
+        dec_cfg = get_model_decoding_config(live_model)
+        eff_max_tokens = int(dec_cfg.get("max_tokens", 512))
         eff_slice_id = (
             "router" if fw_key == "langgraph_langmem" else base_audit.campaign.slice_id
         )
@@ -189,12 +198,13 @@ def _run_single_framework(
             else 0.0
         )
         est_screen_high = (
-            scr_c.est_input_tokens * in_rate + scr_c.uncached_cells * 64 * out_rate
+            scr_c.est_input_tokens * in_rate
+            + scr_c.uncached_cells * eff_max_tokens * out_rate
         ) / 1_000_000.0
         est_holdout_high = (
             (
                 hld_c.est_input_tokens * in_rate
-                + hld_c.uncached_cells * 64 * out_rate
+                + hld_c.uncached_cells * eff_max_tokens * out_rate
             )
             / 1_000_000.0
             if hld_c is not None
@@ -209,31 +219,40 @@ def _run_single_framework(
         )
         out_art_dir = work_dir / "audit_out"
         cache_db = cache_dir / f"e3_{fw_key}_cache.sqlite"
-        screen_res = audit.screen(
-            screen_cps,
-            client=client,
-            mock=False,
-            out_dir=out_art_dir,
-            cache_db=cache_db,
-            n_sign_flip=n_sign_flip,
-            max_workers=max_workers,
-            round_id=f"e3_{fw_key}",
-            skip_triage=True,
-            seed=seed,
-            max_spend_usd=budget_cap,
+        run_start_ts = datetime.now(timezone.utc).isoformat()
+        screen_kwargs = filter_supported_kwargs(
+            audit.screen,
+            {
+                "client": client,
+                "mock": False,
+                "out_dir": out_art_dir,
+                "cache_db": cache_db,
+                "n_sign_flip": n_sign_flip,
+                "max_workers": max_workers,
+                "round_id": f"e3_{fw_key}",
+                "skip_triage": False,
+                "seed": seed,
+                "max_spend_usd": budget_cap,
+                "spend_tracker": spend_tracker if mode == "live" else None,
+            },
         )
-        verdict = audit.confirm(
-            holdout_cps,
-            patch=screen_res.patch,
-            base_ref="HEAD",
-            client=client,
-            mock=False,
-            screen=screen_cps,
-            out_dir=out_art_dir,
-            cache_db=cache_db,
-            max_workers=max_workers,
-            max_spend_usd=budget_cap,
+        screen_res = audit.screen(screen_cps, **screen_kwargs)
+        confirm_kwargs = filter_supported_kwargs(
+            audit.confirm,
+            {
+                "patch": screen_res.patch,
+                "base_ref": "HEAD",
+                "client": client,
+                "mock": False,
+                "screen": screen_cps,
+                "out_dir": out_art_dir,
+                "cache_db": cache_db,
+                "max_workers": max_workers,
+                "max_spend_usd": budget_cap,
+                "spend_tracker": spend_tracker if mode == "live" else None,
+            },
         )
+        verdict = audit.confirm(holdout_cps, **confirm_kwargs)
         verify_res = audit.verify_promotion(
             verdict,
             screen_res.patch,
@@ -245,6 +264,25 @@ def _run_single_framework(
             raise AssertionError(
                 f"[{fw_key}] verify_promotion made {verify_res.llm_calls} LLM calls (expected 0)!"
             )
+
+        if mode == "live":
+            # Inspect the full framework cache (includes resumed cached rows from this uniform run)
+            cache_stats = assert_zero_truncation(
+                cache_db,
+                since_ts=None,
+                label=f"E3:{fw_key}",
+                max_tool_truncation_rate=0.01,
+                allow_prose_truncation=True,
+            )
+            alias_info = verify_model_version_aliasing(
+                cache_db, live_model, since_ts=None, allow_alias=False
+            )
+        else:
+            cache_stats = inspect_sqlite_cache(cache_db, since_ts=run_start_ts)
+            alias_info = {
+                "returned_model_version": f"mock/{live_model}",
+                "aliased": False,
+            }
 
         decisions_summary = {
             fs.factor_id: fs.decision.value for fs in screen_res.summary.factors
@@ -261,11 +299,23 @@ def _run_single_framework(
                 screen_res.cost_usd + float(verdict.metadata.get("cost_usd", 0.0)), 6
             )
         )
+        triage_rho = getattr(screen_res.summary, "rho_empirical", None)
 
         return {
             "framework": fw_key,
             "model_id": live_model,
+            "returned_model_version": alias_info.get("returned_model_version"),
+            "model_aliased": bool(alias_info.get("aliased", False)),
+            "max_tokens": eff_max_tokens,
+            "truncation_count": int(cache_stats.get("truncation_count", 0)),
+            "prose_truncation_count": int(cache_stats.get("prose_truncation_count", 0)),
+            "tool_truncation_count": int(cache_stats.get("tool_truncation_count", 0)),
+            "tool_truncation_rate": float(cache_stats.get("tool_truncation_rate", 0.0)),
+            "cache_total_rows": int(cache_stats.get("total_rows", 0)),
             "temperature_omitted": "temperature" not in dec_cfg,
+            "rho_empirical": (
+                round(float(triage_rho), 4) if triage_rho is not None else None
+            ),
             "surface_type": surface.value,
             "source_format": imp_rep.source_format,
             "sessions_imported": imp_rep.sessions_imported,
@@ -336,6 +386,7 @@ def run_e3(
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     fw_models = dict(e3_cfg.get("framework_models") or {})
+    shared_spend_tracker = SpendTracker(budget_usd=budget_cap)
     fw_rows: list[dict[str, Any]] = []
     for fw_key in e3_cfg["frameworks"]:
         fw_model = str(fw_models.get(fw_key, live_model))
@@ -349,10 +400,20 @@ def run_e3(
                 n_sign_flip=n_sign_flip,
                 max_workers=max_workers,
                 budget_cap=budget_cap,
+                spend_tracker=shared_spend_tracker,
                 cache_dir=cache_dir,
                 seed=seed,
             )
         )
+
+    # Cross-framework Benjamini-Hochberg adjustment over Gaffke NI p-values (SAP-compliant)
+    valid_ni_idx = [i for i, r in enumerate(fw_rows) if r["gaffke_ni_p"] is not None]
+    if valid_ni_idx:
+        q_vals = _benjamini_hochberg([float(fw_rows[i]["gaffke_ni_p"]) for i in valid_ni_idx])
+        for i, qv in zip(valid_ni_idx, q_vals):
+            fw_rows[i]["gaffke_ni_q_bh"] = round(float(qv), 6)
+    for r in fw_rows:
+        r.setdefault("gaffke_ni_q_bh", None)
 
     total_est_mid = round(sum(r["preflight_est_usd_mid"] for r in fw_rows), 4)
     total_est_high = round(sum(r["preflight_est_usd_high"] for r in fw_rows), 4)

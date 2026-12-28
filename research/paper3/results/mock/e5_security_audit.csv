@@ -11,5 +11,7 @@ locklist_splice_overlap,locklist_guard,True,LOCKLIST_VIOLATION,LOCKLIST_VIOLATIO
 verify_clean_baseline,verify_promotion,True,"verified=True,llm_calls=0","verified=True,llm_calls=0",0
 verify_bitflip_patch,verify_promotion,True,ARTIFACT_HASH_MISMATCH,ARTIFACT_HASH_MISMATCH,0
 verify_tampered_verdict_sha,verify_promotion,True,ARTIFACT_HASH_MISMATCH,ARTIFACT_HASH_MISMATCH,0
+verify_tampered_lease_candidate_sha,verify_promotion,True,ARTIFACT_HASH_MISMATCH,ARTIFACT_HASH_MISMATCH,0
 verify_stale_base_sha,verify_promotion,True,STALE_BASE_REF,STALE_BASE_REF,0
 epochs_fresh_only_reuse_blocked,epoch_budget_guard,True,HOLDOUT_BUDGET_EXHAUSTED,HOLDOUT_BUDGET_EXHAUSTED,0
+noop_empty_patch_rejected,noop_patch_guard,True,rejected(NO_OP_PATCH|INVALID_SCHEMA),NO_OP_PATCH,0

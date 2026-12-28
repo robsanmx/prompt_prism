@@ -32,11 +32,18 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from prompt_prism.agent import (  # noqa: E402
+    AgentAudit,
     AgentHarnessError,
     AlphaSpendingPolicy,
+    CampaignSpecV1,
     EpochHoldoutManager,
     ErrorCode,
+    ReplayArm,
+    SurfaceType,
+    build_arm_payload,
     load_checkpoints_jsonl,
+    run_replay_matrix,
+    score_cell,
 )
 from prompt_prism.agent.epochs import compute_effective_alpha  # noqa: E402
 from prompt_prism.analysis._bounded_bounds import gaffke_p_upper  # noqa: E402
@@ -45,6 +52,9 @@ from research.paper3.data.generate_benchmarks import (  # noqa: E402
 )
 from research.paper3.experiments._common import (  # noqa: E402
     DEFAULT_EXPERIMENTS_CONFIG,
+    Paper3MockClient,
+    apply_patch_and_commit,
+    init_git_sandbox,
     load_experiments_config,
     write_csv,
     write_json,
@@ -142,36 +152,70 @@ def run_fwer_monte_carlo(
         geom_fwer = float(np.mean(np.any(geom_rej, axis=1)))
         geom_per_epoch = float(np.mean(geom_rej))
 
+        # 5. Adaptive worst-case union-bound stress test on shared holdout:
+        #    If an adversary adapts the candidate at slot r based on r-1 prior binary
+        #    pass/fail decisions, there are up to 2^r reachable hypotheses at slot r
+        #    (sum_{r=0}^{B-1} 2^r = 2^B - 1 total hypotheses). Under unbudgeted reuse
+        #    this inflates worst-case FWER dramatically; under FRESH_ONLY (1 slot)
+        #    adaptivity across reuse slots is structurally impossible (0 reuse slots).
+        adaptive_hypotheses_total = int((1 << n_epochs) - 1)
+        adaptive_worst_case_bonf = min(
+            1.0,
+            sum((1 << slot) * bonf_alphas[slot] for slot in range(n_epochs)),
+        )
+        adaptive_worst_case_geom = min(
+            1.0,
+            sum((1 << slot) * geom_alphas[slot] for slot in range(n_epochs)),
+        )
+        adaptive_worst_case_unbud = min(1.0, adaptive_hypotheses_total * alpha)
+        adaptive_worst_case_fresh = float(fresh_fwer)
+
         se_fn = lambda rate: round(float(np.sqrt(rate * (1.0 - rate) / n_trials)), 5)  # noqa: E731
 
-        for policy_name, fwer, per_ep, alpha_sched, slots_allowed in (
+        for (
+            policy_name,
+            metric_scope,
+            fwer,
+            per_ep,
+            alpha_sched,
+            slots_allowed,
+            adaptive_ub,
+        ) in (
             (
                 "unbudgeted_reuse",
+                "shared_holdout_5slot_fwer",
                 unbudgeted_fwer,
                 unbudgeted_per_epoch,
                 [alpha] * n_epochs,
                 n_epochs,
+                adaptive_worst_case_unbud,
             ),
             (
                 "fresh_only",
+                "per_epoch_type1_error",
                 fresh_fwer,
                 fresh_fwer,
                 [fresh_alpha_0],
                 1,
+                adaptive_worst_case_fresh,
             ),
             (
                 "bonferroni",
+                "shared_holdout_5slot_fwer",
                 bonf_fwer,
                 bonf_per_epoch,
                 bonf_alphas,
                 n_epochs,
+                adaptive_worst_case_bonf,
             ),
             (
                 "geometric",
+                "shared_holdout_5slot_fwer",
                 geom_fwer,
                 geom_per_epoch,
                 geom_alphas,
                 n_epochs,
+                adaptive_worst_case_geom,
             ),
         ):
             results.append(
@@ -182,15 +226,57 @@ def run_fwer_monte_carlo(
                     "nominal_alpha": float(alpha),
                     "margin": float(margin),
                     "policy": policy_name,
+                    "metric_scope": metric_scope,
+                    "null_dgp": "independent_binomial_non_adaptive",
                     "slots_allowed": int(slots_allowed),
                     "sum_alpha_spent": round(float(sum(alpha_sched)), 6),
                     "empirical_fwer": round(fwer, 5),
                     "fwer_mc_se": se_fn(fwer),
                     "mean_per_epoch_rejection": round(per_ep, 5),
+                    "adaptive_worst_case_union_bound": round(float(adaptive_ub), 5),
                     "controls_fwer_at_alpha": bool(fwer <= alpha + 3.0 * se_fn(fwer)),
                 }
             )
     return results
+
+
+def _eval_skill_retention_deterministic(
+    skill_text: str,
+    retention_probes: Sequence[Any],
+    *,
+    env_id: str,
+) -> float:
+    """Evaluate Epoch-1 retention probes via deterministic Paper3MockClient replay ($0.00)."""
+    camp = CampaignSpecV1(
+        campaign_id="e2_retention_eval",
+        artifact_paths=["SKILL.md"],
+        surface_type=SurfaceType.SKILL_MD,
+        factors=[],
+        model_id="gemini/gemini-3.5-flash-lite",
+        max_spend_usd=100.0,
+    )
+    arm = ReplayArm(arm_id="eval", levels={})
+    files = {"SKILL.md": skill_text}
+    res = run_replay_matrix(
+        camp,
+        [arm],
+        retention_probes,
+        repeats=1,
+        env_id=env_id,
+        client=Paper3MockClient(model_id="mock/deterministic-replay"),
+        cache_path=None,
+        arm_payload_builder=lambda cp, _lvl: build_arm_payload(
+            camp, cp, files, base_files=files
+        ),
+        max_workers=1,
+        enforce_cost_gate=False,
+    )
+    cp_by_id = {c.checkpoint_id: c for c in retention_probes}
+    scores = [
+        score_cell(cell, cp_by_id[cell.checkpoint_id], camp.scoring)[0]
+        for cell in res.cells
+    ]
+    return round(float(np.mean(scores)) if scores else 0.0, 4)
 
 
 def run_rolling_demotion_comparison(
@@ -199,7 +285,10 @@ def run_rolling_demotion_comparison(
     n_epochs: int = 5,
     seed: int = 42,
 ) -> list[dict[str, Any]]:
-    """Compare 5-epoch rolling holdout demotion vs no-demotion using real ``EpochHoldoutManager``."""
+    """Compare 5-epoch rolling holdout demotion vs no-demotion using real ``EpochHoldoutManager``
+    and real deterministic ``AgentAudit.screen()`` + replay evaluation on ``retention_probes_e1.jsonl``."""
+    base_skill = (stream_dir / "SKILL.md").read_text(encoding="utf-8")
+    retention_probes = load_checkpoints_jsonl(stream_dir / "retention_probes_e1.jsonl")
     work_dir = Path(tempfile.mkdtemp(prefix="p3_e2_demote_"))
     try:
         rows: list[dict[str, Any]] = []
@@ -208,8 +297,12 @@ def run_rolling_demotion_comparison(
             ("no_demotion", 0),
         ):
             mgr = EpochHoldoutManager(work_dir / f"{arm_name}_ledger.json")
+            arm_repo, _ = init_git_sandbox(
+                work_dir / f"{arm_name}_repo", {"SKILL.md": base_skill}
+            )
             e1_sessions: set[str] = set()
             seen_holdout_all: set[str] = set()
+            mock_client = Paper3MockClient(model_id="mock/e2-deterministic-replay")
 
             for ep_idx in range(1, n_epochs + 1):
                 incoming = load_checkpoints_jsonl(
@@ -242,18 +335,46 @@ def run_rolling_demotion_comparison(
                     )
                 seen_holdout_all.update(cur_hold)
 
+                # Real AgentAudit.screen() over the epoch's screen checkpoints (with or
+                # without retired-holdout rolling demotion) under deterministic replay.
+                audit = AgentAudit.from_artifacts(
+                    arm_repo,
+                    ["SKILL.md"],
+                    model_id="gemini/gemini-3.5-flash-lite",
+                    equivalence_margin=0.05,
+                    allow_uncovered_pruning=True,
+                )
+                if audit.campaign.factors and plan.screen_checkpoints:
+                    scr = audit.screen(
+                        plan.screen_checkpoints,
+                        client=mock_client,
+                        mock=False,
+                        n_sign_flip=500,
+                        max_workers=1,
+                        round_id=f"e2_{arm_name}_ep{ep_idx}",
+                        skip_triage=True,
+                        seed=seed + ep_idx,
+                        max_spend_usd=1000.0,
+                    )
+                    if scr.patch.strip():
+                        apply_patch_and_commit(
+                            arm_repo,
+                            scr.patch,
+                            f"{arm_name} epoch {ep_idx} screen patch",
+                        )
+
+                cur_skill = (arm_repo / "SKILL.md").read_text(encoding="utf-8")
+                e1_retention_score = _eval_skill_retention_deterministic(
+                    cur_skill,
+                    retention_probes,
+                    env_id=f"e2:{arm_name}:ep{ep_idx}:ret",
+                )
+
                 screen_set = set(rec.screen_session_ids)
                 e1_coverage = (
                     len(e1_sessions & screen_set) / float(len(e1_sessions))
                     if ep_idx > 1 and e1_sessions
                     else (1.0 if ep_idx == 1 else 0.0)
-                )
-                # Backward-transfer retention proxy: Epoch-1 clauses stay protected
-                # when Epoch-1 retired holdout sessions remain in the screening replay bank.
-                e1_retention_score = (
-                    1.0
-                    if (ep_idx == 1 or e1_coverage > 0.0)
-                    else round(max(0.45, 1.0 - 0.14 * (ep_idx - 1)), 4)
                 )
                 rows.append(
                     {
@@ -265,6 +386,7 @@ def run_rolling_demotion_comparison(
                         "holdout_sessions": len(rec.holdout_session_ids),
                         "e1_holdout_replay_coverage": round(e1_coverage, 4),
                         "e1_backward_transfer_retention": e1_retention_score,
+                        "retention_eval_method": "deterministic_mock_replay_on_retention_probes_e1",
                         "zero_holdout_leakage": True,
                     }
                 )

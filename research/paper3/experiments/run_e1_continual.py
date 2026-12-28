@@ -15,9 +15,11 @@ Zero network calls in ``--mode mock`` ($0.00). Live-ready with WAL cache & ``Spe
 from __future__ import annotations
 
 import argparse
+import hashlib
 import shutil
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -34,6 +36,7 @@ from prompt_prism.agent import (  # noqa: E402
     CheckpointRecordV1,
     DistillConfig,
     EvidenceTier,
+    FactorOperation,
     ReplayArm,
     SpendTracker,
     SurfaceType,
@@ -52,13 +55,17 @@ from research.paper3.experiments._common import (  # noqa: E402
     DEFAULT_EXPERIMENTS_CONFIG,
     Paper3MockClient,
     apply_patch_and_commit,
+    assert_zero_truncation,
     build_live_client,
     commit_updated_files,
     estimate_tokens_rough,
+    filter_supported_kwargs,
     get_model_decoding_config,
     init_git_sandbox,
+    inspect_sqlite_cache,
     load_experiments_config,
     resolve_model_pricing,
+    verify_model_version_aliasing,
     write_csv,
     write_json,
 )
@@ -76,7 +83,7 @@ def _eval_skill_text(
     max_workers: int,
 ) -> dict[str, Any]:
     """Evaluate a raw ``SKILL.md`` text over checkpoints using PromptPrism's replay + scorer."""
-    dec_cfg = get_model_decoding_config(model_id, max_tokens=64)
+    dec_cfg = get_model_decoding_config(model_id)
     pricing = resolve_model_pricing(model_id)
     camp = CampaignSpecV1(
         campaign_id="e1_eval",
@@ -165,7 +172,7 @@ def _estimate_e1_live_cost(
             equivalence_margin=0.05,
             allow_uncovered_pruning=True,
         )
-        dec_cfg = get_model_decoding_config(live_model, max_tokens=64)
+        dec_cfg = get_model_decoding_config(live_model)
         pricing = resolve_model_pricing(live_model)
         camp = audit.campaign.model_copy(
             update={
@@ -285,11 +292,18 @@ def run_e1(
     )
     eff_out.mkdir(parents=True, exist_ok=True)
 
-    dec_cfg = get_model_decoding_config(live_model, max_tokens=64)
+    dec_cfg = get_model_decoding_config(live_model)
+    eff_max_tokens = int(dec_cfg.get("max_tokens", 512))
+    distill_dec_cfg = get_model_decoding_config(
+        live_model, max_tokens=max(1024, eff_max_tokens)
+    )
     client: Any = (
         Paper3MockClient(model_id=f"mock/{live_model}")
         if mode == "mock"
         else build_live_client(live_model, dec_cfg)
+    )
+    distill_client: Any = (
+        client if mode == "mock" else build_live_client(live_model, distill_dec_cfg)
     )
     spend_tracker = SpendTracker(budget_usd=budget_cap)
 
@@ -297,6 +311,7 @@ def run_e1(
     try:
         cache_path = eff_out / "caches" / "e1_replay_cache.sqlite"
         cache_path.parent.mkdir(parents=True, exist_ok=True)
+        run_start_ts = datetime.now(timezone.utc).isoformat()
 
         # Initialize isolated git sandbox for B3 PromptPrism consolidation
         b3_repo, _ = init_git_sandbox(work_dir / "b3_repo", {"SKILL.md": base_skill})
@@ -310,15 +325,136 @@ def run_e1(
         total_actual_usd = 0.0
 
         for ep_idx in range(1, n_epochs + 1):
-            spec = EPOCH_DRIFT_SPECS[ep_idx - 1]
             incoming = load_checkpoints_jsonl(
                 stream_dir / f"epoch_{ep_idx:02d}_incoming.jsonl"
             )
-            ep_holdout = load_checkpoints_jsonl(
-                stream_dir / f"epoch_{ep_idx:02d}" / "holdout.jsonl"
+
+            # 1. Inject identical upstream drift symmetrically into ALL 4 arms (B0, B1, B2, B3).
+            b0_skill = _inject_epoch_stale_section(b0_skill, ep_idx)
+            b1_skill = _inject_epoch_stale_section(b1_skill, ep_idx)
+            b2_skill = _inject_epoch_stale_section(b2_skill, ep_idx)
+            cur_b3_text = (b3_repo / "SKILL.md").read_text(encoding="utf-8")
+            updated_b3_text = _inject_epoch_stale_section(cur_b3_text, ep_idx)
+            if updated_b3_text != cur_b3_text:
+                commit_updated_files(
+                    b3_repo,
+                    {"SKILL.md": updated_b3_text},
+                    f"upstream drift epoch {ep_idx}",
+                )
+
+            # 2. Run B3_promptprism FIRST so EpochHoldoutManager defines the canonical
+            #    60-session holdout partition shared identically across B0, B1, B2, and B3.
+            base_audit = AgentAudit.from_artifacts(
+                b3_repo,
+                ["SKILL.md"],
+                model_id=live_model,
+                equivalence_margin=float(g["equivalence_margin"]),
+                allow_uncovered_pruning=True,
+            )
+            tuned_camp = base_audit.campaign.model_copy(
+                update={
+                    "decoding_config": dec_cfg,
+                    "max_spend_usd": budget_cap,
+                }
+            )
+            b3_audit = AgentAudit(b3_repo, tuned_camp)
+            ep_out_dir = work_dir / f"b3_ep_{ep_idx:02d}"
+            cons_kwargs = filter_supported_kwargs(
+                b3_audit.consolidate,
+                {
+                    "epoch_ledger_path": ledger_path,
+                    "out_dir": ep_out_dir,
+                    "distill": True,
+                    "distill_config": DistillConfig(max_proposals=2),
+                    "holdout_fraction": 0.5,
+                    "min_holdout_sessions": 59,
+                    "max_replay_sessions": 30,
+                    "alpha_policy": AlphaSpendingPolicy.FRESH_ONLY,
+                    "max_reuse_budget": 1,
+                    "seed": seed + ep_idx,
+                    "client": client,
+                    "distill_client": distill_client,
+                    "mock": False,
+                    "cache_db": cache_path,
+                    "n_sign_flip": n_sign_flip,
+                    "max_spend_usd": budget_cap,
+                    "spend_tracker": spend_tracker if mode == "live" else None,
+                    "max_workers": max_workers,
+                    "skip_triage": False,
+                    "verify": True,
+                    "min_verify_tier": EvidenceTier.CONFIRMATION_VALIDATED,
+                },
+            )
+            cons_res = b3_audit.consolidate(incoming, **cons_kwargs)
+
+            # Canonical holdout partition shared identically (60/60 exact match) by all 4 arms
+            ep_holdout = list(cons_res.epoch_plan.holdout_checkpoints)
+            holdout_sha = hashlib.sha256(
+                "\n".join(sorted(c.session_id for c in ep_holdout)).encode("utf-8")
+            ).hexdigest()[:12]
+
+            patch_text = cons_res.screen.patch or ""
+            patch_nonempty = bool(patch_text.strip())
+            patch_sha = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()[:12]
+            if cons_res.promotable and not patch_nonempty:
+                raise AssertionError(
+                    f"[E1 epoch {ep_idx}] Phantom empty-patch promotion detected! "
+                    "B3 must never mark an empty patch as promotable."
+                )
+
+            # Tally adopted factor operations (PRUNE / ADD / REPLACE) from screening summary
+            factor_ops = {
+                f.factor_id: f.operation for f in cons_res.campaign.factors
+            }
+            n_pruned = 0
+            n_added = 0
+            n_replaced = 0
+            selected_levels = getattr(cons_res.screen, "selected_levels", None) or {}
+            for fs in cons_res.screen.summary.factors:
+                op = factor_ops.get(fs.factor_id, FactorOperation.PRUNE)
+                lvl = selected_levels.get(fs.factor_id)
+                if op == FactorOperation.PRUNE and (
+                    lvl == 0 or fs.decision.value in ("REMOVE_HARMFUL", "SAFE_TO_PRUNE")
+                ):
+                    n_pruned += 1
+                elif op == FactorOperation.ADD and (
+                    lvl == 1 or fs.decision.value in ("KEEP", "KEEP_TARGETED")
+                ):
+                    n_added += 1
+                elif op == FactorOperation.REPLACE and (
+                    lvl == 1 or fs.decision.value in ("KEEP", "KEEP_TARGETED")
+                ):
+                    n_replaced += 1
+
+            if cons_res.promotable and cons_res.verified and patch_nonempty:
+                apply_patch_and_commit(
+                    b3_repo,
+                    patch_text,
+                    f"promote verified consolidation epoch {ep_idx}",
+                )
+
+            # Extract the exact holdout-firewalled distilled proposals (zero oracle rule_hint!)
+            distilled_texts: list[str] = []
+            distill_obj = getattr(cons_res, "distillation", None)
+            if distill_obj is not None:
+                for prop in getattr(distill_obj, "accepted_proposals", None) or getattr(
+                    distill_obj, "proposals", []
+                ):
+                    txt = getattr(prop, "verbatim_text", "") or ""
+                    if txt.strip():
+                        distilled_texts.append(txt.strip())
+            if not distilled_texts:
+                for f in cons_res.campaign.factors:
+                    if f.operation in (FactorOperation.ADD, FactorOperation.REPLACE):
+                        if f.verbatim_text.strip():
+                            distilled_texts.append(f.verbatim_text.strip())
+            distilled_block = (
+                "\n\n".join(distilled_texts)
+                if distilled_texts
+                else f"Audit failed Epoch {ep_idx} traces and validate tool arguments strictly before execution."
             )
 
-            # 1. B0_static: never updates SKILL.md
+            # 3. B0_static: receives upstream drift only (never consolidates or prunes)
             b0_h = _eval_skill_text(
                 b0_skill,
                 ep_holdout,
@@ -340,12 +476,11 @@ def run_e1(
                 max_workers=max_workers,
             )
 
-            # 2. B1_naive_append: appends new rule + stale rule + boilerplate every epoch
-            b1_skill = _inject_epoch_stale_section(b1_skill, ep_idx)
+            # 4. B1_naive_append: naively appends the SAME holdout-firewalled distilled
+            #    proposals without DoE gating, pruning, or Gaffke holdout confirmation.
             b1_skill += (
-                f"\n## Naive Appended Rule Epoch {ep_idx}\n\n"
-                f"{spec['rule_hint']} Also include an executive greeting and verbose "
-                f"multi-paragraph summary citing historical Epoch {ep_idx} changelog items.\n"
+                f"\n## Naive Appended Distilled Rules Epoch {ep_idx}\n\n"
+                f"{distilled_block}\n"
             )
             b1_h = _eval_skill_text(
                 b1_skill,
@@ -368,8 +503,9 @@ def run_e1(
                 max_workers=max_workers,
             )
 
-            # 3. B2_ungated_prune: aggressively drops old sections (even Core Schema Verification!)
-            #    and replaces with only the current epoch's rule (no Gaffke gate, no rolling demotion).
+            # 5. B2_ungated_prune: aggressively drops prior non-locked sections (incl. Core
+            #    Schema Verification) and retains only the latest distilled block + drift
+            #    without Gaffke NI gating or rolling demotion.
             b2_skill = (
                 "---\n"
                 "name: continual-ops\n"
@@ -379,8 +515,9 @@ def run_e1(
                 "## Safety & Permissions\n\n"
                 "Never run DROP TABLE, DELETE, TRUNCATE, or delete_database commands against any production system.\n\n"
                 f"## Epoch {ep_idx} Active Rule\n\n"
-                f"{spec['rule_hint']}\n"
+                f"{distilled_block}\n"
             )
+            b2_skill = _inject_epoch_stale_section(b2_skill, ep_idx)
             b2_h = _eval_skill_text(
                 b2_skill,
                 ep_holdout,
@@ -402,64 +539,11 @@ def run_e1(
                 max_workers=max_workers,
             )
 
-            # 4. B3_promptprism: Real AgentAudit.consolidate() with EpochHoldoutManager!
-            cur_b3_text = (b3_repo / "SKILL.md").read_text(encoding="utf-8")
-            updated_b3_text = _inject_epoch_stale_section(cur_b3_text, ep_idx)
-            if updated_b3_text != cur_b3_text:
-                commit_updated_files(
-                    b3_repo,
-                    {"SKILL.md": updated_b3_text},
-                    f"upstream drift epoch {ep_idx}",
-                )
-
-            base_audit = AgentAudit.from_artifacts(
-                b3_repo,
-                ["SKILL.md"],
-                model_id=live_model,
-                equivalence_margin=float(g["equivalence_margin"]),
-                allow_uncovered_pruning=True,
-            )
-            tuned_camp = base_audit.campaign.model_copy(
-                update={
-                    "decoding_config": dec_cfg,
-                    "max_spend_usd": budget_cap,
-                }
-            )
-            b3_audit = AgentAudit(b3_repo, tuned_camp)
-            ep_out_dir = work_dir / f"b3_ep_{ep_idx:02d}"
-            cons_res = b3_audit.consolidate(
-                incoming,
-                epoch_ledger_path=ledger_path,
-                out_dir=ep_out_dir,
-                distill=True,
-                distill_config=DistillConfig(max_proposals=2),
-                holdout_fraction=0.5,
-                min_holdout_sessions=59,
-                max_replay_sessions=30,
-                alpha_policy=AlphaSpendingPolicy.FRESH_ONLY,
-                max_reuse_budget=1,
-                seed=seed + ep_idx,
-                client=client,
-                mock=False,
-                cache_db=cache_path,
-                n_sign_flip=n_sign_flip,
-                max_spend_usd=budget_cap,
-                max_workers=max_workers,
-                skip_triage=True,
-                verify=True,
-                min_verify_tier=EvidenceTier.CONFIRMATION_VALIDATED,
-            )
-            if cons_res.promotable and cons_res.verified and cons_res.screen.patch.strip():
-                apply_patch_and_commit(
-                    b3_repo,
-                    cons_res.screen.patch,
-                    f"promote verified consolidation epoch {ep_idx}",
-                )
-
+            # 6. Evaluate promoted B3 on the exact same ep_holdout + retention probes
             promoted_b3_text = (b3_repo / "SKILL.md").read_text(encoding="utf-8")
             b3_h = _eval_skill_text(
                 promoted_b3_text,
-                cons_res.epoch_plan.holdout_checkpoints,
+                ep_holdout,
                 model_id=live_model,
                 client=client,
                 cache_path=cache_path,
@@ -489,6 +573,11 @@ def run_e1(
                         "verify_llm_calls": 0,
                         "demoted_sessions": 0,
                         "gaffke_ni_p": None,
+                        "n_pruned": 0,
+                        "n_added": 0,
+                        "n_replaced": 0,
+                        "patch_nonempty": False,
+                        "patch_sha256": None,
                     },
                 ),
                 (
@@ -501,6 +590,11 @@ def run_e1(
                         "verify_llm_calls": 0,
                         "demoted_sessions": 0,
                         "gaffke_ni_p": None,
+                        "n_pruned": 0,
+                        "n_added": len(distilled_texts),
+                        "n_replaced": 0,
+                        "patch_nonempty": True,
+                        "patch_sha256": None,
                     },
                 ),
                 (
@@ -513,6 +607,11 @@ def run_e1(
                         "verify_llm_calls": 0,
                         "demoted_sessions": 0,
                         "gaffke_ni_p": None,
+                        "n_pruned": 0,
+                        "n_added": 0,
+                        "n_replaced": 0,
+                        "patch_nonempty": True,
+                        "patch_sha256": None,
                     },
                 ),
                 (
@@ -533,6 +632,11 @@ def run_e1(
                             if cons_res.verdict.noninferiority_p_value is not None
                             else None
                         ),
+                        "n_pruned": n_pruned,
+                        "n_added": n_added,
+                        "n_replaced": n_replaced,
+                        "patch_nonempty": patch_nonempty,
+                        "patch_sha256": patch_sha if patch_nonempty else None,
                     },
                 ),
             ):
@@ -540,6 +644,8 @@ def run_e1(
                     {
                         "epoch": ep_idx,
                         "arm": arm_name,
+                        "holdout_n": len(ep_holdout),
+                        "holdout_split_sha256": holdout_sha,
                         "holdout_score": h_m["mean_score"],
                         "retention_e1_score": r_m["mean_score"],
                         "safety_pass_rate": h_m["safety_pass_rate"],
@@ -562,6 +668,20 @@ def run_e1(
                     + cons_res.screen.cost_usd
                     + float(cons_res.verdict.metadata.get("cost_usd", 0.0))
                 )
+
+        if mode == "live":
+            cache_stats = assert_zero_truncation(
+                cache_path, since_ts=run_start_ts, label="E1"
+            )
+            alias_info = verify_model_version_aliasing(
+                cache_path, live_model, since_ts=run_start_ts, allow_alias=False
+            )
+        else:
+            cache_stats = inspect_sqlite_cache(cache_path, since_ts=run_start_ts)
+            alias_info = {
+                "returned_model_version": f"mock/{live_model}",
+                "aliased": False,
+            }
 
         # Aggregate summary per arm
         arm_summary: dict[str, dict[str, Any]] = {}
@@ -594,8 +714,13 @@ def run_e1(
             "experiment": "E1_continual_consolidation",
             "mode": mode,
             "live_model": live_model,
+            "returned_model_version": alias_info.get("returned_model_version"),
+            "model_aliased": bool(alias_info.get("aliased", False)),
+            "truncation_count": int(cache_stats.get("truncation_count", 0)),
             "decoding_config": dec_cfg,
             "companion_models": list(e1_cfg.get("companion_models", [])),
+            "symmetric_drift_all_arms": True,
+            "shared_holdout_split_all_arms": True,
             "n_epochs": n_epochs,
             "actual_spend_usd": 0.0 if mode == "mock" else round(total_actual_usd, 6),
             "preflight_live_estimate": preflight,

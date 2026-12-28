@@ -1,0 +1,231 @@
+\begin{thebibliography}{31}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Agrawal et~al.(2025)Agrawal, Tan, Soylu, Ziems, Khare, Opsahl-Ong,
+  Singhvi, Shandilya, Ryan, Jiang, Potts, Sen, Dimakis, Stoica, Klein, Zaharia,
+  and Khattab]{agrawal2025gepa}
+Lakshya~A. Agrawal, Shangyin Tan, Dilara Soylu, Noah Ziems, Rishi Khare, Krista
+  Opsahl-Ong, Arnav Singhvi, Herumb Shandilya, Michael~J. Ryan, Meng Jiang,
+  Christopher Potts, Koushik Sen, Alexandros~G. Dimakis, Ion Stoica, Dan Klein,
+  Matei Zaharia, and Omar Khattab.
+\newblock {GEPA}: Reflective prompt evolution can outperform reinforcement
+  learning.
+\newblock \emph{arXiv preprint arXiv:2507.19457}, 2025.
+
+\bibitem[{Anthropic}(2025)]{anthropic2025context}
+{Anthropic}.
+\newblock Effective context engineering for {AI} agents.
+\newblock Anthropic Engineering, September 2025.
+\newblock URL
+  \url{https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents}.
+
+\bibitem[Behrouz et~al.(2025{\natexlab{a}})Behrouz, Razaviyayn, Zhong, and
+  Mirrokni]{behrouz2025nested}
+Ali Behrouz, Meisam Razaviyayn, Peilin Zhong, and Vahab Mirrokni.
+\newblock Nested learning: The illusion of deep learning architectures.
+\newblock \emph{arXiv preprint arXiv:2512.24695}, 2025{\natexlab{a}}.
+
+\bibitem[Behrouz et~al.(2025{\natexlab{b}})Behrouz, Zhong, and
+  Mirrokni]{behrouz2025titans}
+Ali Behrouz, Peilin Zhong, and Vahab Mirrokni.
+\newblock {Titans}: Learning to memorize at test time.
+\newblock \emph{arXiv preprint arXiv:2501.00663}, 2025{\natexlab{b}}.
+
+\bibitem[Benjamini and Hochberg(1995)]{benjamini1995controlling}
+Yoav Benjamini and Yosef Hochberg.
+\newblock Controlling the false discovery rate: A practical and powerful
+  approach to multiple testing.
+\newblock \emph{Journal of the Royal Statistical Society: Series B
+  (Methodological)}, 57\penalty0 (1):\penalty0 289--300, 1995.
+\newblock \doi{10.1111/j.2517-6161.1995.tb02031.x}.
+
+\bibitem[Box et~al.(2005)Box, Hunter, and Hunter]{box2005statistics}
+George E.~P. Box, J.~Stuart Hunter, and William~G. Hunter.
+\newblock \emph{Statistics for Experimenters: Design, Innovation, and
+  Discovery}.
+\newblock Wiley-Interscience, 2nd edition, 2005.
+
+\bibitem[Buzs{\'a}ki(2015)]{buzsaki2015swr}
+Gy{\"o}rgy Buzs{\'a}ki.
+\newblock Hippocampal sharp wave-ripple: A cognitive biomarker for episodic
+  memory and planning.
+\newblock \emph{Hippocampus}, 25\penalty0 (10):\penalty0 1073--1188, 2015.
+\newblock \doi{10.1002/hipo.22488}.
+
+\bibitem[Chhikara et~al.(2025)Chhikara, Khant, Aryan, Singh, and
+  Yadav]{chhikara2025mem0}
+Prateek Chhikara, Dev Khant, Saket Aryan, Taranjeet Singh, and Deshraj Yadav.
+\newblock {Mem0}: Building production-ready {AI} agents with scalable long-term
+  memory.
+\newblock \emph{arXiv preprint arXiv:2504.19413}, 2025.
+
+\bibitem[Gaffke(2005)]{gaffke2005three}
+Norbert Gaffke.
+\newblock Three test statistics for a nonparametric one-sided hypothesis on the
+  mean of a nonnegative variable.
+\newblock \emph{Mathematical Methods of Statistics}, 14\penalty0 (4):\penalty0
+  451--467, 2005.
+
+\bibitem[Gil-Pelaez(1951)]{gilpelaez1951note}
+J.~Gil-Pelaez.
+\newblock Note on the inversion theorem.
+\newblock \emph{Biometrika}, 38\penalty0 (3--4):\penalty0 481--482, 1951.
+\newblock \doi{10.1093/biomet/38.3-4.481}.
+
+\bibitem[Hardt et~al.(2013)Hardt, Nader, and Nadel]{hardt2013decay}
+Oliver Hardt, Karim Nader, and Lynn Nadel.
+\newblock Decay happens: The role of active forgetting in memory.
+\newblock \emph{Trends in Cognitive Sciences}, 17\penalty0 (3):\penalty0
+  111--120, 2013.
+\newblock \doi{10.1016/j.tics.2013.01.001}.
+
+\bibitem[Hong et~al.(2025)Hong, Troynikov, and Huber]{hong2025contextrot}
+Kelly Hong, Anton Troynikov, and Jeff Huber.
+\newblock Context rot: How increasing input tokens impacts {LLM} performance.
+\newblock Chroma Research Technical Report, 2025.
+\newblock URL \url{https://research.trychroma.com/context-rot}.
+
+\bibitem[Hsieh et~al.(2024)Hsieh, Sun, Kriman, Acharya, Rekesh, Jia, Zhang, and
+  Ginsburg]{hsieh2024ruler}
+Cheng-Ping Hsieh, Simeng Sun, Samuel Kriman, Shantanu Acharya, Dima Rekesh, Fei
+  Jia, Yang Zhang, and Boris Ginsburg.
+\newblock {RULER}: What's the real context size of your long-context language
+  models?
+\newblock \emph{arXiv preprint arXiv:2404.06654}, 2024.
+
+\bibitem[Jim{\'e}nez~Guti{\'e}rrez et~al.(2024)Jim{\'e}nez~Guti{\'e}rrez, Shu,
+  Gu, Yasunaga, and Su]{gutierrez2024hipporag}
+Bernal Jim{\'e}nez~Guti{\'e}rrez, Yiheng Shu, Yu~Gu, Michihiro Yasunaga, and
+  Yu~Su.
+\newblock {HippoRAG}: Neurobiologically inspired long-term memory for large
+  language models.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, volume~37, 2024.
+\newblock arXiv:2405.14831.
+
+\bibitem[Jim{\'e}nez~Guti{\'e}rrez et~al.(2025)Jim{\'e}nez~Guti{\'e}rrez, Shu,
+  Qi, Zhou, and Su]{gutierrez2025hipporag2}
+Bernal Jim{\'e}nez~Guti{\'e}rrez, Yiheng Shu, Weijian Qi, Sizhe Zhou, and
+  Yu~Su.
+\newblock From {RAG} to memory: Non-parametric continual learning for large
+  language models.
+\newblock In \emph{International Conference on Machine Learning (ICML)}, 2025.
+\newblock arXiv:2502.14802.
+
+\bibitem[Kumaran et~al.(2016)Kumaran, Hassabis, and McClelland]{kumaran2016cls}
+Dharshan Kumaran, Demis Hassabis, and James~L. McClelland.
+\newblock What learning systems do intelligent agents need? {C}omplementary
+  learning systems theory updated.
+\newblock \emph{Trends in Cognitive Sciences}, 20\penalty0 (7):\penalty0
+  512--534, 2016.
+\newblock \doi{10.1016/j.tics.2016.05.004}.
+
+\bibitem[Lin et~al.(2025)Lin, Snell, Wang, Packer, Wooders, Stoica, and
+  Gonzalez]{lin2025sleeptime}
+Kevin Lin, Charlie Snell, Yu~Wang, Charles Packer, Sarah Wooders, Ion Stoica,
+  and Joseph~E. Gonzalez.
+\newblock Sleep-time compute: Beyond inference scaling at test-time.
+\newblock \emph{arXiv preprint arXiv:2504.13171}, 2025.
+
+\bibitem[Liu et~al.(2024)Liu, Lin, Hewitt, Paranjape, Bevilacqua, Petroni, and
+  Liang]{liu2024lost}
+Nelson~F. Liu, Kevin Lin, John Hewitt, Ashwin Paranjape, Michele Bevilacqua,
+  Fabio Petroni, and Percy Liang.
+\newblock Lost in the middle: How language models use long contexts.
+\newblock \emph{Transactions of the Association for Computational Linguistics
+  (TACL)}, 12:\penalty0 157--173, 2024.
+\newblock arXiv:2307.03172.
+
+\bibitem[McClelland et~al.(1995)McClelland, McNaughton, and
+  O'Reilly]{mcclelland1995complementary}
+James~L. McClelland, Bruce~L. McNaughton, and Randall~C. O'Reilly.
+\newblock Why there are complementary learning systems in the hippocampus and
+  neocortex: Insights from the successes and failures of connectionist models
+  of learning and memory.
+\newblock \emph{Psychological Review}, 102\penalty0 (3):\penalty0 419--457,
+  1995.
+\newblock \doi{10.1037/0033-295X.102.3.419}.
+
+\bibitem[Miller(2024)]{miller2024adding}
+Evan Miller.
+\newblock Adding error bars to evals: A statistical approach to language model
+  evaluations.
+\newblock \emph{arXiv preprint arXiv:2411.00640}, 2024.
+
+\bibitem[Modarressi et~al.(2025)Modarressi, Deilamsalehy, Dernoncourt, Bui,
+  Rossi, Yoon, and Sch{\"u}tze]{modarressi2025nolima}
+Ali Modarressi, Hanieh Deilamsalehy, Franck Dernoncourt, Trung Bui, Ryan~A.
+  Rossi, Seunghyun Yoon, and Hinrich Sch{\"u}tze.
+\newblock {NoLiMa}: Long-context evaluation beyond literal matching.
+\newblock In \emph{International Conference on Machine Learning (ICML)}, 2025.
+\newblock arXiv:2502.05167.
+
+\bibitem[Plackett and Burman(1946)]{plackett1946design}
+R.~L. Plackett and J.~P. Burman.
+\newblock The design of optimum multifactorial experiments.
+\newblock \emph{Biometrika}, 33\penalty0 (4):\penalty0 305--325, 1946.
+
+\bibitem[Rasmussen et~al.(2025)Rasmussen, Paliychuk, Beauvais, Ryan, and
+  Chalef]{rasmussen2025zep}
+Preston Rasmussen, Pavlo Paliychuk, Travis Beauvais, Jack Ryan, and Daniel
+  Chalef.
+\newblock {Zep}: A temporal knowledge graph architecture for agent memory.
+\newblock \emph{arXiv preprint arXiv:2501.13956}, 2025.
+
+\bibitem[Richards and Frankland(2017)]{richards2017persistence}
+Blake~A. Richards and Paul~W. Frankland.
+\newblock The persistence and transience of memory.
+\newblock \emph{Neuron}, 94\penalty0 (6):\penalty0 1071--1084, 2017.
+\newblock \doi{10.1016/j.neuron.2017.04.037}.
+
+\bibitem[Sanchez(2026)]{sanchez2026auditing}
+Roberto Sanchez.
+\newblock Auditing, pruning, and stabilizing compiled prompts: Coverage-aware
+  equivalence testing and perturbation stability certification for {LLMs}.
+\newblock PromptPrism Research Group Technical Report, November 2026.
+\newblock URL
+  \url{https://github.com/robsanmx/prompt_prism/blob/main/docs/paper/Auditing_Pruning_and_Stabilizing_Compiled_Prompts.pdf}.
+
+\bibitem[Schuirmann(1987)]{schuirmann1987comparison}
+Donald~J. Schuirmann.
+\newblock A comparison of the two one-sided tests procedure and the power
+  approach for assessing the equivalence of average bioavailability.
+\newblock \emph{Journal of Pharmacokinetics and Biopharmaceutics}, 15\penalty0
+  (6):\penalty0 657--680, 1987.
+
+\bibitem[Teyler and DiScenna(1986)]{teyler1986indexing}
+Timothy~J. Teyler and Pascal DiScenna.
+\newblock The hippocampal memory indexing theory.
+\newblock \emph{Behavioral Neuroscience}, 100\penalty0 (2):\penalty0 147--154,
+  1986.
+\newblock \doi{10.1037/0735-7044.100.2.147}.
+
+\bibitem[Tononi and Cirelli(2014)]{tononi2014shy}
+Giulio Tononi and Chiara Cirelli.
+\newblock Sleep and the price of plasticity: From synaptic and cellular
+  homeostasis to memory consolidation and integration.
+\newblock \emph{Neuron}, 81\penalty0 (1):\penalty0 12--34, 2014.
+\newblock \doi{10.1016/j.neuron.2013.12.025}.
+
+\bibitem[Xu et~al.(2025)Xu, Liang, Mei, Gao, Tan, and Zhang]{xu2025amem}
+Wujiang Xu, Zujie Liang, Kai Mei, Hang Gao, Juntao Tan, and Yongfeng Zhang.
+\newblock {A-MEM}: Agentic memory for {LLM} agents.
+\newblock \emph{arXiv preprint arXiv:2502.12110}, 2025.
+
+\bibitem[Yassa and Stark(2011)]{yassa2011pattern}
+Michael~A. Yassa and Craig E.~L. Stark.
+\newblock Pattern separation in the hippocampus.
+\newblock \emph{Trends in Neurosciences}, 34\penalty0 (10):\penalty0 515--525,
+  2011.
+\newblock \doi{10.1016/j.tins.2011.06.006}.
+
+\bibitem[Zhong et~al.(2023)Zhong, Guo, Gao, Ye, and Wang]{zhong2023memorybank}
+Wanjun Zhong, Lianghong Guo, Qi-Fei Gao, He~Ye, and Yanlin Wang.
+\newblock {MemoryBank}: Enhancing large language models with long-term memory.
+\newblock \emph{arXiv preprint arXiv:2305.10250}, 2023.
+
+\end{thebibliography}

@@ -5,7 +5,7 @@
   "preflight_live_estimate": {
     "est_usd_high_total": 0.0,
     "est_usd_mid_total": 0.0,
-    "note": "E5 selection ablation (50 candidate ADD rules) and 14-check cryptographic/security audit run offline at $0.00."
+    "note": "E5 selection ablation (50 real ADD FactorSpecs via production run_screening_attribution) and 16-check cryptographic/security audit run offline at $0.00."
   },
   "schema_version": "1.0.0",
   "security_audit": {
@@ -109,6 +109,14 @@
       },
       {
         "category": "verify_promotion",
+        "check_id": "verify_tampered_lease_candidate_sha",
+        "expected": "ARTIFACT_HASH_MISMATCH",
+        "llm_calls": 0,
+        "observed": "ARTIFACT_HASH_MISMATCH",
+        "passed": true
+      },
+      {
+        "category": "verify_promotion",
         "check_id": "verify_stale_base_sha",
         "expected": "STALE_BASE_REF",
         "llm_calls": 0,
@@ -122,17 +130,25 @@
         "llm_calls": 0,
         "observed": "HOLDOUT_BUDGET_EXHAUSTED",
         "passed": true
+      },
+      {
+        "category": "noop_patch_guard",
+        "check_id": "noop_empty_patch_rejected",
+        "expected": "rejected(NO_OP_PATCH|INVALID_SCHEMA)",
+        "llm_calls": 0,
+        "observed": "NO_OP_PATCH",
+        "passed": true
       }
     ],
     "failed_checks": 0,
-    "passed_checks": 14,
-    "total_checks": 14,
+    "passed_checks": 16,
+    "total_checks": 16,
     "total_llm_calls": 0
   },
   "security_audit_is_real_deterministic": true,
   "selection_ablation": {
     "asymmetric_selection": {
-      "added_bloat_tokens": 45,
+      "added_bloat_tokens": 35,
       "harmful_adopted": 0,
       "harmful_rejection_rate": 1.0,
       "harmful_total": 10,
@@ -146,8 +162,57 @@
     },
     "n_candidates": 50,
     "n_sessions": 60,
+    "n_sign_flip": 2000,
+    "neutral_regime": "gaussian_scale=0.015",
+    "sensitivity_sweep": [
+      {
+        "asymmetric_bloat_tokens": 35,
+        "asymmetric_harmful_rejection": 1.0,
+        "asymmetric_helpful_recall": 1.0,
+        "asymmetric_neutral_adopted": 1,
+        "regime": "gaussian_sigma_0.015",
+        "symmetric_bloat_tokens": 278,
+        "symmetric_neutral_adopted": 8
+      },
+      {
+        "asymmetric_bloat_tokens": 0,
+        "asymmetric_harmful_rejection": 1.0,
+        "asymmetric_helpful_recall": 1.0,
+        "asymmetric_neutral_adopted": 0,
+        "regime": "gaussian_sigma_0.050",
+        "symmetric_bloat_tokens": 0,
+        "symmetric_neutral_adopted": 0
+      },
+      {
+        "asymmetric_bloat_tokens": 0,
+        "asymmetric_harmful_rejection": 1.0,
+        "asymmetric_helpful_recall": 1.0,
+        "asymmetric_neutral_adopted": 0,
+        "regime": "gaussian_sigma_0.100",
+        "symmetric_bloat_tokens": 0,
+        "symmetric_neutral_adopted": 0
+      },
+      {
+        "asymmetric_bloat_tokens": 0,
+        "asymmetric_harmful_rejection": 1.0,
+        "asymmetric_helpful_recall": 1.0,
+        "asymmetric_neutral_adopted": 0,
+        "regime": "binary_flip_0.00",
+        "symmetric_bloat_tokens": 695,
+        "symmetric_neutral_adopted": 20
+      },
+      {
+        "asymmetric_bloat_tokens": 0,
+        "asymmetric_harmful_rejection": 1.0,
+        "asymmetric_helpful_recall": 1.0,
+        "asymmetric_neutral_adopted": 0,
+        "regime": "binary_flip_0.02",
+        "symmetric_bloat_tokens": 246,
+        "symmetric_neutral_adopted": 7
+      }
+    ],
     "symmetric_selection": {
-      "added_bloat_tokens": 360,
+      "added_bloat_tokens": 278,
       "harmful_adopted": 0,
       "harmful_rejection_rate": 1.0,
       "harmful_total": 10,
@@ -158,6 +223,7 @@
       "neutral_false_adoptions": 8,
       "neutral_total": 20,
       "precision": 0.7143
-    }
+    },
+    "uses_production_run_screening_attribution": true
   }
 }

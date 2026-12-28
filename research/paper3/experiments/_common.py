@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import inspect
 import json
 import re
 import shutil
+import sqlite3
 import subprocess  # nosec B404
 import sys
+from collections import Counter
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping, Sequence, Union
+from typing import Any, Callable, Mapping, Sequence, Union
 
+import numpy as np
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -120,13 +125,253 @@ def build_live_client(
     )
     raw_temp = eff_dec.pop("temperature", None)
     temp = None if raw_temp is None else float(raw_temp)
-    max_tok = eff_dec.pop("max_tokens", eff_dec.pop("max_output_tokens", 512))
+    max_tok = eff_dec.pop("max_tokens", eff_dec.pop("max_output_tokens", 2048))
     return LiteLLMClient(
         model=model_id,
         temperature=temp,
-        max_tokens=int(max_tok) if max_tok is not None else 512,
+        max_tokens=int(max_tok) if max_tok is not None else 2048,
         extra_kwargs=eff_dec,
     )
+
+
+def filter_supported_kwargs(fn: Callable[..., Any], kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Return subset of ``kwargs`` accepted by ``fn`` (preserves ``**kwargs`` functions)."""
+    sig = inspect.signature(fn)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in sig.parameters}
+
+
+def paired_bootstrap_ci(
+    diffs: Sequence[float] | np.ndarray,
+    *,
+    n_boot: int = 5000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> tuple[float, float]:
+    """Percentile paired bootstrap CI for mean paired difference (SAP-compliant)."""
+    arr = np.asarray(diffs, dtype=float)
+    n = int(arr.size)
+    if n == 0:
+        return (0.0, 0.0)
+    if n == 1:
+        v = float(arr[0])
+        return (round(v, 4), round(v, 4))
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(n_boot, n))
+    boot_means = np.mean(arr[idx], axis=1)
+    lo = float(np.quantile(boot_means, alpha / 2.0))
+    hi = float(np.quantile(boot_means, 1.0 - alpha / 2.0))
+    return (round(lo, 4), round(hi, 4))
+
+
+def _parse_cache_entry(raw_json: str) -> dict[str, Any]:
+    d = json.loads(raw_json)
+    meta = d.get("metadata") if isinstance(d.get("metadata"), dict) else {}
+    tu = d.get("token_usage") if isinstance(d.get("token_usage"), dict) else {}
+    raw = d.get("raw")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    ch0 = (
+        (raw.get("choices") or [{}])[0]
+        if isinstance(raw.get("choices"), list) and raw.get("choices")
+        else {}
+    )
+    if not isinstance(ch0, dict):
+        ch0 = {}
+    finish_reason = meta.get("finish_reason") or ch0.get("finish_reason")
+    returned_model = d.get("returned_model_version") or raw.get("model")
+    out_tok = int(tu.get("completion_tokens") or tu.get("output_tokens") or 0)
+    in_tok = int(tu.get("prompt_tokens") or tu.get("input_tokens") or 0)
+    tc = d.get("tool_calls") or []
+    content = d.get("content") or ""
+    return {
+        "returned_model_version": str(returned_model) if returned_model else None,
+        "finish_reason": str(finish_reason) if finish_reason else None,
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "n_tool_calls": len(tc),
+        "content_len": len(content),
+    }
+
+
+def inspect_sqlite_cache(
+    cache_path: Path | str,
+    *,
+    since_ts: str | None = None,
+) -> dict[str, Any]:
+    """Read-only telemetry inspection of a PromptPrism replay WAL SQLite cache."""
+    p = Path(cache_path)
+    if not p.is_file():
+        return {
+            "exists": False,
+            "total_rows": 0,
+            "truncation_count": 0,
+            "prose_truncation_count": 0,
+            "tool_truncation_count": 0,
+            "tool_truncation_rate": 0.0,
+            "empty_tool_calls": 0,
+            "finish_reasons": {},
+            "returned_models": {},
+            "max_output_tokens": 0,
+        }
+    conn = sqlite3.connect(f"file:{p}?mode=ro&immutable=1", uri=True)
+    try:
+        tbls = [
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        ]
+        if not tbls:
+            return {
+                "exists": True,
+                "total_rows": 0,
+                "truncation_count": 0,
+                "prose_truncation_count": 0,
+                "tool_truncation_count": 0,
+                "tool_truncation_rate": 0.0,
+                "empty_tool_calls": 0,
+                "finish_reasons": {},
+                "returned_models": {},
+                "max_output_tokens": 0,
+            }
+        tbl = "response_kv" if "response_kv" in tbls else tbls[0]
+        rows = conn.execute(
+            f"SELECT value_json, created_at FROM {tbl} ORDER BY created_at"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    cutoff = (
+        datetime.fromisoformat(since_ts.replace("Z", "+00:00"))
+        if since_ts is not None
+        else None
+    )
+    fr_counts: Counter[str] = Counter()
+    model_counts: Counter[str] = Counter()
+    empty_tc = 0
+    prose_trunc = 0
+    tool_trunc = 0
+    max_out = 0
+    kept = 0
+    for val_json, created_at in rows:
+        if cutoff is not None and created_at:
+            row_t = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+            if row_t.tzinfo is None and cutoff.tzinfo is not None:
+                cutoff_cmp = cutoff.replace(tzinfo=None)
+            else:
+                cutoff_cmp = cutoff
+            if row_t < cutoff_cmp:
+                continue
+        entry = _parse_cache_entry(val_json)
+        kept += 1
+        fr_val = entry["finish_reason"] or "unknown"
+        fr_counts[fr_val] += 1
+        model_counts[entry["returned_model_version"] or "unknown"] += 1
+        if entry["n_tool_calls"] == 0:
+            empty_tc += 1
+        if fr_val == "length" and entry["n_tool_calls"] == 0:
+            if entry["content_len"] >= 1000:
+                prose_trunc += 1
+            else:
+                tool_trunc += 1
+        if entry["output_tokens"] > max_out:
+            max_out = entry["output_tokens"]
+
+    return {
+        "exists": True,
+        "total_rows": kept,
+        "truncation_count": int(fr_counts.get("length", 0)),
+        "prose_truncation_count": int(prose_trunc),
+        "tool_truncation_count": int(tool_trunc),
+        "tool_truncation_rate": round(tool_trunc / float(max(1, kept)), 6),
+        "empty_tool_calls": int(empty_tc),
+        "finish_reasons": dict(fr_counts),
+        "returned_models": dict(model_counts),
+        "max_output_tokens": int(max_out),
+    }
+
+
+def assert_zero_truncation(
+    cache_path: Path | str,
+    *,
+    since_ts: str | None = None,
+    label: str = "",
+    max_tool_truncation_rate: float = 0.0,
+    allow_prose_truncation: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed gate asserting zero (or bounded) ``finish_reason == 'length'`` rows in cache."""
+    stats = inspect_sqlite_cache(cache_path, since_ts=since_ts)
+    tag = f"[{label}] " if label else ""
+    if allow_prose_truncation:
+        if stats["tool_truncation_rate"] > max_tool_truncation_rate + 1e-12:
+            raise AssertionError(
+                f"{tag}Detected {stats['tool_truncation_count']}/{stats['total_rows']} "
+                f"({stats['tool_truncation_rate']:.4%}) tool-call truncations > "
+                f"limit {max_tool_truncation_rate:.4%} in {cache_path} "
+                f"(prose_truncations={stats['prose_truncation_count']}, "
+                f"finish_reasons={stats['finish_reasons']})"
+            )
+    elif stats["truncation_count"] > 0:
+        raise AssertionError(
+            f"{tag}Detected {stats['truncation_count']}/{stats['total_rows']} "
+            f"finish_reason='length' truncations in {cache_path} "
+            f"(tool_trunc={stats['tool_truncation_count']}, "
+            f"prose_trunc={stats['prose_truncation_count']}, "
+            f"max_output_tokens={stats['max_output_tokens']}, "
+            f"finish_reasons={stats['finish_reasons']})"
+        )
+    return stats
+
+
+_KNOWN_EXACT_VERSION_MATCHES: dict[str, set[str]] = {
+    "gemini-4-helium": {"gemini-4-helium", "gemini-helium"},
+}
+
+
+def verify_model_version_aliasing(
+    cache_path: Path | str,
+    requested_model: str,
+    *,
+    since_ts: str | None = None,
+    allow_alias: bool = False,
+) -> dict[str, Any]:
+    """Verify returned API model version against requested model_id; fail on silent generation aliasing."""
+    stats = inspect_sqlite_cache(cache_path, since_ts=since_ts)
+    req_short = requested_model.strip().split("/")[-1]
+    returned_models = [
+        m for m in stats["returned_models"].keys() if m and m != "unknown"
+    ]
+    allowed = _KNOWN_EXACT_VERSION_MATCHES.get(req_short, {req_short})
+    mismatched = [
+        m
+        for m in returned_models
+        if not (m in allowed or m.startswith(req_short) or req_short.startswith(m))
+    ]
+    aliased = bool(mismatched)
+    if aliased and not allow_alias:
+        raise AssertionError(
+            f"Silent model aliasing detected for {requested_model!r}: "
+            f"returned_models={stats['returned_models']} (mismatched={mismatched})"
+        )
+    primary_returned = (
+        max(stats["returned_models"].items(), key=lambda kv: kv[1])[0]
+        if stats["returned_models"]
+        else None
+    )
+    return {
+        "requested_model": requested_model,
+        "returned_model_version": primary_returned,
+        "returned_models": stats["returned_models"],
+        "aliased": aliased,
+        "mismatched_versions": mismatched,
+    }
 
 
 def write_json(path: Path, payload: Mapping[str, Any]) -> Path:

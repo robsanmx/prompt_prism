@@ -1,0 +1,33 @@
+{
+  "experiments_run": [
+    "e4",
+    "e1"
+  ],
+  "max_spend_usd_cap": 15.0,
+  "mode": "live",
+  "results_dir": "research/paper3/results/live",
+  "schema_version": "1.0.0",
+  "study_id": "prompt_prism_paper3",
+  "summary_rows": [
+    {
+      "actual_spend_usd": 3.822856,
+      "elapsed_s": 194.92,
+      "experiment": "E4",
+      "headline": "8 models (prior vs late-2026) x (L1+8K/32K/64K); 64K gain prior=+0.000, late2026=+0.292",
+      "mode": "live",
+      "preflight_live_usd_est": 3.5211
+    },
+    {
+      "actual_spend_usd": 16.483244,
+      "elapsed_s": 4470.34,
+      "experiment": "E1",
+      "headline": "B3 score=0.190 ret=0.590 tok=337 (1/5 promoted) vs B1 tok=596, B2 ret=0.626",
+      "mode": "live",
+      "preflight_live_usd_est": 12.8031
+    }
+  ],
+  "total_actual_spend_usd": 20.3061,
+  "total_elapsed_s": 4665.26,
+  "total_preflight_live_usd_est": 16.3242,
+  "within_global_live_cap": false
+}

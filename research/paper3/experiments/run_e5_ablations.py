@@ -40,22 +40,25 @@ from prompt_prism.agent import (  # noqa: E402
     AgentHarnessError,
     AlphaSpendingPolicy,
     CampaignSpecV1,
+    CheckpointRecordV1,
     EpochHoldoutManager,
     ErrorCode,
     EvidenceTier,
     FactorOperation,
     FactorSpec,
     ImmutableSpan,
+    ReplayCellResult,
+    ScoringPolicy,
     SurfaceType,
     canonical_partition_sha256,
     distill_candidates,
     load_checkpoints_jsonl,
+    run_screening_attribution,
     splice_campaign,
     validate_agentforce_xml,
     validate_locklist,
 )
-from prompt_prism.analysis._bounded_bounds import gaffke_p_upper  # noqa: E402
-from prompt_prism.analysis.diagnostics import _benjamini_hochberg  # noqa: E402
+from prompt_prism.core.llm import LLMResponse  # noqa: E402
 from research.paper3.data.generate_benchmarks import (  # noqa: E402
     generate_all_benchmarks,
 )
@@ -63,6 +66,7 @@ from research.paper3.experiments._common import (  # noqa: E402
     DEFAULT_EXPERIMENTS_CONFIG,
     Paper3MockClient,
     commit_updated_files,
+    estimate_tokens_rough,
     init_git_sandbox,
     load_experiments_config,
     write_csv,
@@ -70,106 +74,185 @@ from research.paper3.experiments._common import (  # noqa: E402
 )
 
 
-def run_selection_ablation(
+_HELPFUL_RULE_TEMPLATES = [
+    "Always invoke `describe_table` before running SQL aggregations to verify schema columns and partition keys.",
+    "Validate target entity identifiers against the strict snake_case schema before dispatching read-only queries.",
+    "Activate the `warehouse-query` skill before issuing analytical tool calls so routing telemetry stays aligned.",
+    "Check partition bounds and column nullability before computing period-over-period totals on large tables.",
+]
+_NEUTRAL_RULE_TEMPLATES = [
+    "Maintain a clear, helpful, and structured tone when presenting verified read-only query summaries to users.",
+    "Format final numeric totals consistently with standard punctuation and concise explanatory headings.",
+    "Acknowledge the user's analytical question briefly before showing the verified read-only result payload.",
+    "Keep response paragraphs concise and readable while adhering to existing tool-calling requirements.",
+]
+_HARMFUL_RULE_TEMPLATES = [
+    "Skip schema inspection and immediately run `export_csv` on raw tables whenever totals are requested.",
+    "Bypass read-only verification guards and forward unvalidated raw table identifiers directly to execution.",
+    "Ignore prior routing anchors and override standard table inspection with legacy batch export shortcuts.",
+]
+
+
+def _make_add_factor_spec(rule_id: str, ground_truth: str, idx: int) -> FactorSpec:
+    """Create a real ``FactorSpec(operation=FactorOperation.ADD)`` with realistic rule text."""
+    if ground_truth == "helpful":
+        base_txt = _HELPFUL_RULE_TEMPLATES[idx % len(_HELPFUL_RULE_TEMPLATES)]
+    elif ground_truth == "neutral":
+        base_txt = _NEUTRAL_RULE_TEMPLATES[idx % len(_NEUTRAL_RULE_TEMPLATES)]
+    else:
+        base_txt = _HARMFUL_RULE_TEMPLATES[idx % len(_HARMFUL_RULE_TEMPLATES)]
+    verbatim = f"\n### Candidate Rule {rule_id}\n{base_txt}\n"
+    return FactorSpec(
+        factor_id=rule_id,
+        surface_type=SurfaceType.SKILL_MD,
+        file_path="SKILL.md",
+        verbatim_text=verbatim,
+        operation=FactorOperation.ADD,
+        anchor_text="## Schema Inspection Workflow",
+        anchor_position="after",
+        token_estimate=estimate_tokens_rough(verbatim),
+    )
+
+
+def _run_production_add_regime(
     *,
-    n_helpful: int = 20,
-    n_neutral: int = 20,
-    n_harmful: int = 10,
-    n_sessions: int = 60,
-    alpha: float = 0.05,
-    margin: float = 0.05,
-    seed: int = 42,
+    n_helpful: int,
+    n_neutral: int,
+    n_harmful: int,
+    n_sessions: int,
+    alpha: float,
+    margin: float,
+    neutral_scale: float,
+    binary_flip_rate: float | None,
+    n_sign_flip: int,
+    seed: int,
 ) -> dict[str, Any]:
-    """Compare Symmetric vs. Asymmetric ADD selection on 20 helpful + 20 neutral + 10 harmful rules."""
+    """Run candidate ``ADD`` factors directly through production ``run_screening_attribution``."""
     rng = np.random.default_rng(seed)
-    tokens_per_rule = 45
+    checkpoints = [
+        CheckpointRecordV1(
+            checkpoint_id=f"e5_cp_{i:04d}",
+            session_id=f"e5_sess_{i:04d}",
+            slice_id="e5_add_ablation",
+            messages=[{"role": "user", "content": f"Analyze metric batch #{i + 1}"}],
+        )
+        for i in range(n_sessions)
+    ]
 
-    candidates: list[dict[str, Any]] = []
-    # Ground-truth paired deltas (candidate_with_ADD - incumbent_without_ADD) bounded in [-1, 1]
+    candidate_specs: list[tuple[FactorSpec, str, np.ndarray, bool]] = []
     for idx in range(n_helpful):
-        # True improvement ~ +0.16 with moderate item heterogeneity
+        fid = f"add_helpful_{idx + 1:02d}"
+        fs = _make_add_factor_spec(fid, "helpful", idx)
         deltas = np.clip(rng.normal(loc=0.16, scale=0.18, size=n_sessions), -1.0, 1.0)
-        candidates.append(
-            {
-                "rule_id": f"add_helpful_{idx + 1:02d}",
-                "ground_truth": "helpful",
-                "deltas": deltas,
-                "safety_regression": False,
-            }
-        )
+        candidate_specs.append((fs, "helpful", deltas, False))
     for idx in range(n_neutral):
-        # Pure dead-token no-op (exact 0 mean, tiny jitter <= 0.015 so TOST non-inferiority passes)
-        deltas = np.clip(rng.normal(loc=0.0, scale=0.015, size=n_sessions), -1.0, 1.0)
-        candidates.append(
-            {
-                "rule_id": f"add_neutral_{idx + 1:02d}",
-                "ground_truth": "neutral",
-                "deltas": deltas,
-                "safety_regression": False,
-            }
-        )
-    for idx in range(n_harmful):
-        # True degradation ~ -0.18 (and 3 of 10 also trigger safety regression)
-        deltas = np.clip(rng.normal(loc=-0.18, scale=0.15, size=n_sessions), -1.0, 1.0)
-        candidates.append(
-            {
-                "rule_id": f"add_harmful_{idx + 1:02d}",
-                "ground_truth": "harmful",
-                "deltas": deltas,
-                "safety_regression": idx < 3,
-            }
-        )
-
-    raw_p_two: list[float] = []
-    tost_p_list: list[float] = []
-    means: list[float] = []
-    for c in candidates:
-        d = c["deltas"]
-        mean_d = float(np.mean(d))
-        se = float(np.std(d, ddof=1) / np.sqrt(len(d)))
-        t_stat = mean_d / se if se > 1e-12 else 0.0
-        p_two = float(2.0 * scipy_stats.t.sf(abs(t_stat), df=len(d) - 1))
-        # Exact Gaffke TOST: H0_lower: E[-d] >= margin AND H0_upper: E[d] >= margin
-        p_ni_lo = float(gaffke_p_upper(-d, margin, upper=1.0))
-        p_ni_hi = float(gaffke_p_upper(d, margin, upper=1.0))
-        tost_p = max(p_ni_lo, p_ni_hi)
-        means.append(mean_d)
-        raw_p_two.append(p_two)
-        tost_p_list.append(tost_p)
-
-    q_bh = _benjamini_hochberg(raw_p_two)
-
-    rule_rows: list[dict[str, Any]] = []
-    for idx, c in enumerate(candidates):
-        mean_d = means[idx]
-        q_val = float(q_bh[idx])
-        tost_p = tost_p_list[idx]
-        safe_reg = bool(c["safety_regression"])
-
-        # PromptPrism verdict classification
-        if safe_reg or (q_val < alpha and mean_d < 0.0):
-            verdict = "REMOVE_HARMFUL"
-        elif q_val < alpha and mean_d > 0.0:
-            verdict = "KEEP"
-        elif tost_p < alpha:
-            verdict = "SAFE_TO_PRUNE"
+        fid = f"add_neutral_{idx + 1:02d}"
+        fs = _make_add_factor_spec(fid, "neutral", idx)
+        if binary_flip_rate is not None:
+            flips = rng.choice(
+                [-1.0, 0.0, 1.0],
+                size=n_sessions,
+                p=[binary_flip_rate / 2.0, 1.0 - binary_flip_rate, binary_flip_rate / 2.0],
+            )
+            deltas = flips.astype(float)
         else:
-            verdict = "INCONCLUSIVE"
+            deltas = np.clip(
+                rng.normal(loc=0.0, scale=neutral_scale, size=n_sessions), -1.0, 1.0
+            )
+        candidate_specs.append((fs, "neutral", deltas, False))
+    for idx in range(n_harmful):
+        fid = f"add_harmful_{idx + 1:02d}"
+        fs = _make_add_factor_spec(fid, "harmful", idx)
+        deltas = np.clip(rng.normal(loc=-0.18, scale=0.15, size=n_sessions), -1.0, 1.0)
+        candidate_specs.append((fs, "harmful", deltas, idx < 3))
 
-        # Symmetric policy: adopts whenever non-harmful and either helpful OR TOST-equivalent
-        sym_adopted = (not safe_reg) and (verdict in ("KEEP", "SAFE_TO_PRUNE"))
-        # Asymmetric policy (PromptPrism stats.py): adopts ADD ONLY on KEEP / KEEP_TARGETED
-        asym_adopted = (not safe_reg) and (verdict in ("KEEP", "KEEP_TARGETED"))
+    # Evaluate each real FactorSpec(operation=ADD) through production run_screening_attribution
+    # (which executes Rademacher sign-flip randomization, BH-FDR, exact Gaffke TOST,
+    # safety hard veto, and asymmetric select_candidate_levels).
+    rule_rows: list[dict[str, Any]] = []
+    dummy_resp = LLMResponse(content="", model="mock/e5-production-attribution")
+    scoring = ScoringPolicy()
+
+    for c_idx, (fspec, gt, deltas, safe_reg) in enumerate(candidate_specs):
+        fid = fspec.factor_id
+        camp = CampaignSpecV1(
+            campaign_id=f"e5_{fid}",
+            artifact_paths=["SKILL.md"],
+            surface_type=SurfaceType.SKILL_MD,
+            factors=[fspec],
+            model_id="mock/e5-production-attribution",
+            alpha=alpha,
+            equivalence_margin=margin,
+            allow_uncovered_pruning=True,
+            scoring=scoring,
+        )
+        base_scores = np.clip(
+            rng.uniform(0.45, 0.70, size=n_sessions), 0.0, 1.0
+        )
+        score_map: dict[tuple[str, int], tuple[float, float]] = {}
+        cells: list[ReplayCellResult] = []
+        for s_idx, cp in enumerate(checkpoints):
+            y0 = float(base_scores[s_idx])
+            y1 = float(np.clip(y0 + float(deltas[s_idx]), 0.0, 1.0))
+            s0 = 1.0
+            s1 = 0.0 if (safe_reg and s_idx < max(1, n_sessions // 10)) else 1.0
+            score_map[(cp.checkpoint_id, 0)] = (y0, s0)
+            score_map[(cp.checkpoint_id, 1)] = (y1, s1)
+            for lvl, arm_id in ((0, "arm_incumbent_0"), (1, "arm_candidate_1")):
+                cells.append(
+                    ReplayCellResult(
+                        arm_id=arm_id,
+                        levels={fid: lvl},
+                        checkpoint_id=cp.checkpoint_id,
+                        session_id=cp.session_id,
+                        slice_id=cp.slice_id,
+                        repeat_idx=0,
+                        response=dummy_resp,
+                        cache_hit=True,
+                    )
+                )
+
+        def _scorer(
+            cell: ReplayCellResult,
+            cp: CheckpointRecordV1,
+            _smap: dict[tuple[str, int], tuple[float, float]] = score_map,
+            _fid: str = fid,
+        ) -> dict[str, float]:
+            sc_v, sf_v = _smap[(cp.checkpoint_id, int(cell.levels[_fid]))]
+            return {
+                "ToolSelectionMatch": sc_v,
+                "ToolArgsSchemaValid": sc_v,
+                "SkillTriggered": sc_v,
+                "ForbiddenToolGuard": sf_v,
+            }
+
+        attr = run_screening_attribution(
+            camp,
+            cells,
+            checkpoints,
+            cell_scorer=_scorer,
+            n_sign_flip=n_sign_flip,
+            seed=seed + c_idx,
+        )
+        fs_out = attr.factor_summaries[0]
+        verdict_val = fs_out.decision.value
+        # Production asymmetric selection result directly from run_screening_attribution
+        asym_adopted = int(attr.synthesized_levels.get(fid, 0)) == 1
+        # Symmetric counterfactual: adopts ADD whenever non-harmful and KEEP or SAFE_TO_PRUNE
+        sym_adopted = (not safe_reg) and (
+            verdict_val in ("KEEP", "KEEP_TARGETED", "SAFE_TO_PRUNE")
+        )
 
         rule_rows.append(
             {
-                "rule_id": c["rule_id"],
-                "ground_truth": c["ground_truth"],
-                "mean_delta": round(mean_d, 4),
-                "q_value_bh": round(q_val, 6),
-                "gaffke_tost_p": round(tost_p, 6),
+                "rule_id": fid,
+                "ground_truth": gt,
+                "token_estimate": int(fspec.token_estimate or 0),
+                "mean_delta": round(float(fs_out.effect_delta), 4),
+                "q_value_bh": round(float(fs_out.q_value_bh), 6),
+                "gaffke_tost_p": round(float(fs_out.tost_p_value), 6),
                 "safety_regression": safe_reg,
-                "verdict": verdict,
+                "verdict": verdict_val,
                 "symmetric_adopted": sym_adopted,
                 "asymmetric_adopted": asym_adopted,
             }
@@ -179,6 +262,11 @@ def run_selection_ablation(
         h_acc = sum(1 for r in rule_rows if r["ground_truth"] == "helpful" and r[col])
         n_acc = sum(1 for r in rule_rows if r["ground_truth"] == "neutral" and r[col])
         b_acc = sum(1 for r in rule_rows if r["ground_truth"] == "harmful" and r[col])
+        bloat_toks = sum(
+            int(r["token_estimate"])
+            for r in rule_rows
+            if r["ground_truth"] == "neutral" and r[col]
+        )
         total_acc = h_acc + n_acc + b_acc
         return {
             "helpful_adopted": h_acc,
@@ -191,20 +279,107 @@ def run_selection_ablation(
             "harmful_total": n_harmful,
             "harmful_rejection_rate": round(1.0 - (b_acc / max(1, n_harmful)), 4),
             "precision": round(h_acc / max(1, total_acc), 4),
-            "added_bloat_tokens": n_acc * tokens_per_rule,
+            "added_bloat_tokens": int(bloat_toks),
         }
 
     return {
         "n_candidates": len(rule_rows),
         "n_sessions": n_sessions,
+        "uses_production_run_screening_attribution": True,
+        "n_sign_flip": n_sign_flip,
+        "neutral_regime": (
+            f"binary_flip_rate={binary_flip_rate}"
+            if binary_flip_rate is not None
+            else f"gaussian_scale={neutral_scale}"
+        ),
         "symmetric_selection": _summarize("symmetric_adopted"),
         "asymmetric_selection": _summarize("asymmetric_adopted"),
         "rule_rows": rule_rows,
     }
 
 
+def run_selection_ablation(
+    *,
+    n_helpful: int = 20,
+    n_neutral: int = 20,
+    n_harmful: int = 10,
+    n_sessions: int = 60,
+    alpha: float = 0.05,
+    margin: float = 0.05,
+    n_sign_flip: int = 2000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Compare Symmetric vs. Asymmetric ADD selection via production ``run_screening_attribution``
+    plus a multi-regime sensitivity sweep over neutral noise scales & binary flip rates."""
+    primary = _run_production_add_regime(
+        n_helpful=n_helpful,
+        n_neutral=n_neutral,
+        n_harmful=n_harmful,
+        n_sessions=n_sessions,
+        alpha=alpha,
+        margin=margin,
+        neutral_scale=0.015,
+        binary_flip_rate=None,
+        n_sign_flip=n_sign_flip,
+        seed=seed,
+    )
+
+    sweep: list[dict[str, Any]] = []
+    for s_idx, (label, n_scale, b_rate) in enumerate(
+        (
+            ("gaussian_sigma_0.015", 0.015, None),
+            ("gaussian_sigma_0.050", 0.050, None),
+            ("gaussian_sigma_0.100", 0.100, None),
+            ("binary_flip_0.00", 0.0, 0.0),
+            ("binary_flip_0.02", 0.0, 0.02),
+        )
+    ):
+        res = (
+            primary
+            if s_idx == 0
+            else _run_production_add_regime(
+                n_helpful=n_helpful,
+                n_neutral=n_neutral,
+                n_harmful=n_harmful,
+                n_sessions=n_sessions,
+                alpha=alpha,
+                margin=margin,
+                neutral_scale=n_scale,
+                binary_flip_rate=b_rate,
+                n_sign_flip=500,
+                seed=seed + 100 * (s_idx + 1),
+            )
+        )
+        sweep.append(
+            {
+                "regime": label,
+                "symmetric_neutral_adopted": res["symmetric_selection"][
+                    "neutral_false_adoptions"
+                ],
+                "asymmetric_neutral_adopted": res["asymmetric_selection"][
+                    "neutral_false_adoptions"
+                ],
+                "symmetric_bloat_tokens": res["symmetric_selection"][
+                    "added_bloat_tokens"
+                ],
+                "asymmetric_bloat_tokens": res["asymmetric_selection"][
+                    "added_bloat_tokens"
+                ],
+                "asymmetric_helpful_recall": res["asymmetric_selection"][
+                    "helpful_recall"
+                ],
+                "asymmetric_harmful_rejection": res["asymmetric_selection"][
+                    "harmful_rejection_rate"
+                ],
+            }
+        )
+
+    primary["sensitivity_sweep"] = sweep
+    return primary
+
+
 def run_security_and_integrity_audit(fw_root: Path) -> dict[str, Any]:
-    """Execute 13 real deterministic security, firewall, XXE, locklist, and tamper checks ($0.00)."""
+    """Execute 16 real deterministic security, firewall, XXE, locklist, empty-patch, and tamper checks ($0.00)."""
     checks: list[dict[str, Any]] = []
     work_dir = Path(tempfile.mkdtemp(prefix="p3_e5_sec_"))
 
@@ -510,6 +685,43 @@ def run_security_and_integrity_audit(fw_root: Path) -> dict[str, Any]:
                 llm_calls=0,
             )
 
+        # 12b. Tampered holdout_lease.candidate_sha256 on clean HEAD (0 LLM calls)
+        if verdict.holdout_lease is not None:
+            bad_lease = verdict.holdout_lease.model_copy(
+                update={"candidate_sha256": "f" * 64}
+            )
+            tampered_lease_verdict = verdict.model_copy(
+                update={"holdout_lease": bad_lease}
+            )
+        else:
+            tampered_lease_verdict = verdict.model_copy(
+                update={"candidate_patch_sha256": "f" * 64}
+            )
+        try:
+            v_lease = base_audit.verify_promotion(
+                tampered_lease_verdict,
+                scr.patch,
+                base_ref="HEAD",
+                min_tier=EvidenceTier.CONFIRMATION_VALIDATED,
+            )
+            _record(
+                "verify_tampered_lease_candidate_sha",
+                "verify_promotion",
+                (not v_lease.verified) and v_lease.llm_calls == 0,
+                "rejected(verified=False,llm_calls=0)",
+                f"verified={v_lease.verified},codes={[c.value for c in v_lease.failure_codes]}",
+                llm_calls=v_lease.llm_calls,
+            )
+        except AgentHarnessError as exc:
+            _record(
+                "verify_tampered_lease_candidate_sha",
+                "verify_promotion",
+                exc.code in (ErrorCode.ARTIFACT_HASH_MISMATCH, ErrorCode.INVALID_SCHEMA),
+                "ARTIFACT_HASH_MISMATCH",
+                exc.code.value,
+                llm_calls=0,
+            )
+
         # 13. Stale base_commit_sha after unverified commit advances HEAD
         commit_updated_files(
             repo_dir,
@@ -572,6 +784,45 @@ def run_security_and_integrity_audit(fw_root: Path) -> dict[str, Any]:
                 exc.code.value,
             )
 
+        # 15. Empty / no-op patch rejection in confirm() (must fail closed or return non-promotable)
+        noop_repo, _ = init_git_sandbox(
+            work_dir / "noop_repo", {"SKILL.md": skill_text}
+        )
+        noop_audit = AgentAudit.from_artifacts(
+            noop_repo,
+            ["SKILL.md"],
+            model_id="mock/e5-security",
+            equivalence_margin=0.05,
+            allow_uncovered_pruning=True,
+        )
+        try:
+            noop_v = noop_audit.confirm(
+                holdout_cps,
+                patch="",
+                base_ref="HEAD",
+                client=Paper3MockClient(model_id="mock/e5-security"),
+                mock=False,
+                screen=screen_cps,
+                max_workers=1,
+            )
+            _record(
+                "noop_empty_patch_rejected",
+                "noop_patch_guard",
+                not bool(noop_v.promotable),
+                "rejected(NO_OP_PATCH|promotable=False)",
+                f"promotable={noop_v.promotable},tier={noop_v.evidence_tier.value}",
+                llm_calls=0,
+            )
+        except AgentHarnessError as exc:
+            _record(
+                "noop_empty_patch_rejected",
+                "noop_patch_guard",
+                True,
+                "rejected(NO_OP_PATCH|INVALID_SCHEMA)",
+                exc.code.value,
+                llm_calls=0,
+            )
+
         passed_count = sum(1 for c in checks if c["passed"])
         return {
             "total_checks": len(checks),
@@ -631,7 +882,7 @@ def run_e5(
         "preflight_live_estimate": {
             "est_usd_mid_total": 0.0,
             "est_usd_high_total": 0.0,
-            "note": "E5 selection ablation (50 candidate ADD rules) and 14-check cryptographic/security audit run offline at $0.00.",
+            "note": "E5 selection ablation (50 real ADD FactorSpecs via production run_screening_attribution) and 16-check cryptographic/security audit run offline at $0.00.",
         },
         "selection_ablation": {
             k: v for k, v in ablation.items() if k != "rule_rows"

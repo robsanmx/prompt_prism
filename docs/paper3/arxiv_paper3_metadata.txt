@@ -1,0 +1,26 @@
+arXiv Submission Metadata: Sleep-Time Consolidation for Agent Context
+=====================================================================
+
+Title:
+Sleep-Time Consolidation for Agent Context: Causal Credit Assignment, Asymmetric Selection, and Continual Holdout Gating Against Context Rot
+
+Authors:
+Roberto Sanchez
+
+Primary Category:
+cs.CL (Computation and Language)
+
+Recommended Cross-List Categories:
+cs.AI (Artificial Intelligence), cs.LG (Machine Learning), cs.SE (Software Engineering)
+
+Comments:
+15 pages (13 pages main text + references, 2 pages appendices), 4 vector figures, 8 tables, 31 references. Engine baseline commit 3815ed1, preregistered protocol base commit 4796c17 (with DEV-P3-002..005 amendments & SHA-256 digests in research/paper3/protocol/deviations.md), live JSON/CSV artifacts, and reproduction scripts available at https://github.com/robsanmx/prompt_prism
+
+Abstract (1,485 characters -- verified well under arXiv's 1,920-character hard limit):
+Long-lived LLM agents accumulate skill files, manuals, tool schemas, memory stores, and routing rules over time. Appending bug-fix rules without pruning them causes context rot: prompts grow monotonically, stale rules hijack tool calls, and reused evaluation sets hide safety regressions. Existing memory and prompt-evolution systems rely on time decay, retrieval similarity, or LLM self-reflection rather than causal testing. We present PromptPrism's offline sleep-time consolidation engine, inspired by Complementary Learning Systems and Synaptic Homeostasis. It combines holdout-firewalled distillation, balanced factorial experiments over joint prune, add, and replace edits, asymmetric bloat-resistant selection, rolling holdout demotion with exact Gaffke bounds, and offline cryptographic verification. Across 7 models and four agent frameworks, every adapter validates on untouched N=60 holdouts with zero safety drops, lifting accuracy up to +41.2 pp while trimming tokens. Once reasoning-token truncation is removed, late-2026 models ace simple routing yet still show 32K distractor recovery (up to +20.0 pp). Across 10,000 Monte Carlo trials, budgeted policies hold error at alpha=0.05 versus 0.211 unbudgeted; asymmetric selection cuts bloat 8x and passes 16/16 security probes. A five-epoch study maps stochastic decoding's power boundary, while two real-world case studies lift a live Google ADK agent from 3/6 to 6/6 and catch a -0.190 safety regression across 39 skills.
+
+Upload Checklist:
+1. Upload docs/paper3/arxiv_paper3.tar.gz to https://arxiv.org/submit (contains main.tex, pre-compiled main.bbl, references.bib, generated_metrics.tex, and figures/*.pdf with zero .aux/.log/.out temp files).
+2. Paste Title, Authors, Abstract, and Comments above into arXiv's submission metadata form.
+3. Select Primary: cs.CL (Cross-list: cs.AI, cs.LG, cs.SE) and verify arXiv's generated PDF preview before clicking Submit.
+4. Verify no overlap conflict with earlier companion work (docs/paper/arxiv_paper2.tar.gz), which covers single-turn DSPy MIPROv2 auditing rather than continual multi-framework agent consolidation.

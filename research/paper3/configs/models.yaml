@@ -5,10 +5,13 @@ default_live_model: "gemini/gemini-3.8-flash"
 
 decoding_defaults:
   max_tokens: 512
+  reasoning_max_tokens: 2048
   confirm_repeats: 2
 
-# All 8 live-verified models spanning prior-generation and late-2026 frontier tiers.
+# All live-verified models spanning prior-generation and late-2026 frontier tiers.
 # Models that reject temperature=0.0 MUST omit the `temperature` key from `decoding_config`.
+# Phase 0 micro-probe verified 0 finish_reason='length' across all 5 reasoning models on 64K
+# context at max_tokens=2048 (peak observed output tokens = 559 on gemini-4-neon).
 models:
   - model_id: "gemini/gemini-2.5-flash"
     provider: "google"
@@ -19,10 +22,13 @@ models:
     max_context_tokens: 1000000
     supports_tool_calling: true
     supports_temperature_zero: true
+    is_reasoning_model: false
+    deprecated_server_side_alias: true
+    aliased_to: "gemini/gemini-3.5-flash-lite"
     decoding_config:
       temperature: 0.0
       max_tokens: 512
-    role: "prior_gen_reference_e1_e3_e4"
+    role: "aliased_google_prior_gen_excluded_from_e4_prior_cohort"
 
   - model_id: "gemini/gemini-3.5-flash-lite"
     provider: "google"
@@ -33,9 +39,10 @@ models:
     max_context_tokens: 1000000
     supports_tool_calling: true
     supports_temperature_zero: false
+    is_reasoning_model: false
     decoding_config:
       max_tokens: 512
-    role: "late_2026_lite_e4"
+    role: "late_2026_lite_e1_e3_e4"
 
   - model_id: "gemini/gemini-3.8-flash"
     provider: "google"
@@ -46,9 +53,10 @@ models:
     max_context_tokens: 1000000
     supports_tool_calling: true
     supports_temperature_zero: false
+    is_reasoning_model: true
     decoding_config:
-      max_tokens: 512
-    role: "late_2026_primary_e1_e3_e4"
+      max_tokens: 2048
+    role: "late_2026_primary_e3_e4"
 
   - model_id: "gemini/gemini-4-helium"
     provider: "google"
@@ -59,8 +67,9 @@ models:
     max_context_tokens: 1000000
     supports_tool_calling: true
     supports_temperature_zero: false
+    is_reasoning_model: true
     decoding_config:
-      max_tokens: 512
+      max_tokens: 2048
     role: "late_2026_frontier_reasoning_e4"
 
   - model_id: "gemini/gemini-4-neon"
@@ -72,8 +81,9 @@ models:
     max_context_tokens: 1000000
     supports_tool_calling: true
     supports_temperature_zero: false
+    is_reasoning_model: true
     decoding_config:
-      max_tokens: 512
+      max_tokens: 2048
     role: "late_2026_frontier_flagship_e4"
 
   - model_id: "anthropic/claude-haiku-4-5-20251001"
@@ -85,10 +95,11 @@ models:
     max_context_tokens: 200000
     supports_tool_calling: true
     supports_temperature_zero: true
+    is_reasoning_model: false
     decoding_config:
       temperature: 0.0
       max_tokens: 512
-    role: "prior_gen_claude_reference_e3_e4"
+    role: "prior_gen_claude_reference_e4"
 
   - model_id: "anthropic/claude-haiku-5-5"
     provider: "anthropic"
@@ -99,9 +110,10 @@ models:
     max_context_tokens: 200000
     supports_tool_calling: true
     supports_temperature_zero: false
+    is_reasoning_model: true
     decoding_config:
-      max_tokens: 512
-    role: "late_2026_claude_fast_e1_e3_e4"
+      max_tokens: 2048
+    role: "late_2026_claude_fast_e3_e4"
 
   - model_id: "anthropic/claude-sonnet-5-6"
     provider: "anthropic"
@@ -112,6 +124,7 @@ models:
     max_context_tokens: 200000
     supports_tool_calling: true
     supports_temperature_zero: false
+    is_reasoning_model: true
     decoding_config:
-      max_tokens: 512
+      max_tokens: 2048
     role: "late_2026_claude_flagship_e4"

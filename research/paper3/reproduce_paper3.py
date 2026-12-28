@@ -201,6 +201,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     total_actual_usd = round(sum(r["actual_spend_usd"] for r in summary_rows), 6)
     total_preflight_usd = round(sum(r["preflight_live_usd_est"] for r in summary_rows), 4)
 
+    try:
+        rel_out = str(out_dir.resolve().relative_to(REPO_ROOT.resolve()))
+    except ValueError:
+        rel_out = str(out_dir)
+
     master_payload = {
         "schema_version": "1.0.0",
         "study_id": cfg["study_id"],
@@ -211,7 +216,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "total_preflight_live_usd_est": total_preflight_usd,
         "within_global_live_cap": total_preflight_usd <= float(args.max_spend_usd),
         "total_elapsed_s": total_elapsed,
-        "results_dir": str(out_dir.relative_to(REPO_ROOT)),
+        "results_dir": rel_out,
         "summary_rows": summary_rows,
     }
     write_json(out_dir / "paper3_summary.json", master_payload)
@@ -220,7 +225,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("\n" + "=" * 96)
     print(
         f"PromptPrism Paper 3 Benchmark Suite Summary | mode={args.mode} | "
-        f"out={out_dir.relative_to(REPO_ROOT)}"
+        f"out={rel_out}"
     )
     print("=" * 96)
     print(f"{'Exp':<5} {'Time(s)':<8} {'Actual($)':<10} {'LiveEst($)':<11} Headline")

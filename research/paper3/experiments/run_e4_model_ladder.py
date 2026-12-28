@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -44,17 +45,22 @@ from prompt_prism.analysis._bounded_bounds import (  # noqa: E402
     gaffke_p_upper,
     gaffke_ucb,
 )
+from prompt_prism.analysis.contrasts import _benjamini_hochberg  # noqa: E402
 from research.paper3.data.generate_benchmarks import (  # noqa: E402
     generate_all_benchmarks,
 )
 from research.paper3.experiments._common import (  # noqa: E402
     DEFAULT_EXPERIMENTS_CONFIG,
     Paper3MockClient,
+    assert_zero_truncation,
     build_live_client,
     get_model_decoding_config,
     get_model_spec,
+    inspect_sqlite_cache,
     load_experiments_config,
+    paired_bootstrap_ci,
     resolve_model_pricing,
+    verify_model_version_aliasing,
     write_csv,
     write_json,
 )
@@ -100,8 +106,8 @@ def _estimate_ladder_live_usd(
     total_budgeted_uncached = 0.0
     total_full_uncached = 0.0
 
-    # 2 arms (incumbent vs cleaned) per prompt; concise max_tokens=64 tool-call completion
-    avg_out_toks = 64
+    # 2 arms (incumbent vs cleaned) per prompt; realized thinking+tool-call output ~100 tok (max_tokens=512)
+    avg_out_toks = 128
     l1_in_toks = 450
 
     for model_id in models:
@@ -155,9 +161,11 @@ def _evaluate_arm_pair(
     cache_path: Path,
     spend_tracker: SpendTracker | None,
     max_workers: int,
+    seed: int = 42,
 ) -> dict[str, Any]:
     spec = get_model_spec(model_id)
-    dec_cfg = get_model_decoding_config(model_id, max_tokens=64)
+    dec_cfg = get_model_decoding_config(model_id)
+    eff_max_tokens = int(dec_cfg.get("max_tokens", 512))
     pricing = resolve_model_pricing(model_id)
     camp = CampaignSpecV1(
         campaign_id=f"e4_{model_id.replace('/', '_')}_{slice_label}",
@@ -177,8 +185,9 @@ def _evaluate_arm_pair(
         if mode == "mock"
         else build_live_client(model_id, dec_cfg)
     )
+    run_start_ts = datetime.now(timezone.utc).isoformat()
 
-    def _run_one(arm_name: str, files: dict[str, str]) -> tuple[dict[str, float], float]:
+    def _run_one(arm_name: str, files: dict[str, str]) -> tuple[dict[str, float], float, list[str], int]:
         arm = ReplayArm(arm_id=arm_name, levels={})
         res = run_replay_matrix(
             camp,
@@ -198,13 +207,45 @@ def _evaluate_arm_pair(
         )
         cp_by_id = {c.checkpoint_id: c for c in checkpoints}
         by_sid: dict[str, float] = {}
+        returned_versions: list[str] = []
+        trunc_cnt = 0
         for cell in res.cells:
             sc, _, _, _ = score_cell(cell, cp_by_id[cell.checkpoint_id], camp.scoring)
             by_sid[cell.session_id] = sc
-        return by_sid, res.actual_cost_usd
+            rv = getattr(cell, "returned_model_version", None)
+            if rv:
+                returned_versions.append(str(rv))
+            meta = getattr(cell, "metadata", None) or {}
+            if isinstance(meta, dict) and meta.get("finish_reason") == "length":
+                trunc_cnt += 1
+        return by_sid, res.actual_cost_usd, returned_versions, trunc_cnt
 
-    inc_scores, inc_cost = _run_one("incumbent_conflict", inc_files)
-    cln_scores, cln_cost = _run_one("promptprism_cleaned", cln_files)
+    inc_scores, inc_cost, inc_rvs, inc_trunc = _run_one("incumbent_conflict", inc_files)
+    cln_scores, cln_cost, cln_rvs, cln_trunc = _run_one("promptprism_cleaned", cln_files)
+
+    cache_trunc = 0
+    returned_ver: str | None = None
+    aliased = False
+    if mode == "live":
+        cstats = assert_zero_truncation(
+            cache_path, since_ts=run_start_ts, label=f"E4:{model_id}:{slice_label}"
+        )
+        cache_trunc = int(cstats.get("truncation_count", 0))
+        alias_info = verify_model_version_aliasing(
+            cache_path, model_id, since_ts=run_start_ts, allow_alias=False
+        )
+        returned_ver = alias_info.get("returned_model_version")
+        aliased = bool(alias_info.get("aliased", False))
+    else:
+        returned_ver = (inc_rvs + cln_rvs)[0] if (inc_rvs or cln_rvs) else f"mock/{model_id}"
+
+    if not returned_ver and (inc_rvs or cln_rvs):
+        returned_ver = (inc_rvs + cln_rvs)[0]
+    total_trunc = max(inc_trunc + cln_trunc, cache_trunc)
+    if mode == "live" and total_trunc > 0:
+        raise AssertionError(
+            f"[E4:{model_id}:{slice_label}] Observed {total_trunc} truncated cells at max_tokens={eff_max_tokens}!"
+        )
 
     sids = sorted(set(inc_scores) & set(cln_scores))
     inc_arr = np.array([inc_scores[s] for s in sids], dtype=float)
@@ -216,9 +257,14 @@ def _evaluate_arm_pair(
     ni_lcb = float(-gaffke_ucb(neg_diffs, alpha=alpha, upper=1.0, lower=-1.0))
     # Also compute exact Gaffke superiority p-value for H0: E[-(cln - inc)] >= 0.0
     sup_p = float(gaffke_p_upper(neg_diffs, 0.0, upper=1.0))
+    boot_lo, boot_hi = paired_bootstrap_ci(diffs, n_boot=5000, alpha=alpha, seed=seed)
 
     return {
         "model_id": model_id,
+        "returned_model_version": returned_ver,
+        "model_aliased": aliased,
+        "max_tokens": eff_max_tokens,
+        "truncation_count": int(total_trunc),
         "provider": str(spec.get("provider", "")),
         "generation": str(spec.get("generation", "")),
         "tier": str(spec.get("tier", "")),
@@ -229,6 +275,8 @@ def _evaluate_arm_pair(
         "incumbent_mean_score": round(float(np.mean(inc_arr)), 4),
         "cleaned_mean_score": round(float(np.mean(cln_arr)), 4),
         "mean_delta": round(float(np.mean(diffs)), 4),
+        "bootstrap_ci95_low": boot_lo,
+        "bootstrap_ci95_high": boot_hi,
         "gaffke_ni_lcb_95": round(ni_lcb, 4),
         "gaffke_ni_p": round(ni_p, 6),
         "gaffke_ni_passed": bool(ni_p < alpha),
@@ -288,8 +336,9 @@ def run_e4(
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     spend_tracker = SpendTracker(budget_usd=budget_cap)
 
+    seed = int(g["seed"])
     rows: list[dict[str, Any]] = []
-    for model_id in models:
+    for m_idx, model_id in enumerate(models):
         l1_cps = (
             l1_all
             if mode == "mock"
@@ -307,10 +356,11 @@ def run_e4(
                 cache_path=cache_path,
                 spend_tracker=spend_tracker,
                 max_workers=max_workers,
+                seed=seed + m_idx * 10,
             )
         )
         live_l2_lim = int(e4_cfg["live_l2_sample_per_length"].get(model_id, 10))
-        for ctx_len in ctx_lengths:
+        for c_idx, ctx_len in enumerate(ctx_lengths, 1):
             l2_cps = l2_by_len[ctx_len] if mode == "mock" else l2_by_len[ctx_len][:live_l2_lim]
             rows.append(
                 _evaluate_arm_pair(
@@ -324,8 +374,25 @@ def run_e4(
                     cache_path=cache_path,
                     spend_tracker=spend_tracker,
                     max_workers=max_workers,
+                    seed=seed + m_idx * 10 + c_idx,
                 )
             )
+
+    # Cross-cell Benjamini-Hochberg FDR adjustment across all E4 rows (SAP-compliant)
+    if rows:
+        ni_q = _benjamini_hochberg([float(r["gaffke_ni_p"]) for r in rows])
+        sup_q = _benjamini_hochberg([float(r["gaffke_superiority_p"]) for r in rows])
+        for row, qn, qs in zip(rows, ni_q, sup_q):
+            row["gaffke_ni_q_bh"] = round(float(qn), 6)
+            row["gaffke_superiority_q_bh"] = round(float(qs), 6)
+
+    def _session_weighted_mean(subset: Sequence[dict[str, Any]], key: str) -> float:
+        tot_n = sum(int(r["n_sessions"]) for r in subset)
+        if tot_n <= 0:
+            return 0.0
+        return round(
+            sum(float(r[key]) * int(r["n_sessions"]) for r in subset) / float(tot_n), 4
+        )
 
     total_actual = round(sum(r["actual_spend_usd"] for r in rows), 6)
     gen_summary: dict[str, dict[str, Any]] = {}
@@ -337,6 +404,7 @@ def run_e4(
             "l1_mean_delta": round(float(np.mean([r["mean_delta"] for r in g_l1])), 4)
             if g_l1
             else 0.0,
+            "l1_session_weighted_delta": _session_weighted_mean(g_l1, "mean_delta"),
             "l2_64k_mean_incumbent": round(
                 float(np.mean([r["incumbent_mean_score"] for r in g_64])), 4
             )
@@ -352,6 +420,13 @@ def run_e4(
             )
             if g_64
             else 0.0,
+            "l2_64k_session_weighted_incumbent": _session_weighted_mean(
+                g_64, "incumbent_mean_score"
+            ),
+            "l2_64k_session_weighted_cleaned": _session_weighted_mean(
+                g_64, "cleaned_mean_score"
+            ),
+            "l2_64k_session_weighted_delta": _session_weighted_mean(g_64, "mean_delta"),
         }
 
     payload: dict[str, Any] = {
@@ -360,7 +435,7 @@ def run_e4(
         "mode": mode,
         "models_evaluated": models,
         "per_model_decoding_configs": {
-            m: get_model_decoding_config(m, max_tokens=64) for m in models
+            m: get_model_decoding_config(m) for m in models
         },
         "context_lengths_tokens": ctx_lengths,
         "generational_persistence_h3b": gen_summary,

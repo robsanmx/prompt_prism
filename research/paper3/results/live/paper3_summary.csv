@@ -1,0 +1,3 @@
+experiment,mode,elapsed_s,actual_spend_usd,preflight_live_usd_est,headline
+E4,live,194.92,3.822856,3.5211,"8 models (prior vs late-2026) x (L1+8K/32K/64K); 64K gain prior=+0.000, late2026=+0.292"
+E1,live,4470.34,16.483244,12.8031,"B3 score=0.190 ret=0.590 tok=337 (1/5 promoted) vs B1 tok=596, B2 ret=0.626"

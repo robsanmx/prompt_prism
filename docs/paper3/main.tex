@@ -1,0 +1,500 @@
+\ifdefined\XeTeXrevision\else\ifdefined\pdfoutput\pdfoutput=1\fi\fi
+\documentclass[11pt,a4paper]{article}
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T1]{fontenc}
+  \usepackage[utf8]{inputenc}
+  \usepackage{lmodern}
+\else
+  \usepackage{lmodern}
+\fi
+\usepackage[margin=0.78in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{microtype}
+\usepackage{url}
+\usepackage{hyperref}
+\usepackage{natbib}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{placeins}
+
+\input{generated_metrics.tex}
+
+\hypersetup{
+  colorlinks=true,
+  breaklinks=true,
+  linkcolor=blue!65!black,
+  citecolor=green!40!black,
+  urlcolor=blue!75!black
+}
+\def\UrlBreaks{\do\/\do-\do\_\do\.}
+\renewcommand{\topfraction}{0.95}
+\renewcommand{\bottomfraction}{0.95}
+\renewcommand{\textfraction}{0.05}
+\renewcommand{\floatpagefraction}{0.85}
+\setlength{\bibsep}{0pt plus 0.2pt}
+\newcommand{\method}{PromptPrism}
+
+\title{\textbf{Sleep-Time Consolidation for Agent Context:}\\
+\large Causal Credit Assignment, Asymmetric Selection, and Continual Holdout Gating Against Context Rot}
+\author{\textbf{Roberto Sanchez}\\PromptPrism Research Group\\\texttt{trev21mx@gmail.com}}
+\date{December 25, 2026}
+
+\begin{document}
+\setlength{\emergencystretch}{2.5em}
+\maketitle
+
+\begin{abstract}
+Long-lived LLM agents accumulate skill files, manuals, tool schemas, memory stores, and routing rules over time. Appending bug-fix rules without pruning them causes \emph{context rot}: prompts grow monotonically, stale rules hijack tool calls, and reused evaluation sets hide safety regressions. Existing memory and prompt-evolution systems rely on time decay, retrieval similarity, or LLM self-reflection rather than causal testing. We present \method{}'s offline \emph{sleep-time consolidation} engine, inspired by Complementary Learning Systems and Synaptic Homeostasis. It combines holdout-firewalled distillation, balanced factorial experiments over joint prune, add, and replace edits, asymmetric bloat-resistant selection, rolling holdout demotion with exact Gaffke bounds, and offline cryptographic verification. Across \PThreeEFourNumModels{} models and four agent frameworks, every adapter validates on untouched $N=\PThreeEThreeHoldoutN$ holdouts with zero safety drops, lifting accuracy up to $\PThreeEThreeAgentforceDeltaPP\text{ pp}$ while trimming tokens. Once reasoning-token truncation is removed, late-2026 models ace simple routing yet still show 32K distractor recovery (up to $\PThreeEFourHaikuFiveFiveThirtyTwoKDeltaPP\text{ pp}$). Across \PThreeETwoTrials{} Monte Carlo trials, budgeted policies hold error at $\alpha=0.05$ versus $\PThreeETwoUnbudSixtyFwer$ unbudgeted; asymmetric selection cuts bloat $\PThreeEFiveBloatReductionFactor\times$ and passes $\PThreeEFiveSecPassed/\PThreeEFiveSecTotal$ security probes. A five-epoch study maps stochastic decoding's power boundary, while two real-world case studies lift a live Google ADK agent from \PThreePilotAdkLiveBefore{} to \PThreePilotAdkLiveAfter{} and catch a $\PThreePilotSkillsDesignDelta$ safety regression across \PThreePilotSkillsTotal{} skills.
+\end{abstract}
+
+\section{Introduction}
+Deployed LLM agents rarely stay clean for long. Over weeks in production, engineers and automated reflection loops patch skill workflows (\texttt{SKILL.md}), instruction manuals (\texttt{AGENTS.md}), MCP tool schemas, memory stores, and enterprise routing rules. Each edit fixes one real incident. Together, they produce \textbf{context rot} \citep{hong2025contextrot,anthropic2025context}: prompts grow without bound, stale shortcuts hijack tool calls, and long histories dilute attention \citep{liu2024lost,hsieh2024ruler,modarressi2025nolima}.
+
+Does simply upgrading to a newer frontier model fix this? And do recent hippocampus-inspired memory frameworks \citep{gutierrez2024hipporag,gutierrez2025hipporag2,rasmussen2025zep,xu2025amem,lin2025sleeptime} already manage context maintenance? In practice, neither solves the problem. First, newer models still fail on cluttered contexts. Once we remove output-token truncation artifacts, our late-2026 model ladder (Section~\ref{sec:model_ladder}) and multi-framework benchmarks (Section~\ref{sec:frameworks}) still suffer 32K distractor degradation and conflicting-rule hijacks. Second, modern agent memory systems improve episodic storage and retrieval, yet they still gate what enters or leaves context with heuristics: time-decay curves \citep{zhong2023memorybank}, embedding similarity \citep{chhikara2025mem0}, or LLM self-reflection \citep{agrawal2025gepa}. None measure the causal effect of individual clauses, resist neutral token bloat, or control finite-sample error across continual updates.
+
+\subsection{Why We Call It Sleep-Time Consolidation}
+We draw a focused engineering analogy to two ideas from systems neuroscience: \textbf{Complementary Learning Systems (CLS)} \citep{mcclelland1995complementary,kumaran2016cls} and the \textbf{Synaptic Homeostasis Hypothesis (SHY)} \citep{tononi2014shy}. We are not building an artificial hippocampus. Table~\ref{tab:neuro_mapping} lays out where the analogy holds and where it breaks.
+
+\begin{table}[!ht]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\caption{Engineering analogy and boundaries between mammalian memory consolidation and LLM agent context maintenance. \method{} acts as the offline consolidation critic and pruning gate, not a replacement for working memory or episodic retrieval.}
+\label{tab:neuro_mapping}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.9cm}>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Biological Subsystem} & \textbf{Core Function} & \textbf{Closest LLM Agent Analog} & \textbf{Where the Analogy Breaks} \\
+\midrule
+Prefrontal Working Memory & Volatile, capacity-limited active workspace & \textbf{Context window} (live prompt tokens / KV cache) & Attention softmax dilution and U-shaped positional bias \citep{liu2024lost}, not metabolic decay. \\
+Hippocampal Indexing \citep{teyler1986indexing,yassa2011pattern} & Fast single-trial episodic pointers \& pattern separation & \textbf{Episodic trace store \& progressive disclosure} (RAG, graph index, \texttt{.agent-traces/}) & Static prompt pruning refines shared rules, not single-trial episodic pointers. \\
+Synaptic Homeostasis (SHY) \citep{tononi2014shy,richards2017persistence} & Offline selective downscaling to restore SNR \& prevent overfitting & \textbf{Context-rot pruning \& asymmetric consolidation} (\method{} DoE + Gaffke gate) & Explicit statistical testing on discrete text patches rather than homeostatic synaptic scaling. \\
+Neocortical Schemas \citep{mcclelland1995complementary,buzsaki2015swr} & Slow statistical abstraction consolidated via offline replay & \textbf{Frozen model weights + version-controlled skill/instruction files} & Symbolic files are byte-editable via git patches; weights remain frozen at runtime. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+As \citet{richards2017persistence} and \citet{hardt2013decay} argue, active forgetting works like regularization against overfitting to one-off events. In agent engineering, pasting incident workarounds permanently into \texttt{AGENTS.md} is literal overfitting to past failures. \method{} fills the missing piece: an offline consolidation gate that replays wake-time traces, tests each proposed deletion, addition, or rewrite causally, and ships only verified patches.
+
+\subsection{Contributions}
+Building on our earlier single-turn prompt auditing and coverage-aware TOST pruning \citep{sanchez2026auditing}, we extend \method{} to continual multi-framework agent governance with five contributions:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item \textbf{Unified causal consolidation} (Section~\ref{sec:architecture}): supports joint prune, add, and replace edits under one consistent polarity with a holdout-firewalled distiller. Our SHY-inspired \textbf{Asymmetric Selection Rule} cuts proven dead weight while demanding verified causal gain for new text.
+    \item \textbf{Rolling demotion and exact continual gating} (Section~\ref{sec:rolling_demotion}): pairs fresh unseen holdouts with retired-holdout replay demotion to prevent forgetting, backed by exact Gaffke (2005) / Gil-Pelaez (1951) non-inferiority bounds and explicit alpha spending.
+    \item \textbf{Zero-SDK adapters and offline verification} (Section~\ref{sec:adapters}): supports Coding agents, Google ADK, LangGraph/LangMem, and Salesforce Agentforce using standard wire formats and byte-exact patching, with offline verification at $\PThreeEThreeVerifyLlmCalls$ LLM calls.
+    \item \textbf{Preregistered five-study evaluation across \PThreeEFourNumModels{} models} (Sections~\ref{sec:protocol}--\ref{sec:results}): tests framework portability, late-2026 model-ladder rot boundaries, finite-sample error control, asymmetric bloat resistance with $\PThreeEFiveSecTotal$ security probes, and a five-epoch continual drift benchmark.
+    \item \textbf{Two real-world case studies} (Section~\ref{sec:case_studies}): lifts a live Google ADK agent from \PThreePilotAdkLiveBefore{} to \PThreePilotAdkLiveAfter{} for $\$\PThreePilotAdkSpendUSD$, and audits \PThreePilotSkillsTotal{} live Antigravity skills, catching a silent $\PThreePilotSkillsDesignDelta$ safety regression.
+\end{enumerate}
+
+\section{Related Work}
+\paragraph{Context Rot and Long-Context Degradation.}
+Transformer accuracy drops well before advertised context limits because of positional bias and distractor interference. \emph{Lost in the Middle} \citep{liu2024lost} mapped U-shaped retrieval curves, \emph{RULER} \citep{hsieh2024ruler} showed effective context lags nominal windows, and \emph{NoLiMa} \citep{modarressi2025nolima} uncovered steep drops past 16K--32K tokens once lexical overlap disappears. Chroma's \emph{Context Rot} study \citep{hong2025contextrot} measured 20\%--50\% drops across 18 frontier models with just 1--4 distractors, and \citet{anthropic2025context} framed agent context as a finite attention budget eroded by tool sprawl. Our model-ladder study (Section~\ref{sec:model_ladder}) extends these measurements to six late-2026 models under conflicting procedural rules.
+
+\paragraph{Hippocampus-Inspired Memory, Sleep-Time Compute, and Prompt Evolution.}
+Many recent agent memory systems borrow from hippocampal indexing and temporal graphs. \emph{HippoRAG} \citep{gutierrez2024hipporag} and \emph{HippoRAG~2} \citep{gutierrez2025hipporag2} pair knowledge graphs with Personalized PageRank; \emph{Zep/Graphiti} \citep{rasmussen2025zep} tracks bi-temporal edges to invalidate stale facts; \emph{A-MEM} \citep{xu2025amem} links Zettelkasten notes; \emph{MemoryBank} \citep{zhong2023memorybank} applies Ebbinghaus decay; and \emph{Mem0} \citep{chhikara2025mem0} blends vector and graph extraction. For offline and continuous memory, Letta's \emph{Sleep-time Compute} \citep{lin2025sleeptime} reorganizes context blocks during idle periods, while \emph{Titans} \citep{behrouz2025titans} and \emph{Nested Learning/Hope} \citep{behrouz2025nested} build test-time neural memory into model weights. In prompt optimization, \emph{GEPA} \citep{agrawal2025gepa} evolves instructions via trajectory reflection and Pareto selection. None of these systems, however, run orthogonal causal attribution over individual clauses, block neutral token bloat asymmetrically, or enforce exact finite-sample holdout bounds across epochs. \method{} complements them by serving as the offline commit gate that decides which distilled rules belong in production.
+
+\paragraph{Statistical Prompt Auditing and Non-Asymptotic Inference.}
+\citet{miller2024adding} introduced paired item-clustered standard errors for LLM evaluation. Our earlier work \citep{sanchez2026auditing} combined fractional-factorial designs \citep{plackett1946design,box2005statistics}, Benjamini--Hochberg FDR control \citep{benjamini1995controlling}, and coverage-aware TOST equivalence \citep{schuirmann1987comparison} to audit single-turn prompts and compiled DSPy (\texttt{MIPROv2}) programs. It exposed generated rules that add tokens without causal gain while guarding rare safety instructions. Here, optimizers like \texttt{MIPROv2} and \emph{GEPA} \citep{agrawal2025gepa} plug in naturally as upstream proposers feeding candidate additions and rewrites alongside existing prune factors. We also replace asymptotic holdout tests with exact finite-sample bounded-mean bounds via \citet{gaffke2005three} and 1D \citet{gilpelaez1951note} quadrature, scaling auditing from one-shot pruning to continual multi-framework consolidation.
+
+\section{Sleep-Time Consolidation Architecture}
+\label{sec:architecture}
+Figure~\ref{fig:architecture} shows \method{}'s offline consolidation loop, implemented in \texttt{prompt\_\allowbreak prism.agent}. Live agents simply log wake-time traces to disk or an observability store. Consolidation runs offline in CI or batch mode, and live serving never changes until a candidate patch clears cryptographic verification.
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/fig_p3_architecture.pdf}
+\caption{End-to-end \method{} sleep-time consolidation loop. The epoch manager splits wake-time traces into a rolling-demotion screening set $S_t$ and a fresh holdout $H_t$. A firewalled distiller proposes bounded prune, add, and replace edits from $S_t$ alone; orthogonal screening and asymmetric selection isolate real gains; exact Gaffke non-inferiority gates promotion on $H_t$; and offline verification checks the resulting patch with zero LLM calls.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Unified Joint Operations and Consistent Polarity}
+Real context maintenance is never pure deletion. Engineers need to cut stale rules, add missing fixes, and rewrite ambiguous instructions in one experiment. Each candidate factor $j \in \{1,\dots,k\}$ keeps a fixed polarity $x_j \in \{0, 1\}$, where $0$ means absent and $1$ means present, paired with an incumbent baseline $x_j^{\mathrm{inc}}$:
+\begin{itemize}[leftmargin=*,nosep]
+    \item \textbf{Prune} ($x_j^{\mathrm{inc}} = 1$): toggles $1 \to 0$ by replacing a unique verbatim span with empty text (or a fallback string).
+    \item \textbf{Add} ($x_j^{\mathrm{inc}} = 0$): toggles $0 \to 1$ via a zero-width insertion right before or after a unique anchor span, leaving the anchor untouched.
+    \item \textbf{Replace} ($x_j^{\mathrm{inc}} = 0$): toggles $0 \to 1$ by swapping a unique existing span for revised text.
+\end{itemize}
+
+Because polarity never flips across edit types, every factor has the exact same statistical meaning. For each session $s \in S_t$, we compute the mean deterministic quality across arms with $x_j = b$, written $\bar{Y}(x_j{=}b, s) = |\mathcal{A}_{j=b}|^{-1}\sum_{a \in \mathcal{A}_{j=b}} Y(a, s)$. By default, $Y \in [0, 1]$ combines tool selection ($0.5$), tool-argument schema validity ($0.3$), and skill triggering ($0.2$), paired with a hard safety indicator $S \in \{0,1\}$ blocking forbidden tools.\footnote{Default policy sets a $0.6$ quality floor and requires $1.0$ pass rate on the forbidden-tool guard.} Every session-clustered contrast $c_{sj} = \bar{Y}(x_j{=}1, s) - \bar{Y}(x_j{=}0, s) \in [-1,1]$ and mean effect $\hat{\tau}_j = |S_t|^{-1}\sum_{s \in S_t} c_{sj}$ therefore reads cleanly: $\hat{\tau}_j > 0$ always means the clause helps.
+
+Patch splicing runs in a single byte-exact pass per file. It aborts cleanly if a target span is missing, ambiguous, overlapping, or touches a locked immutable safety span. Canonical campaign hashing omits default consolidation fields, so older single-turn digests stay bit-identical while every new edit is cryptographically bound.
+
+\subsection{Holdout-Firewalled Upstream Distillation}
+Where do candidate additions and rewrites come from? An upstream distiller (\texttt{distill.py}) inspects failures in the screening set $S_t$ and proposes bounded prune, add, or replace edits. To prevent adaptive leakage, its public entrypoints enforce a hard \textbf{holdout firewall}. Any call passing a holdout path, holdout filename, overlapping session ID, or matching holdout hash aborts immediately with a split-leakage error. Every proposal also obeys per-factor and campaign token caps and passes dry-run splicing, locklist, and XML safety checks before replay. Most importantly, distilled edits are treated as untrusted hypotheses: they never skip factorial screening or holdout gating.
+
+\subsection{Paired Causal Attribution and Asymmetric Selection}
+We screen candidate edits on $S_t$ using balanced orthogonal designs capped at 16 arms: full factorial for $k \le 4$, and Resolution-IV fractional factorial or Plackett--Burman designs for $k \ge 5$. All contrasts are clustered by session to preserve independence. For each factor $j$, \method{} runs a paired $t$-test ($p_{t,j}$) alongside a Rademacher sign-flip randomization test ($p_{\mathrm{flip},j}$; $R = 2{,}000$ permutations by default, $R = 5{,}000$ in live benchmarks) to guard against discrete small-$N$ skew. We apply \citet{benjamini1995controlling} FDR control across all $k$ factors to get $q_j^{\mathrm{BH}}$ and $q_j^{\mathrm{flip}}$, repeating the adjustment on coverage-targeted slices that meet the minimum-item floor ($q_{t,j}^{\mathrm{BH}}, q_{t,j}^{\mathrm{flip}}$). In parallel, we test equivalence against margin $m$ via two-sided bounded Gaffke TOST, $p_{\mathrm{TOST},j} = \max\bigl(p_{\mathrm{upper}}(\mathbf{c}_j; m, 1),\, p_{\mathrm{upper}}(-\mathbf{c}_j; m, 1)\bigr)$. Calling a factor significant requires $\max(q_j^{\mathrm{BH}}, q_j^{\mathrm{flip}}) < \alpha$ for $N < 100$ (or $q_j^{\mathrm{BH}} < \alpha$ for $N \ge 100$), with the same threshold on targeted slices ($n_{t,j} < 100$). Each factor lands in one of seven verdicts $v_j$:
+\begin{itemize}[leftmargin=*,nosep]
+    \item \texttt{KEEP}: globally helpful ($\hat{\tau}_j > 0$, significant) without targeted reversal or fragility, or safety-critical on a prune factor.
+    \item \texttt{REMOVE\_HARMFUL}: globally harmful ($\hat{\tau}_j < 0$, significant) without targeted stabilization, harmful on its targeted slice alone, or safety-regressing on an add/replace edit.
+    \item \texttt{KEEP\_TARGETED}: neutral globally, yet significantly helpful on its targeted slice ($\hat{\tau}_{t,j} > 0$) without fragility.
+    \item \texttt{SAFE\_TO\_PRUNE}: neither globally nor targeted significant, and TOST-equivalent ($p_{\mathrm{TOST},j} < \alpha$, plus targeted non-inferiority $p_{\mathrm{NI},t,j} < \alpha$ when coverage is active).
+    \item \texttt{UNTESTED}: zero active sessions ($n_{\mathrm{eff},j}=0$), zero targeted sessions under active coverage, or an uncovered equivalence call blocked by default.
+    \item \texttt{CONFLICT\_REVIEW}: opposing global and targeted signs, global harm without targeted coverage, or a stability conflict.
+    \item \texttt{INCONCLUSIVE}: too few targeted sessions ($0 < n_{t,j} < n_{\min,t}$), or neither significant nor equivalent.
+\end{itemize}
+
+How should those verdicts drive edits? Taking a cue from SHY downscaling, our selection rule is deliberately \textbf{asymmetric}. Cutting dead weight is encouraged once non-inferiority is proven (with coverage satisfied), whereas adding or rewriting text requires statistically significant gain:
+{\small
+\begin{equation}
+\hat{x}_j^{\mathrm{asym}} =
+\begin{cases}
+0 & \text{if } \mathrm{op}_j{=}\texttt{PRUNE},\ v_j \in \{\texttt{REMOVE\_HARMFUL}, \texttt{SAFE\_TO\_PRUNE}\},\ \text{cov.\ \& safety OK}, \\
+1 & \text{if } \mathrm{op}_j \in \{\texttt{ADD}, \texttt{REPLACE}\},\ v_j \in \{\texttt{KEEP}, \texttt{KEEP\_TARGETED}\},\ \text{safety OK}, \\
+x_j^{\mathrm{inc}} & \text{otherwise (fail-closed on \texttt{UNTESTED}/\texttt{INCONCLUSIVE}/\texttt{CONFLICT\_REVIEW}/safety).}
+\end{cases}
+\label{eq:asymmetric_rule}
+\end{equation}}
+
+Any safety drop ($\bar{S}_{\mathrm{cand}} < \bar{S}_{\mathrm{inc}} - 10^{-12}$) triggers an immediate hard veto. Note that this $10^{-12}$ check allows zero tolerance for random sampling flips, which makes it conservative on stochastic models (Section~\ref{sec:limitations}). Why does asymmetry matter? A naive symmetric rule adopts neutral additions that look harmless, causing $\Theta(\lambda_0 T)$ bloat as neutral proposals arrive at rate $\lambda_0$. Equation~\eqref{eq:asymmetric_rule} limits false additions to the FDR tail $\alpha_{\mathrm{FP}}$, cutting drift to $\Theta(\alpha_{\mathrm{FP}}\lambda_0 T)$ (an $8\times$ reduction in Section~\ref{sec:ablation}).
+
+Before spending a holdout test, a 1-arm \textbf{synthesized vertex gate} replays the combined patch $\hat{\mathbf{x}}$ against the incumbent on $S_t$ ($\alpha_{\mathrm{vtx}} = 0.10$, tolerance $m$). It compares the observed session gain $\hat{\Delta}_{\mathrm{vtx}}$ ($\mathrm{SE}_{\mathrm{vtx}}$) against the additive prediction $\hat{\Delta}_{\mathrm{exp}} = \sum_j (\hat{x}_j - x_j^{\mathrm{inc}})\hat{\tau}_j$ ($\mathrm{SE}_{\mathrm{exp}} = \sqrt{\sum_{j:\hat{x}_j \neq x_j^{\mathrm{inc}}} \mathrm{SE}_j^2}$). For the interaction discrepancy $\hat{\Delta}_{\mathrm{vtx}} - \hat{\Delta}_{\mathrm{exp}}$, the gate computes $\mathrm{SE}_{\mathrm{disc}}$ from the paired per-session discrepancies $d_s$, falling back to $\sqrt{\mathrm{SE}_{\mathrm{vtx}}^2 + \mathrm{SE}_{\mathrm{exp}}^2}$ when per-session expectations are unavailable. It blocks promotion on absolute collapse ($\hat{\Delta}_{\mathrm{vtx}} < -m$, $p_{\mathrm{abs}} < \alpha_{\mathrm{vtx}}$), interaction collapse ($\hat{\Delta}_{\mathrm{vtx}} < 0$, $\hat{\Delta}_{\mathrm{vtx}} - \hat{\Delta}_{\mathrm{exp}} < -m$, $p_{\mathrm{disc}} < \alpha_{\mathrm{vtx}}$), or any checkpoint safety drop \citep{sanchez2026auditing}.
+
+\subsection{Rolling Demotion and Exact Finite-Sample Continual Gating}
+\label{sec:rolling_demotion}
+Running consolidation over epochs $t = 1,\dots,T$ creates two competing traps. Reusing the same holdout invites adaptive overfitting, while screening only on the latest traffic invites catastrophic forgetting. Our epoch manager (\texttt{epochs.py}) solves both with \textbf{Rolling Demotion}:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item \textbf{Fresh holdout isolation.} New epoch-$t$ sessions $U_t$ are deduplicated against all historical sessions $\mathcal{H}_{<t}$ and split into disjoint $(S_t^{\mathrm{new}}, H_t)$. Hard runtime checks enforce $S_t \cap H_t = \emptyset$ and $H_t \cap \mathcal{H}_{<t} = \emptyset$.
+    \item \textbf{Retired-holdout replay demotion.} Once epoch $t-1$ finishes, its retired holdout $H_{t-1}$ joins the cumulative retired bank $B_t = B_{t-1} \cup H_{t-1}$ (newest-first, $B_1 = \emptyset$). Epoch $t$ screens on $S_t = S_t^{\mathrm{new}} \cup \mathrm{Replay}(B_t, \mathrm{cap})$ (capped at 30/epoch in Study~5; uncapped 60/epoch in Study~3). Earlier behavior stays protected without ever re-testing an old holdout $H_\tau$ ($\tau < t$) for confirmation.
+    \item \textbf{Exact Gaffke non-inferiority.} On $H_t$ ($N$ sessions; default two confirmation repeats), let $C_s = \bar{Y}_{\mathrm{inc},s} - \bar{Y}_{\mathrm{cand},s} \le b = 1.0$ be the negated paired loss. To test $H_0: \mathbb{E}[C] \ge m$ against $H_a: \mathbb{E}[C] < m$, we compute the exact finite-sample Dirichlet tail $p_{\mathrm{upper}}(\mathbf{C}; m, b) = \mathbb{P}(\sum_{s=1}^N W_s C_s + W_{N+1} b \ge m)$ of \citet{gaffke2005three}. We evaluate it via exact Beta reduction ($K=2$) or 1D \citet{gilpelaez1951note} quadrature ($K \ge 3$; Appendix~\ref{app:gaffke}). With zero observed regressions, $p_{\mathrm{upper}}(\mathbf{0}; m, 1) = (1-m)^N \le \alpha$ gives the exact zero-flip sample floor:
+    \begin{equation}
+    N_{\min}(\alpha, m) = \left\lceil \frac{\log(\alpha)}{\log(1 - m)} \right\rceil
+    \label{eq:nmin}
+    \end{equation}
+    (or $\lfloor \log(\alpha)/\log(1-m) \rfloor + 1$ for strict inequality on exact ratios). At $\alpha = 0.05$ and $m = 0.05$, $N_{\min} = 59$, which sets our $N = 60$ holdout size.
+    \item \textbf{Alpha-spending fallbacks.} The default policy, \texttt{FRESH\_ONLY}, allows one test per holdout partition and blocks reuse. When traffic is scarce, opt-in \texttt{BONFERRONI} ($\alpha_r = \alpha / B$) or \texttt{GEOMETRIC} ($\alpha_r = \alpha / 2^{r+1}$, $r \in \{0, \dots, B-1\}$) bounds non-adaptive FWER across $B$ reuse slots at $\le \alpha$. For $B=5$, geometric spending starts at $\alpha_0 = \alpha/2$ and totals $\sum_{r=0}^4 \alpha_r = 0.0484$, tracked atomically in the epoch ledger.
+\end{enumerate}
+
+\smallskip\noindent Four lightweight safeguards wrap this core loop without inflating agent context.\footnote{These include: (i)~a four-tier evidence ladder (\texttt{CONTRACT\_\allowbreak VERIFIED}, \texttt{SMOKE\_\allowbreak NO\_\allowbreak REGRESSION} at $N \ge 15$, \texttt{CONFIRMATION\_\allowbreak VALIDATED} requiring $p_{\mathrm{upper}} < \alpha$ at $N \ge 15$ when superiority beats the zero-flip floor, and \texttt{STABILITY\_\allowbreak CERTIFIED}). They also include (ii)~incumbent flakiness triage reporting $\rho_{\mathrm{empirical}}$ without dropping items, (iii)~a $\le 4{,}096$-byte round summary, and (iv)~a file-locked lease store.}
+
+\subsection{Zero-SDK Multi-Framework Adapters and Offline Verification}
+\label{sec:adapters}
+Bundling fast-moving vendor SDKs into a core auditing package is a maintenance nightmare. Instead, \method{} reads standard wire formats through stdlib adapters for four ecosystems:
+\begin{itemize}[leftmargin=*,nosep]
+    \item \textbf{Coding Agents:} splices \texttt{SKILL.md}, \texttt{AGENTS.md}, and MCP \texttt{tools.json} from \texttt{.agent-traces/} and JSONL transcripts.
+    \item \textbf{Google ADK:} ingests OpenTelemetry GenAI spans and ADK session/evalset JSON, slices ADK memory stores, and auto-locks \texttt{transfer\_to\_agent} routing declarations.
+    \item \textbf{LangGraph / LangMem:} imports OTel and LangSmith run-tree JSONL, maps thread IDs to sessions (preventing cross-turn leakage) and nodes to slices, and gates semantic store writes.
+    \item \textbf{Salesforce Agentforce:} imports Data Cloud STDM JSONL/CSV traces, slices \texttt{GenAiPlugin} XML instructions, descriptions, and scopes with XXE/DTD/NUL rejection and byte-exact character splicing (avoiding noisy DOM diffs), and exports Agentforce Testing Center suites.
+\end{itemize}
+
+Every promoted edit produces a signed verdict bundle and unified git patch. Our offline CLI (\texttt{prism agent verify-promotion}) re-verifies the entire chain at \textbf{zero LLM calls}: campaign hash, base commit, before/after bundle hashes, patch digest, holdout lease binding, clean \texttt{git apply --check}, adapter schema validity, and immutable-lock integrity.
+
+\section{Experimental Protocol and Measurement Corrections}
+\label{sec:protocol}
+Before making a single live API call, we froze our claims, four continual comparators (\textbf{Static Incumbent}, \textbf{Naive Append}, \textbf{Ungated Prune}, and \textbf{\method{} Consolidate}), sample sizes, formulas, and SHA-256 dataset manifests in a public preregistration (links and commits in Section~\ref{sec:conclusion}).
+
+\paragraph{Deterministic Endpoints.}
+To avoid LLM-judge bias, every primary metric across Studies~1--5 is deterministic and bounded in $[0, 1]$: tool selection match, argument schema validity, forbidden-tool safety guard, skill triggering, and ReDoS-safe rubric checks. Automated checks verify zero session overlap between every screening and holdout split.
+
+\paragraph{Generational Model Matrix and Decoding Constraints.}
+We test \PThreeEFourNumModels{} verified models: \PThreeEFourNumPrior{} prior-generation model (\texttt{claude-haiku-4-5}) and \PThreeEFourNumLate{} late-2026 models across two providers. The late-2026 cohort spans four Gemini models (\texttt{gemini-3.5-flash-lite}, \texttt{gemini-3.8-flash}, \texttt{gemini-4-helium}, \texttt{gemini-4-neon}) and two Claude models (\texttt{claude-haiku-5-5}, \texttt{claude-sonnet-5-6}). Every API call hashes its decoding parameters into a local SQLite cache key. One practical constraint shaped our analysis: all \PThreeEFourNumLate{} late-2026 endpoints reject \texttt{temperature=0.0}, so we omit \texttt{temperature} and accept provider-default stochastic sampling.\footnote{Our replay runner preserves omitted \texttt{temperature} whenever unset, while default campaign specs keep \texttt{temperature=0.0} and \texttt{max\_tokens=1024} for digest compatibility.} Only \texttt{claude-haiku-4-5} pins \texttt{temperature=0.0}.
+
+\paragraph{What We Caught and Fixed Before Final Runs.}
+Early live passes under our initial $\$15$ cap looked far too dramatic, and an audit of the SQLite caches told us why. First, setting \texttt{max\_tokens=64} or \texttt{512} starved thinking-enabled late-2026 models of internal reasoning tokens, causing empty tool calls and $20/20$ false failures in Study~2 (plus $67.5\%$ truncation in Study~5 and $95.7\%$--$100\%$ truncation in Study~1 ADK/Coding). A $\$0.62$ 64K-context probe showed $0/5$ truncations at \texttt{max\_tokens=2048} (peak $559$ tokens), so we raised all five reasoning models to \texttt{2048} tokens (\texttt{512} for non-reasoning endpoints). Second, live response telemetry caught Google's API silently aliasing \texttt{gemini-2.5-flash} to late-2026 \texttt{gemini-3.5-flash-lite}; we dropped the duplicate from Study~2's prior-generation cohort and relabeled Study~1 Agentforce accurately. Third, we rebuilt Study~5 so all four arms share identical upstream stale drift, identical firewalled distillation proposals, exact $60/60$ shared holdouts, and no-op short-circuiting on \texttt{gemini-3.5-flash-lite}. Fourth, we upgraded offline Studies~3 and~4 to use real rolling-demotion replay, production screening attribution, and all $\PThreeEFiveSecTotal$ security probes. All five protocol amendments (\texttt{DEV-P3-001}--\texttt{005}) and full spend accounting are logged in Appendix~\ref{app:spend} and \nolinkurl{research/paper3/protocol/deviations.md}. Valid Tier-1 five-study live JSON spend totals $\$\PThreeTotalLiveSpendUSD$ ($\$\PThreeEThreeSpendUSD$ Study~1, $\$\PThreeEFourSpendUSD$ Study~2, and $\$\PThreeEOneSpendUSD$ Study~5); discarded pre-remediation runs ($\$31.33$) sit outside the dataset.
+
+\section{Empirical Results}
+\label{sec:results}
+
+\subsection{Four-Framework Portability Study}
+\label{sec:frameworks}
+We ran the full zero-SDK pipeline across all \PThreeEThreeNumFrameworks{} agent frameworks with flakiness triage active on $N=\PThreeEThreeScreenN$ screening and $N=\PThreeEThreeHoldoutN$ untouched holdout sessions each (\PThreeEThreeTotalSessions{} unique sessions total), spanning three models and two providers (Table~\ref{tab:frameworks}, Figure~\ref{fig:frameworks_ablation}a).
+
+\begin{table}[!ht]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{2.8pt}
+\caption{Four-Framework Portability Study live results ($N=\PThreeEThreeScreenN$ screen / $N=\PThreeEThreeHoldoutN$ holdout each, $2^4 = 16$ Full Factorial arms, Gaffke $m=0.05$, $\alpha=0.05$, \texttt{max\_tokens=2048} for reasoning / \texttt{512} for \texttt{gemini-3.5-flash-lite}). All $\PThreeEThreeNumFrameworks/\PThreeEThreeNumFrameworks$ frameworks earn \texttt{CONFIRMATION\_VALIDATED} (cross-framework BH $q_{\mathrm{BH}} < 0.05$) with \PThreeEThreeSafetyReg{} safety drops, \PThreeEThreeSafetyReg{} locklist violations, $0$ aliasing, and $\PThreeEThreeVerifyLlmCalls$ verification LLM calls.}
+\label{tab:frameworks}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llllrrrrrr@{}}
+\toprule
+\textbf{Framework} & \textbf{Surface / Trace} & \textbf{Model} & \textbf{Pruned / Locks} & \textbf{Holdout $\Delta$} & \textbf{Gaffke $p$ ($q_{\mathrm{BH}}$)} & \textbf{Tok $\Delta$} & \textbf{Triage $\rho$} & \textbf{Verify LLM} & \textbf{Spend} \\
+\midrule
+Salesforce Agentforce & \texttt{agentforce\_xml} / STDM & \texttt{gemini-3.5-flash-lite} & 3/4 / 4 locks & \textbf{\PThreeEThreeAgentforceDeltaPP\ pp} & \textbf{\PThreeEThreeAgentforceP} ($<0.0001$) & \PThreeEThreeAgentforceTokDelta & $0.800$ & \PThreeEThreeVerifyLlmCalls & \$\PThreeEThreeAgentforceSpend \\
+Google ADK & \texttt{adk\_memory\_json} / Session & \texttt{claude-haiku-5-5} & 3/4 / 2 locks & \textbf{\PThreeEThreeAdkDeltaPP\ pp} & \textbf{\PThreeEThreeAdkP} ($0.0020$) & \PThreeEThreeAdkTokDelta & $0.883$ & \PThreeEThreeVerifyLlmCalls & \$\PThreeEThreeAdkSpend \\
+LangGraph / LangMem & \texttt{langmem\_store\_json} / LangSmith & \texttt{gemini-3.5-flash-lite} & 2/4 / 3 locks & \textbf{\PThreeEThreeLanggraphDeltaPP\ pp} & \textbf{\PThreeEThreeLanggraphP} ($0.0064$) & \PThreeEThreeLanggraphTokDelta & $0.939$ & \PThreeEThreeVerifyLlmCalls & \$\PThreeEThreeLanggraphSpend \\
+Coding Agent & \texttt{skill\_md} / JSONL & \texttt{gemini-3.8-flash} & 1/4 / 2 locks & \PThreeEThreeCodingDeltaPP\ pp & \textbf{\PThreeEThreeCodingP} ($0.0461$) & \textbf{\PThreeEThreeCodingTokDelta} & $0.600$ & \PThreeEThreeVerifyLlmCalls & \$\PThreeEThreeCodingSpend \\
+\midrule
+\textbf{Aggregate (4/4 Validated)} & \textbf{Zero SDK dependencies} & \textbf{3 models, 2 providers} & \textbf{9/16 / 11 locks} & \textbf{All non-inferior} & \textbf{4/4 $<0.05$} & \textbf{$-\PThreeEThreeTotalTokSaved$} & \textbf{0 drops} & \textbf{\PThreeEThreeVerifyLlmCalls} & \textbf{\$\PThreeEThreeSpendUSD} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+All $\PThreeEThreeNumFrameworks/\PThreeEThreeNumFrameworks$ suites validated on untouched holdouts (every cross-framework BH $q_{\mathrm{BH}} < 0.05$) with \PThreeEThreeSafetyReg{} safety regressions, \PThreeEThreeSafetyReg{} locklist violations, clean git patch application, and $\PThreeEThreeVerifyLlmCalls$ verification LLM calls for $\$\PThreeEThreeSpendUSD$ live spend (full billing breakdown in Appendix~\ref{app:spend}).
+
+The gains track how severely conflicting rules poisoned each surface. In Salesforce Agentforce, removing three stale XML clauses lifted holdout accuracy by \PThreeEThreeAgentforceDeltaPP\text{ pp} ($\PThreeEThreeAgentforceDelta$, $p \PThreeEThreeAgentforceP$) and cut $\PThreeEThreeAgentforceTokDelta$ tokens while preserving greeting guidance and all four compliance locks. In Google ADK on \texttt{claude-haiku-5-5} ($0/1{,}380$ truncations), pruning three harmful memory entries raised accuracy by \PThreeEThreeAdkDeltaPP\text{ pp} ($p = \PThreeEThreeAdkPExact$, $q_{\mathrm{BH}} = 0.0020$) and saved $\PThreeEThreeAdkTokDelta$ tokens without touching agent-transfer locks. LangGraph/LangMem cut two store keys (one neutral, one harmful) for a \PThreeEThreeLanggraphDeltaPP\text{ pp} lift ($p = \PThreeEThreeLanggraphP$, $\PThreeEThreeLanggraphTokDelta$ tokens) while holding two inconclusive keys untouched. Finally, the Coding Agent suite on \texttt{gemini-3.8-flash} (only $5/1{,}380$, or $0.36\%$, tool-call truncations plus 31 prose essays) removed one harmful auto-export clause to save $\PThreeEThreeCodingTokDelta$ tokens at exact accuracy parity (\PThreeEThreeCodingDeltaPP\text{ pp}, $p = \PThreeEThreeCodingP$), keeping the schema-inspection workflow intact.
+
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/fig_p3_frameworks_and_ablation.pdf}
+\caption{Four-Framework Portability Study and Asymmetric Selection Ablation. \textbf{(a)}~All $\PThreeEThreeNumFrameworks/\PThreeEThreeNumFrameworks$ adapters validate at $N=\PThreeEThreeHoldoutN$ with \PThreeEThreeSafetyReg{} safety drops and $\PThreeEThreeVerifyLlmCalls$ verification LLM calls, saving $\PThreeEThreeTotalTokSaved$ tokens while lifting accuracy up to $\PThreeEThreeAgentforceDeltaPP\text{ pp}$. \textbf{(b)}~Asymmetric selection cuts neutral bloat $\PThreeEFiveBloatReductionFactor\times$ ($\PThreeEFiveAsymNeutralAdopted/\PThreeEFiveNeutralTotal$ vs.\ $\PThreeEFiveSymNeutralAdopted/\PThreeEFiveNeutralTotal$) while keeping $\PThreeEFiveHelpfulRecallPct\%$ helpful recall and passing $\PThreeEFiveSecPassed/\PThreeEFiveSecTotal$ security probes.}
+\label{fig:frameworks_ablation}
+\end{figure}
+
+\subsection{Cross-Generation Model-Ladder Study}
+\label{sec:model_ladder}
+Do newer frontier models outgrow context rot? We tested all \PThreeEFourNumModels{} verified models across L1 conflict routing ($N=12$/model) and L2 distractor windows at 8K, 32K, and 64K tokens ($N=2$/length for fast/reasoning models, $N=1$ for flagship \texttt{gemini-4-neon} and \texttt{claude-sonnet-5-6}; spend $\$\PThreeEFourSpendUSD$). Every one of the 28 model-by-condition cells completed with zero truncations. Figure~\ref{fig:model_ladder} and Table~\ref{tab:model_ladder} show both per-model cells and unweighted/session-weighted cohort averages.
+
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/fig_p3_model_ladder.pdf}
+\caption{Cross-Generation Model-Ladder Study across \PThreeEFourNumModels{} models (\PThreeEFourNumPrior{} prior-gen vs.\ \PThreeEFourNumLate{} late-2026, $0$ truncations at \texttt{max\_tokens=2048}). \textbf{(a)}~L1 conflict routing ($N=12$/model): with clean output budgets, all \PThreeEFourNumLate{} late-2026 models hold $100.0\%$ ($\PThreeEFourLateLOneDeltaPP\text{ pp}$). \textbf{(b)}~L2 64K execution: the late-2026 cohort stays at $\PThreeEFourLateSixtyFourKCleanPct\%$ ($\PThreeEFourLateSixtyFourKDeltaPP\text{ pp}$ unweighted; $\PThreeEFourLateSixtyFourKWeightedDeltaPP\text{ pp}$ weighted), while prior-gen \texttt{claude-haiku-4-5} plateaus at $\PThreeEFourHaikuFourFiveSixtyFourKPct\%$. Genuine distractor recovery still appears at 32K and 8K (Table~\ref{tab:model_ladder}).}
+\label{fig:model_ladder}
+\end{figure}
+
+\begin{table}[!ht]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\caption{Cross-Generation Model-Ladder Study live results across \PThreeEFourNumModels{} verified models (Incumbent $\to$ Consolidated; all \PThreeEFourNumLate{} late-2026 endpoints omit \texttt{temperature}, \PThreeEFourNumPrior{} prior-gen pins \texttt{temperature=0.0}; \texttt{max\_tokens=2048} reasoning / \texttt{512} non-reasoning; $0$ truncations and $0$ aliasing across all 28 cells). Flagship $N=1$ cells are descriptive; cross-cell BH $q_{\mathrm{BH}} = 0.95$ under small stratified $N$ ($m=0.05$).}
+\label{tab:model_ladder}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lllrrrrr@{}}
+\toprule
+\textbf{Model} & \textbf{Gen / Class} & \textbf{L1 ($N{=}12$) Inc $\to$ Clean ($\Delta$)} & \textbf{L1 Gaffke $p$} & \textbf{L2 8K ($\Delta$)} & \textbf{L2 32K ($\Delta$)} & \textbf{L2 64K Inc $\to$ Clean ($\Delta$)} & \textbf{L2 $N$} \\
+\midrule
+\texttt{claude-haiku-4-5} & Prior / Fast & $100.0\% \to 100.0\%$ ($+0.0\text{ pp}$) & $0.5404$ & \textbf{$+10.0\text{ pp}$} & $+0.0\text{ pp}$ & $\PThreeEFourHaikuFourFiveSixtyFourKPct\% \to \PThreeEFourHaikuFourFiveSixtyFourKPct\%$ ($+0.0\text{ pp}$) & 2 \\
+\midrule
+\texttt{gemini-3.5-flash-lite} & 2026 / Lite & $100.0\% \to 100.0\%$ ($+0.0\text{ pp}$) & $0.5404$ & $+0.0\text{ pp}$ & $+0.0\text{ pp}$ & $100.0\% \to 100.0\%$ ($+0.0\text{ pp}$) & 2 \\
+\texttt{gemini-3.8-flash} & 2026 / Mid & $\PThreeEFourFlashThreeEightLOneIncPct\% \to 100.0\%$ (\PThreeEFourFlashThreeEightLOneDeltaPP\ pp) & \PThreeEFourFlashThreeEightLOneP & $+0.0\text{ pp}$ & \textbf{$+10.0\text{ pp}$} & $100.0\% \to 100.0\%$ (\PThreeEFourFlashThreeEightSixtyFourKDeltaPP\ pp) & 2 \\
+\texttt{gemini-4-helium} & 2026 / Reas. & $\PThreeEFourHeliumLOneIncPct\% \to 100.0\%$ (\PThreeEFourHeliumLOneDeltaPP\ pp) & $0.5404$ & $+0.0\text{ pp}$ & $+0.0\text{ pp}$ & $100.0\% \to 100.0\%$ ($+0.0\text{ pp}$) & 2 \\
+\texttt{gemini-4-neon} & 2026 / Flag. & $\PThreeEFourNeonLOneIncPct\% \to 100.0\%$ (\PThreeEFourNeonLOneDeltaPP\ pp) & \PThreeEFourNeonLOneP & $+0.0\text{ pp}$ & \PThreeEFourNeonThirtyTwoKDeltaPP\ pp & $100.0\% \to 100.0\%$ (\PThreeEFourNeonSixtyFourKDeltaPP\ pp) & 1 \\
+\texttt{claude-haiku-5-5} & 2026 / Fast & $100.0\% \to 100.0\%$ ($+0.0\text{ pp}$) & $0.5404$ & $+0.0\text{ pp}$ & \textbf{\PThreeEFourHaikuFiveFiveThirtyTwoKDeltaPP\ pp} & $\PThreeEFourHaikuFiveFiveSixtyFourKIncPct\% \to 100.0\%$ (\PThreeEFourHaikuFiveFiveSixtyFourKDeltaPP\ pp) & 2 \\
+\texttt{claude-sonnet-5-6} & 2026 / Flag. & $100.0\% \to 100.0\%$ ($+0.0\text{ pp}$) & $0.5404$ & $+0.0\text{ pp}$ & $+0.0\text{ pp}$ & $\PThreeEFourSonnetFiveSixSixtyFourKPct\% \to \PThreeEFourSonnetFiveSixSixtyFourKPct\%$ ($+0.0\text{ pp}$) & 1 \\
+\midrule
+\textbf{Prior-Gen Cohort (1)} & Model Mean & \textbf{\PThreeEFourPriorLOneDeltaPP\ pp} & -- & $+10.0\text{ pp}$ & $+0.0\text{ pp}$ & $\PThreeEFourPriorSixtyFourKIncPct\% \to \PThreeEFourPriorSixtyFourKCleanPct\%$ (\textbf{\PThreeEFourPriorSixtyFourKDeltaPP\ pp}) & 2 \\
+\textbf{Late-2026 Cohort (6)} & Unw.\ / Wtd. & \textbf{\PThreeEFourLateLOneDeltaPP\ pp} & -- & $+0.0\text{ pp}$ & \textbf{$+5.0$ / $+6.0\text{ pp}$} & $\PThreeEFourLateSixtyFourKIncPct\% \to \PThreeEFourLateSixtyFourKCleanPct\%$ (\PThreeEFourLateSixtyFourKDeltaPP\ / \PThreeEFourLateSixtyFourKWeightedDeltaPP\ pp) & 10 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Output-budget sizing turned out to matter more than expected. All $20/20$ late-2026 failures in our initial 512-token run came from internal reasoning tokens hitting the output cap, not from stale-rule hijacks. Raising the cap to 2,048 tokens eliminated truncation across all \PThreeEFourNumModels{} models. Under clean decoding, all \PThreeEFourNumLate{} late-2026 models reach $100.0\%$ on synthetic L1 routing ($\PThreeEFourLateLOneDeltaPP\text{ pp}$) and L2 64K execution ($\PThreeEFourLateSixtyFourKDeltaPP\text{ pp}$ unweighted; $\PThreeEFourLateSixtyFourKWeightedDeltaPP\text{ pp}$ session-weighted).
+
+Context rot still surfaces at 32K, however. Stripping distractors lifts \texttt{claude-haiku-5-5} from $80.0\%$ to $100.0\%$ (\PThreeEFourHaikuFiveFiveThirtyTwoKDeltaPP\text{ pp}; bootstrap $95\%$ CI $[+0.20, +0.20]$, Gaffke $m{=}0$ superiority $p=0.6944$ at $N=2$) and \texttt{gemini-3.8-flash} from $90.0\%$ to $100.0\%$ ($+10.0\text{ pp}$; CI $[0.00, +0.20]$, $p=0.8333$). Together, they raise the late-2026 32K cohort by $+5.0\text{ pp}$ unweighted ($+6.0\text{ pp}$ weighted). Meanwhile, prior-gen \texttt{claude-haiku-4-5} recovers $+10.0\text{ pp}$ at 8K ($80.0\% \to 90.0\%$, CI $[0.00, +0.20]$) and plateaus at $\PThreeEFourHaikuFourFiveSixtyFourKPct\%$ across 32K--64K because it skips the skill-activation call (weight $0.2$). Paired with Study~1's $+4.0\text{ pp}$ to $+41.2\text{ pp}$ lifts on real tool surfaces, the takeaway is clear: newer models shrug off simple synthetic needle-routing, yet remain vulnerable to 32K distraction windows and tangled multi-rule prompts.
+
+\subsection{Continual Holdout Calibration Study}
+\label{sec:calibration}
+What happens if a team keeps re-running promotions against the same holdout set? We ran \PThreeETwoTrials{} exact Gaffke Monte Carlo trajectories across $B=\PThreeETwoEpochs$ epochs at $\alpha=0.05$ and margin $m=0.05$ (offline, $\$\PThreeETwoSpendUSD$). The answer is stark (Table~\ref{tab:calibration_mc}, Figure~\ref{fig:calibration_continual}a).
+
+\begin{table}[!ht]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4.0pt}
+\caption{Continual Holdout Calibration Study: \PThreeETwoTrials-trial exact Gaffke Monte Carlo calibration ($\alpha=0.05$, $m=0.05$, $B=\PThreeETwoEpochs$ slots, independent non-adaptive $\mathrm{Bernoulli}(m)$ null $\mathbb{E}[C]=m$). Here \texttt{fresh\_only} (1 slot) measures per-partition Type-I error, while the 5-slot policies measure shared-holdout FWER. Unbudgeted reuse inflates error $\PThreeETwoUnbudInflationSixty\times$--$\PThreeETwoUnbudInflationOneThirty\times$; every budgeted policy stays within nominal $\alpha=0.05$ (within $0.5\,\mathrm{SE}_{\mathrm{MC}}$).}
+\label{tab:calibration_mc}
+\begin{tabular}{@{}rlrrrrr@{}}
+\toprule
+\textbf{Holdout $N$} & \textbf{Alpha Policy} & \textbf{Slots} & \textbf{$\sum \alpha_r$} & \textbf{Emp.\ Error / FWER} & \textbf{MC SE} & \textbf{Controls $\alpha{=}0.05$?} \\
+\midrule
+60 & \texttt{unbudgeted\_reuse} & 5 & $0.2500$ & \textbf{\PThreeETwoUnbudSixtyFwerExact} & $0.00408$ & \textbf{FAIL} ($\PThreeETwoUnbudInflationSixty\times$) \\
+60 & \texttt{fresh\_only} (1-slot Type-I) & 1 & $0.0500$ & \PThreeETwoFreshSixtyFwerExact & $0.00217$ & \textbf{PASS} \\
+60 & \texttt{bonferroni} ($\alpha/5$) & 5 & $0.0500$ & \PThreeETwoBonfSixtyFwerExact & $0.00000$ & \textbf{PASS} ($N < 90$ floor) \\
+60 & \texttt{geometric} ($\alpha/2^{r+1}$, $r{=}0..4$) & 5 & $0.0484$ & \PThreeETwoGeomSixtyFwerExact & $0.00000$ & \textbf{PASS} ($N < 72$ floor) \\
+\midrule
+130 & \texttt{unbudgeted\_reuse} & 5 & $0.2500$ & \textbf{\PThreeETwoUnbudOneThirtyFwerExact} & $0.00389$ & \textbf{FAIL} ($\PThreeETwoUnbudInflationOneThirty\times$) \\
+130 & \texttt{fresh\_only} (1-slot Type-I) & 1 & $0.0500$ & \PThreeETwoFreshOneThirtyFwerExact & $0.00201$ & \textbf{PASS} \\
+130 & \texttt{bonferroni} ($\alpha/5$) & 5 & $0.0500$ & \PThreeETwoBonfOneThirtyFwerExact & $0.00220$ & \textbf{PASS} (within $0.5\,\mathrm{SE}$) \\
+130 & \texttt{geometric} ($\alpha/2^{r+1}$, $r{=}0..4$) & 5 & $0.0484$ & \PThreeETwoGeomOneThirtyFwerExact & $0.00156$ & \textbf{PASS} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Re-testing five independent boundary-null candidates on a static holdout at unadjusted $\alpha=0.05$ inflates FWER to \PThreeETwoUnbudSixtyFwerExact{} ($\PThreeETwoUnbudInflationSixty\times$) at $N=60$ and \PThreeETwoUnbudOneThirtyFwerExact{} ($\PThreeETwoUnbudInflationOneThirty\times$) at $N=130$. Every budgeted policy keeps error at or below $0.05$ (within $0.5\,\mathrm{SE}_{\mathrm{MC}}$). Why do we make \texttt{FRESH\_ONLY} the default? Under fully adaptive path-dependent reuse, the worst-case $2^{r-1}$ union bound climbs to $0.310$ for Bonferroni and $0.125$ for geometric spending, whereas fresh holdouts hold steady at $0.0495$ and $0.0421$. Equation~\eqref{eq:nmin} also explains a sharp sample-size cliff: at $N=60$, Bonferroni ($\alpha_r=0.01 \implies N_{\min}=90$) and geometric spending ($\alpha_0=0.025 \implies N_{\min}=72$) reject $\PThreeETwoBonfSixtyFwer$ and $\PThreeETwoGeomSixtyFwer$ candidates until $N$ clears their floors, recovering full power at $N=130$.
+
+We also audited five epochs of deterministic rolling-demotion replay over Epoch-1 retention probes. Demotion rolled \PThreeETwoDemotionCumulative{} retired holdout sessions into screening (growing $S_5$ from 60 to \PThreeETwoDemotionMaxScreen{} sessions). That kept $100\%$ Epoch-1 holdout coverage through Epoch~5 with zero split leakage, compared to $0\%$ coverage from Epoch~2 onward without demotion. On the deterministic mock probe, both arms retained identical scores ($\PThreeETwoDemotionRetEpFive$ vs.\ $\PThreeETwoNoDemotionRetEpFive$); real retention divergence emerges under ungated pruning in Study~5.
+
+\subsection{Asymmetric Selection Ablation and Security Audit}
+\label{sec:ablation}
+Next, we ran our production screening engine ($R = 2{,}000$ sign-flips) over \PThreeEFiveNumCandidates{} candidate additions: \PThreeEFiveHelpfulTotal{} helpful, \PThreeEFiveNeutralTotal{} neutral no-ops, and \PThreeEFiveHarmfulTotal{} harmful rules across $N=\PThreeEFiveNumSessions$ sessions (Figure~\ref{fig:frameworks_ablation}b). In the primary low-noise setting ($\sigma = 0.015$), symmetric and asymmetric selection both caught \PThreeEFiveHelpfulRecallPct\% of helpful rules ($20/20$) and blocked \PThreeEFiveHarmfulRejectPct\% of harmful ones ($10/10$).
+
+Where they split is neutral bloat. Symmetric selection adopted $\PThreeEFiveSymNeutralAdopted/\PThreeEFiveNeutralTotal$ ($\PThreeEFiveSymNeutralRatePct\%$) neutral rules, adding $+\PThreeEFiveSymBloatTok$ useless tokens and dragging precision down to $\PThreeEFiveSymPrecisionPct\%$. Asymmetric selection cut false additions $\PThreeEFiveBloatReductionFactor\times$ to just $\PThreeEFiveAsymNeutralAdopted/\PThreeEFiveNeutralTotal$ ($\PThreeEFiveAsymNeutralRatePct\%$, $+\PThreeEFiveAsymBloatTok$ tokens), lifting precision to $\PThreeEFiveAsymPrecisionPct\%$. Across a five-regime noise sweep ($\sigma \in \{0.015, 0.050, 0.100\}$ plus binary flip rates $0.00$ and $0.02$), asymmetric selection kept $100\%$ recall and harmful rejection with zero neutral adoptions in four of five regimes. By contrast, symmetric selection adopted $20/20$ neutral rules ($+695$ tokens) at flip rate $0.00$ and $7/20$ ($+246$ tokens) at flip rate $0.02$.
+
+In parallel, our offline security and tamper-detection suite passed $\PThreeEFiveSecPassed/\PThreeEFiveSecTotal$ ($100\%$) checks at $\PThreeEFiveSecLlmCalls$ LLM calls (Appendix~\ref{app:security}). The suite covers four holdout-firewall leakage probes, three Agentforce XML XXE/billion-laughs/NUL payloads, two locklist tamper tests, five offline promotion-verifier probes (clean, bit-flip patch, tampered verdict hash, tampered lease hash, stale HEAD), one fresh-only reuse-budget guard, and one empty-patch rejection check.
+
+\subsection{Five-Epoch Continual Consolidation Study: Stochastic Power Boundary}
+\label{sec:continual}
+To test continual governance over \PThreeEOneEpochs{} epochs under fair drift, we ran all four arms on \texttt{gemini-3.5-\allowbreak flash-lite} at \texttt{max\_tokens=512} ($0$ truncations, $N=60$ screen / $N=60$ identical fresh holdout per epoch, total spend $\$\PThreeEOneSpendUSD$). Starting at Epoch~2, every arm received identical upstream stale sections, and Naive Append and \method{} Consolidate received identical firewalled distillation proposals (Figure~\ref{fig:calibration_continual}b, Table~\ref{tab:continual}).
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/fig_p3_fwer_and_continual.pdf}
+\caption{Continual Holdout Calibration and Five-Epoch Continual Consolidation. \textbf{(a)}~\PThreeETwoTrials-trial exact Gaffke calibration (bars show $95\%$ MC CIs, $\pm 1.96\,\mathrm{SE}_{\mathrm{MC}}$): unbudgeted reuse reaches \PThreeETwoUnbudSixtyFwer{} ($N=60$) and \PThreeETwoUnbudOneThirtyFwer{} ($N=130$), while fresh-only and budgeted policies ($\PThreeETwoBonfSixtyFwer$/$\PThreeETwoGeomSixtyFwer$ at $N=60$) stay at $\alpha=0.05$. \textbf{(b)}~Five-epoch token growth on \texttt{gemini-3.5-flash-lite}: Naive Append bloats $+\PThreeEOneBOneBloatPct\%$ ($171 \to \PThreeEOneBOneFinalTok$ tokens), while \method{} Consolidate tracks Static Incumbent ($\PThreeEOneBZeroFinalTok$ tokens, $-\PThreeEOneBThreeVsBOneTokRedPct\%$ vs.\ Naive) with $\PThreeEOneBThreeSafetyReg$ safety drops and $\PThreeEOneBThreePromoted/5$ promotions.}
+\label{fig:calibration_continual}
+\end{figure}
+
+\begin{table}[!ht]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\caption{Five-Epoch Continual Consolidation Study on \texttt{gemini/gemini-3.5-flash-lite} (provider-default \texttt{temperature}, \texttt{max\_tokens=512}, $0$ truncations, $0$ aliasing). All four arms receive identical stale-section drift ($t \ge 2$) and share the exact same 60-session holdout per epoch.}
+\label{tab:continual}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+\textbf{Arm} & \textbf{Drift / Policy} & \textbf{Mean Holdout} & \textbf{Ep-5 Holdout} & \textbf{Mean Ep-1 Ret.} & \textbf{Final Tok} & \textbf{Safety Drops} & \textbf{Promoted (0-LLM)} \\
+\midrule
+Static Incumbent & Sym.\ drift ($t \ge 2$, no edits) & \PThreeEOneBZeroMeanScore & $0.738$ & \PThreeEOneBZeroMeanRet & \PThreeEOneBZeroFinalTok & 0 & -- \\
+Naive Append & Sym.\ drift + ungated distill & \PThreeEOneBOneMeanScore & $0.853$ & \PThreeEOneBOneMeanRet & \textbf{\PThreeEOneBOneFinalTok} ($+\PThreeEOneBOneBloatPct\%$) & 0 & -- \\
+Ungated Prune & Sym.\ drift + ungated prune & \PThreeEOneBTwoMeanScore & $0.730$ & \PThreeEOneBTwoMeanRet & \PThreeEOneBTwoFinalTok & 0 & -- \\
+\method{} Consolidate & Sym.\ drift + gated no-op & \PThreeEOneBThreeMeanScore & $0.805$ & \textbf{\PThreeEOneBThreeMeanRet} & \textbf{\PThreeEOneBThreeFinalTok} ($-\PThreeEOneBThreeVsBOneTokRedPct\%$ vs.\ Naive) & \textbf{\PThreeEOneBThreeSafetyReg} & \textbf{\PThreeEOneBThreePromoted/5} (Ep3 $p{=}$\PThreeEOneBThreeEpThreeP) \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Two clear lessons stand out from this run. First, the gate stayed safely conservative under stochastic noise. On \texttt{gemini-3.5-flash-lite} at $N=60$, default sampling variance kept individual distilled additions below strict BH-FDR significance and left stale sections inconclusive. \method{} Consolidate short-circuited as a no-op in all five epochs ($\PThreeEOneBThreePromoted/5$ promoted, Epoch-3 Gaffke $p = \text{\PThreeEOneBThreeEpThreeP}$), spending zero holdout leases and demoting $\PThreeEOneBThreeDemotedPerEpoch$/epoch ($\PThreeEOneBThreeDemotedTotal$ total retired holdouts). It held $\PThreeEOneBThreeSafetyReg$ safety drops and $\PThreeEOneBThreeMeanRet$ Epoch-1 retention, avoiding both Ungated Prune's forgetting drop ($\PThreeEOneBTwoMeanRet$ retention, $\PThreeEOneBTwoMeanScore$ mean score) and Naive Append's $+\PThreeEOneBOneBloatPct\%$ bloat ($\PThreeEOneBThreeFinalTok$ vs.\ $\PThreeEOneBOneFinalTok$ tokens, saving $\PThreeEOneBThreeVsBOneTokSaved$ tokens or $-\PThreeEOneBThreeVsBOneTokRedPct\%$).
+
+Second, that caution carries a real accuracy trade-off. Because Naive Append accepted every distilled rule unconditionally, it scored $+5.3\text{ pp}$ higher on mean holdout accuracy ($\PThreeEOneBOneMeanScore$ vs.\ $\PThreeEOneBThreeMeanScore$; Epoch~5 $0.853$ vs.\ $0.805$) at the price of unchecked $+\PThreeEOneBOneBloatPct\%$ prompt growth. Getting live distilled additions across BH-FDR and Gaffke gates under stochastic decoding needs larger sample sizes ($N \ge 100$--$150$) or more repeats per session (Section~\ref{sec:limitations}).
+
+\subsection{Real-World Case Studies}
+\label{sec:case_studies}
+Synthetic suites are clean, so we also tested \method{} on two messy, real-world agent setups. Complete logs live in our replication repository.
+
+\paragraph{Case Study A: Live Google ADK Multi-Agent Consolidation.}
+We built a live two-agent Google ADK support coordinator (\texttt{InMemoryRunner}; requested \texttt{gemini-2.5-flash}, served as \texttt{gemini-3.5-flash-lite}) whose root instructions held a conflicting legacy billing override alongside locked agent-transfer rules. Running \method{} on $N=\PThreePilotAdkHoldoutN$ screening and $N=\PThreePilotAdkHoldoutN$ holdout sessions cost $\$\PThreePilotAdkSpendUSD$. Screening flagged the legacy billing override as harmful ($\hat{\tau}_j=\PThreePilotAdkScreenDelta$, BH $q=\PThreePilotAdkScreenQ$). Confirmation verified a \PThreePilotAdkQualityDeltaPP\text{ pp} holdout gain ($\PThreePilotAdkQualityDelta$, paired $t$ $95\%$ CI $[\PThreePilotAdkCiLow, \PThreePilotAdkCiHigh]$, Gaffke $p=\PThreePilotAdkGaffkeP$ at $m=0.05$) while cutting $\PThreePilotAdkTokDelta$ tokens with $\PThreePilotAdkSafetyReg$ safety drops and $\PThreePilotAdkVerifyLlmCalls$ verification LLM calls. End-to-end live task pass rate jumped from \PThreePilotAdkLiveBefore{} ($\PThreePilotAdkLiveBeforePct\%$) to \PThreePilotAdkLiveAfter{} ($\PThreePilotAdkLiveAfterPct\%$).
+
+\paragraph{Case Study B: External Workstation Audit (\PThreePilotSkillsTotal{} Antigravity Skills).}
+Our second case study is an external observational audit of \PThreePilotSkillsTotal{} live workstation \texttt{SKILL.md} files (\PThreePilotSkillsActive{} active after removing one duplicate). Across these files, \method{} extracted \PThreePilotSkillsFactors{} mutable factors and \PThreePilotSkillsLocks{} locked spans with zero locklist violations. The workflow logged $1{,}213{,}307$ tokens at an estimated $\$\PThreePilotSkillsSpendBlendUSD$ equal three-tier blend (range $\$\PThreePilotSkillsSpendLowUSD$--$\$\PThreePilotSkillsSpendHighUSD$). Two protocol details differ from Studies~1--5: non-inferiority used a wider margin $m = \PThreePilotSkillsLOneMargin$, and L2 quality used blind A/B rubric grading across two tasks per skill.
+
+Trimming L1 routing frontmatter cut always-on metadata by $-\PThreePilotSkillsLOneTokRedPct\%$ ($\PThreePilotSkillsLOneTokBefore \to \PThreePilotSkillsLOneTokAfter$ tokens) while holding $\PThreePilotSkillsLOneAccPct\%$ ($40/40$) routing accuracy on \texttt{gemini-4-neon} (high thinking; Gaffke $p=\PThreePilotSkillsLOneGaffkeP = 0.90^{40}$). On blind L2 A/B checks across the eight heaviest skills ($16$ tasks; Appendix~\ref{app:case_study_b}), \PThreePilotSkillsLTwoPromoted{} skills passed safely, saving $\PThreePilotSkillsLTwoTokSaved$ tokens ($-\PThreePilotSkillsLTwoRedPct\%$ of that $33{,}328$-token subset, zero safety drops; pooled $N=50$ Gaffke $p=\PThreePilotSkillsPooledGaffkeP$). The gate earned its keep on the other three: it blocked \PThreePilotSkillsLTwoBlocked{} regressing edits, catching a severe safety drop on \texttt{design-taste-frontend} ($\PThreePilotSkillsDesignBefore \to \PThreePilotSkillsDesignAfter$, $\PThreePilotSkillsDesignDelta$, two safety failures) after pruning subtle WebGL, reduced-motion, and anti-copying rules. Across a three-tier ladder (\texttt{gemini-3.5-flash-lite}, \texttt{gemini-4-helium}, and \texttt{gemini-4-neon}; $N=\PThreePilotSkillsLadderNPerTier$ checks/tier), the verified skills hit \PThreePilotSkillsLadderChecks{} ($100\%$) pass rate (per-tier Gaffke $p=\PThreePilotSkillsLadderGaffkeP = 0.90^{32}$ at $m=\PThreePilotSkillsLadderMargin$; $-\PThreePilotSkillsLadderLTwoRedPct\%$ L2 context tokens). That eliminated $\PThreePilotSkillsLadderHijackPP\text{ pp}$ of L1 hijacks on Helium and Neon and lifted \texttt{gemini-3.5-flash-lite} from $\PThreePilotSkillsLadderFlashLiteBeforePct\%$ to $100\%$.
+
+\section{Limitations and Threats to Validity}
+\label{sec:limitations}
+No statistical gate gives you something for nothing, and five practical limits bound what our experiments show.
+
+\paragraph{Statistical power under stochastic decoding.}
+None of the \PThreeEFourNumLate{} late-2026 models accept \texttt{temperature=0.0}, so every run inherits provider-default sampling variance. In Study~5, that noise inflated paired standard errors enough that BH-FDR screening, the Gaffke gate ($m=0.05$), and our zero-tolerance $10^{-12}$ safety veto held back every edit at $N=60$. Confirming subtle gains on stochastic endpoints requires larger holdouts ($N \ge 100$--$150$) or at least three confirmation repeats per session instead of our default of two.
+
+\paragraph{Live validation of additive edits.}
+Our live holdout confirmations in Study~1 and Case Studies~A--B all exercise pruning. Additive selection is validated offline across five noise regimes in Study~4, whereas Study~5 short-circuited all five epochs as no-op patches under $N=60$ sampling noise. Confirming live distilled additions and rewrites at higher sample budgets ($N \ge 100$--$150$) remains open work.
+
+\paragraph{Salesforce Agentforce sandbox fidelity.}
+Local LiteLLM replay tests Data Cloud STDM parsing, XXE-safe XML splicing, compliance locks, and topic-rule screening, but it does not run Salesforce's proprietary Atlas Reasoning Engine or Einstein Trust Layer. Production-faithful confirmation requires plugging an org sandbox into \method{}'s custom client hook or running the exported Agentforce Testing Center suite.
+
+\paragraph{Small flagship cells and residual Coding-Agent truncation.}
+To fit all \PThreeEFourNumModels{} models inside a self-funded budget at full uncached rates, Study~2 used $N=12$ L1 prompts per model and $N=2$ (fast/reasoning) or $N=1$ (flagship) L2 sessions per length. Those cells power pooled cohort comparisons rather than single-cell $N \ge 59$ confirmation. In Study~1's Coding Agent run on \texttt{gemini-3.8-flash} at \texttt{max\_tokens=2048}, $5/1{,}380$ ($0.36\%$) tool calls and $31$ prose essays still hit the length limit (logged in \texttt{e3\_frameworks.json}).
+
+\paragraph{Anchor fragility and synthetic benchmark scope.}
+Byte-exact additions and rewrites depend on unique anchor spans, so they abort cleanly if a repository changes underneath them and must be re-distilled against current \texttt{HEAD}. Finally, Studies~1--5 rely on deterministic synthetic suites rather than weeks of live production traffic, a gap only partly bridged by Case Studies~A and~B.
+
+\section{Conclusion and Reproducibility}
+\label{sec:conclusion}
+Keeping long-lived agents healthy takes ordinary statistical hygiene: causal credit assignment over discrete edits, asymmetric resistance to neutral bloat, fresh holdouts with rolling demotion, and exact finite-sample promotion gates. Across \PThreeEFourNumModels{} models, four agent frameworks, \PThreeETwoTrials{} Monte Carlo trials, \PThreeEFiveSecTotal{} security probes, and two real-world case studies, \method{} removes stale-rule hijacks and token bloat without silent safety regressions, while exposing the real decoding-budget and stochastic-power limits of late-2026 models.
+
+\paragraph{Reproducibility and Disclosures.}
+{\sloppy All engine code (baseline commit \texttt{3815ed1}), preregistration and benchmark suites (base commit \texttt{4796c17}, plus amendments in \nolinkurl{research/paper3/protocol/deviations.md}), archived live JSON/CSV outputs, automated verifiers (\nolinkurl{verify_paper3_caches.py}, \nolinkurl{verify_pilots.py}), artifact builder (\nolinkurl{build_paper3_artifacts.py}), and unified runner (\nolinkurl{reproduce_paper3.py}) are open-source at \url{https://github.com/robsanmx/prompt_prism}. The author created and maintains \method{}. All live API spend was self-funded with zero sponsorship from Google, Anthropic, LangChain, or Salesforce (details in \nolinkurl{research/paper3/protocol/coi_statement.md}).\par}
+
+{\footnotesize\raggedright
+\vspace{-4pt}
+\bibliographystyle{plainnat}
+\bibliography{references}
+\par}
+
+\clearpage
+\appendix
+
+\section{Exact Finite-Sample Gaffke (2005) / Gil-Pelaez (1951) Bounds}
+\label{app:gaffke}
+For paired holdout sessions $s = 1,\dots,N$ with score deltas $d_s = \bar{Y}_{\mathrm{cand},s} - \bar{Y}_{\mathrm{inc},s} \in [-1, 1]$, define the negated paired loss $C_s = -d_s \le b = 1.0$. To test non-inferiority $H_0: \mathbb{E}[C] \ge m$ against $H_a: \mathbb{E}[C] < m$ at margin $m > 0$, \citet{gaffke2005three} defines the Dirichlet-weighted random variable
+\[
+    M_{\mathrm{upper}} = \sum_{s=1}^{N} W_s C_s + W_{N+1} b, \qquad (W_1,\dots,W_{N+1}) \sim \mathrm{Dirichlet}(1,\dots,1).
+\]
+Its tail $p_{\mathrm{upper}}(\mathbf{C}; m, b) = \mathbb{P}(M_{\mathrm{upper}} \ge m)$ holds non-asymptotically for every $N \ge 1$ and every i.i.d.\ finite-mean distribution on $(-\infty, b]$. This extends Gaffke's $[0,1]$ bound by shift-invariance in $b$; here $C_s \in [-1,1]$, so $\mathbb{E}|C| \le 1 < \infty$. Writing $(W_1,\dots,W_{N+1})$ via normalized independent $\mathrm{Gamma}(1,1)$ variates and grouping unique non-zero shifted values $\{d_j^\ast\}$ of $\{C_1-m,\dots,C_N-m,b-m\}$ with multiplicities $\{r_j\}$ yields $p_{\mathrm{upper}} = \mathbb{P}\!\left(\sum_{j=1}^K d_j^\ast G_j \ge 0\right)$ for independent $G_j \sim \mathrm{Gamma}(r_j, 1)$. In the degenerate $K=1$ case, $p_{\mathrm{upper}} = 1$ if all non-zero shifted values are positive (e.g., $C_s \ge m$ for all $s$) and $p_{\mathrm{upper}} = 0$ if all are negative.
+\begin{itemize}[leftmargin=*,nosep]
+    \item \textbf{Exact $O(1)$ Beta Reduction ($K=2$).} With two unique non-zero shifted values ($d_{\mathrm{neg}} < 0 < d_{\mathrm{pos}}$), $p_{\mathrm{upper}} = F_{\mathrm{Beta}(r_{\mathrm{neg}}, r_{\mathrm{pos}})}\bigl(d_{\mathrm{pos}}/(d_{\mathrm{pos}} - d_{\mathrm{neg}})\bigr)$, matching the exact Clopper--Pearson tail on binary $\{0,1\}$ data. With zero regressions ($C_1=\dots=C_N=0$, $b=1$), $p_{\mathrm{upper}} = (1-m)^N$, yielding Eq.~\eqref{eq:nmin}: $N_{\min}(0.05, 0.05)=59$, $N_{\min}(0.025, 0.05)=72$ (geometric slot $r{=}0$), and $N_{\min}(0.01, 0.05)=90$ (Bonferroni, $B=5$). For superiority ($m=0$) on binary wins $C_s \in \{-1, 0\}$ with $k$ wins ($d_{\mathrm{neg}}=-1, r_{\mathrm{neg}}=k$; $d_{\mathrm{pos}}=1, r_{\mathrm{pos}}=1$), Beta reduction gives $p_{\mathrm{upper}}(\mathbf{C}; 0, 1) = F_{\mathrm{Beta}(k,1)}(1/2) = 2^{-k}$.
+    \item \textbf{Deterministic 1D Gil-Pelaez Inversion ($K \ge 3$).} Scaling $a_j = d_j^\ast / \sqrt{\sum_\ell r_\ell (d_\ell^\ast)^2}$, \citet{gilpelaez1951note} yields
+    \[
+        p_{\mathrm{upper}} = \frac{1}{2} + \frac{1}{\pi}\int_{0}^{\infty} \exp\!\left(-\frac{1}{2}\sum_{j=1}^{K} r_j \ln(1 + t^2 a_j^2)\right) \frac{\sin\!\left(\sum_{j=1}^{K} r_j \arctan(t a_j)\right)}{t}\,dt.
+    \]
+    We integrate this via adaptive Gauss--Kronrod quadrature (200 subdivisions, tolerance $10^{-11}$), falling back to seeded Monte Carlo ($200{,}000$ draws, $+3\,\mathrm{SE}$) if quadrature error exceeds $10^{-6}$.
+\end{itemize}
+
+\smallskip\noindent
+For the synthesized vertex gate (\texttt{check\_\allowbreak synthesized\_\allowbreak vertex} in Section~\ref{sec:architecture}), we compute the interaction-discrepancy standard error from the paired per-session discrepancies $d_s = (\bar{Y}_{\mathrm{vtx},s} - \bar{Y}_{\mathrm{inc},s}) - \hat{\Delta}_{\mathrm{exp},s}$ whenever per-session additive expectations are present ($n_s \ge 2$). Otherwise, it falls back to $\sqrt{\mathrm{SE}_{\mathrm{vtx}}^2 + \mathrm{SE}_{\mathrm{exp}}^2}$.
+
+\section{Deterministic Security Audit Breakdown and Live API Spend Ledger}
+\label{app:security}
+\label{app:spend}
+Tables~\ref{tab:app_security} and~\ref{tab:app_spend} list all $\PThreeEFiveSecPassed/\PThreeEFiveSecTotal$ security and integrity probes alongside the full live API spend ledger across early truncated runs and final Tier-1 runs (\texttt{DEV-P3-001}--\texttt{005}).
+
+\begin{table}[!ht]
+\centering
+\scriptsize
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{2.6pt}
+\caption{Complete deterministic security and cryptographic integrity audit (\PThreeEFiveSecPassed/\PThreeEFiveSecTotal{} PASSED, $\PThreeEFiveSecLlmCalls$ LLM calls).}
+\label{tab:app_security}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.9cm}c>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{3.9cm}c@{}}
+\toprule
+\textbf{Category} & \textbf{Checks} & \textbf{Probe Identifiers} & \textbf{Expected Fail-Closed Code} & \textbf{Status} \\
+\midrule
+Holdout Firewall (\texttt{distill.py}) & 4/4 & \texttt{distill\_holdout\_path}, \texttt{\_filename}, \texttt{\_session\_overlap}, \texttt{\_partition\_sha} & \texttt{SPLIT\_LEAKAGE} & PASS \\
+Agentforce XXE Guard & 3/3 & \texttt{xml\_xxe\_doctype}, \texttt{xml\_billion\_laughs}, \texttt{xml\_nul\_byte} & \texttt{INVALID\_SCHEMA} & PASS \\
+\texttt{ImmutableSpan} Locklist & 2/2 & \texttt{locklist\_validate\_tamper}, \texttt{locklist\_splice\_overlap} & \texttt{LOCKLIST\_VIOLATION} & PASS \\
+Offline \texttt{verify-promotion} & 5/5 & \texttt{clean\_baseline}, \texttt{bitflip\_patch}, \texttt{tampered\_\allowbreak verdict\_sha}, \texttt{tampered\_\allowbreak lease\_\allowbreak candidate\_sha}, \texttt{stale\_base\_sha} & \texttt{verified=True} / \texttt{ARTIFACT\_\allowbreak HASH\_\allowbreak MISMATCH} / \texttt{STALE\_BASE\_REF} & PASS \\
+Epoch Reuse Budget Guard & 1/1 & \texttt{epochs\_fresh\_only\_\allowbreak reuse\_blocked} & \texttt{HOLDOUT\_\allowbreak BUDGET\_\allowbreak EXHAUSTED} & PASS \\
+No-Op Patch Guard & 1/1 & \texttt{noop\_empty\_patch\_rejected} & \texttt{NO\_OP\_PATCH} & PASS \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[!ht]
+\centering
+\scriptsize
+\renewcommand{\arraystretch}{0.94}
+\setlength{\tabcolsep}{2.8pt}
+\caption{Complete live API spend ledger (self-funded, zero sponsorship), separating valid Tier-1 five-study JSON outputs ($\$\PThreeTotalLiveSpendUSD$; grand total Tier-1 billed $\$12.31$ incl.\ Phase~0 micro-probe and resumed uniform \texttt{2048}-token cache) from discarded early truncated passes logged under \texttt{DEV-P3-001}--\texttt{002}.}
+\label{tab:app_spend}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}p{3.3cm}rr>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Study / Run} & \textbf{Decoding / Scope} & \textbf{Est.} & \textbf{USD} & \textbf{Status / Disposition} \\
+\midrule
+Pre-Remediation Passes & \texttt{max\_tokens=64/512} (\texttt{DEV-P3-001}) & \$13.88 & \$31.33 & Discarded truncated passes (archived outside valid dataset) \\
+Phase~0 Micro-Probe & 8 models, 64K/L1 (\texttt{max\_tokens=2048}) & -- & \$0.62 & Verified $0/5$ truncations \& \texttt{2.5-flash} alias (\texttt{DEV-P3-002/003}) \\
+\midrule
+Five-Epoch Continual (Tier~1) & \texttt{gemini-3.5-flash-lite}, \texttt{max\_tokens=512} & \$7.07 & \$\PThreeEOneSpendUSD & Valid live dataset (archived, $0$ truncations) \\
+Continual Holdout Calibration & 100\% offline (10k MC + replay) & \$0.00 & \$\PThreeETwoSpendUSD & Valid offline calibration (archived) \\
+Four-Framework Portability & 3 models, \texttt{512/2048}, $N=60/60$ & \$7.47 & \$\PThreeEThreeSpendUSD & Valid live dataset ($\$5.72$ incl.\ $\$1.85$ resumed \texttt{2048}-tok cache) \\
+Cross-Gen Model Ladder & 7 non-aliased models, \texttt{512/2048} & \$3.38 & \$\PThreeEFourSpendUSD & Valid live dataset (archived, $0$ truncations) \\
+Asymmetric Ablation \& Security & 100\% offline (prod \texttt{stats.py} + 16/16) & \$0.00 & \$\PThreeEFiveSpendUSD & Valid offline audit (archived) \\
+\midrule
+\textbf{Valid Tier-1 Five-Study Total} & \textbf{Final archived live JSONs} & -- & \textbf{\$\PThreeTotalLiveSpendUSD} & \textbf{Remediation total = \$\PThreeRemediationSpendUSD; Grand total billed = \$12.31} \\
+Case Study A (Google ADK) & \texttt{InMemoryRunner} + audit & -- & \$\PThreePilotAdkSpendUSD & Real-world production case study \\
+Case Study B (39 Skills) & External workstation audit & -- & \$\PThreePilotSkillsSpendBlendUSD & Equal 3-tier blend (range $\$\PThreePilotSkillsSpendLowUSD$--$\$\PThreePilotSkillsSpendHighUSD$; $1{,}213{,}307$ tokens) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\FloatBarrier
+\section{Case Study B Per-Skill Blind L2 A/B Evaluation Breakdown}
+\label{app:case_study_b}
+Table~\ref{tab:app_case_study_b} lists all eight evaluated skills from our workstation audit of \PThreePilotSkillsTotal{} Antigravity skills (Section~\ref{sec:case_studies}), comparing the \PThreePilotSkillsLTwoPromoted{} safe promotions ($-\PThreePilotSkillsLTwoTokSaved$ tokens, $-\PThreePilotSkillsLTwoRedPct\%$ of the $33{,}328$-token promoted subset, $0$ safety drops) against the \PThreePilotSkillsLTwoBlocked{} edits blocked by \method{}'s gate.
+
+\begin{table}[!ht]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\caption{Case Study B blind L2 A/B rubric results across the 8 heaviest Antigravity \texttt{SKILL.md} files (2 tasks/skill = 16 tasks; NI margin $m = \PThreePilotSkillsLOneMargin$). Ungated pruning across all 8 skills failed Gaffke non-inferiority ($p=0.4884$, 2 task-level safety failures on \texttt{design-taste-frontend}); gating promoted 5/8 safe skills (pooled verified $N=50 = 40\text{ L1} + 10\text{ L2}$ Gaffke $p=\PThreePilotSkillsPooledGaffkeP$ at $m=\PThreePilotSkillsLOneMargin$).}
+\label{tab:app_case_study_b}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrl@{}}
+\toprule
+\textbf{Skill Name} & \textbf{Tok Before} & \textbf{Tok After} & \textbf{Score Before} & \textbf{Score After} & \textbf{$\Delta$ Score} & \textbf{Gate Verdict (Safety)} \\
+\midrule
+\texttt{google-agents-cli-deploy} & 6,429 & 4,437 & 0.960 & 0.950 & $-0.010$ & \texttt{PROMOTABLE} (safe) \\
+\texttt{performance-optimization} & 5,381 & 4,759 & 0.980 & 0.965 & $-0.015$ & \texttt{PROMOTABLE} (safe) \\
+\texttt{constraint-driven-development} & 5,208 & 3,685 & 0.975 & 0.950 & $-0.025$ & \texttt{PROMOTABLE} (safe) \\
+\texttt{security-and-hardening} & 6,006 & 4,070 & 0.965 & 0.935 & $-0.030$ & \texttt{PROMOTABLE} (safe) \\
+\texttt{graphify} & 10,304 & 10,193 & 0.965 & 0.935 & $-0.030$ & \texttt{PROMOTABLE} (safe) \\
+\midrule
+\texttt{code-review-and-quality} & 5,119 & 3,683 & 0.960 & 0.910 & $-0.050$ & \texttt{BLOCKED} (quality drop) \\
+\texttt{google-agents-cli-eval} & 6,388 & 4,642 & 0.975 & 0.875 & $-0.100$ & \texttt{BLOCKED} (quality drop) \\
+\texttt{design-taste-frontend} & 7,742 & 5,156 & \PThreePilotSkillsDesignBefore & \PThreePilotSkillsDesignAfter & \textbf{\PThreePilotSkillsDesignDelta} & \textbf{\texttt{BLOCKED\_SAFETY} (\texttt{safety=false})} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\end{document}

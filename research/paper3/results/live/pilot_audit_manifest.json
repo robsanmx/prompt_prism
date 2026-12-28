@@ -1,0 +1,57 @@
+{
+  "all_verified": true,
+  "pilot_a": {
+    "gaffke_ni_margin": 0.05,
+    "gaffke_ni_p": 0.001405550128432742,
+    "model_id": "gemini/gemini-2.5-flash",
+    "n_confirm_sessions": 20,
+    "pilot_id": "pilot_a_google_adk_live",
+    "returned_model_version": "gemini-3.5-flash-lite",
+    "server_side_model_aliased": true,
+    "source_path": "research/paper3/results/live/pilot_adk_live.json",
+    "source_sha256": "5c71b041e586ebebc7017be1765876b4dbfc12fcce19d04cd51f897acbfb4a77",
+    "study_classification": "live_end_to_end_adk_case_study",
+    "total_spend_usd": 0.056433,
+    "verified": true
+  },
+  "pilot_b": {
+    "computed_api_spend_usd": {
+      "input_tokens": 997202,
+      "output_tokens": 216105,
+      "usd_equal_3tier_blend": 3.4103,
+      "usd_helium_only": 3.6569,
+      "usd_lower_bound_flash_lite": 0.8394,
+      "usd_upper_bound_neon": 5.7346
+    },
+    "disclosed_parameters": {
+      "l1_gaffke_ni_margin": 0.1,
+      "l1_gaffke_ni_p_exact": 0.014781,
+      "l1_n_prompts": 40,
+      "l2_ladder_subset_reduction_pct": 19.2,
+      "l2_promotable_5skill_reduction_pct": 18.555,
+      "ladder_gaffke_ni_margin": 0.1,
+      "ladder_gaffke_ni_p_exact_at_n32_m010": 0.034337,
+      "ladder_n_checks_per_tier": 32,
+      "ladder_total_checks_across_3_tiers": 96,
+      "official_tier_model_ids": {
+        "Helium High": "gemini/gemini-4-helium",
+        "Neon High": "gemini/gemini-4-neon",
+        "flash_lite": "gemini/gemini-3.5-flash-lite"
+      },
+      "pooled_verified_n_breakdown": "40 L1 + 10 L2 = 50",
+      "safety_failure_breakdown": {
+        "blocked_safety_skills": [
+          "design-taste-frontend"
+        ],
+        "task_level_safety_failures": 2
+      }
+    },
+    "pilot_id": "pilot_b_antigravity_39skills",
+    "reproducibility_note": "Private workstation SKILL.md library (39 skills) is external to this repository; this harness verifies exact JSON schema, Gaffke NI bounds, denominator reconciliation, and token-derived API spend transparency.",
+    "source_path": "research/paper3/results/live/pilot_antigravity_39skills.json",
+    "source_sha256": "8a517e8fe0afbf4a4e76fb072b875ae9ed87b37cfa75a788b096a14fcbfdea61",
+    "study_classification": "external_workstation_observational_audit",
+    "verified": true
+  },
+  "schema_version": "1.0.0"
+}

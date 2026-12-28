@@ -14,15 +14,15 @@
   "summary_rows": [
     {
       "actual_spend_usd": 0.0,
-      "elapsed_s": 7.21,
+      "elapsed_s": 6.69,
       "experiment": "E1",
-      "headline": "B3 score=0.660 ret=1.000 tok=486 (5/5 promoted) vs B1 tok=596, B2 ret=0.700",
+      "headline": "B3 score=0.660 ret=1.000 tok=486 (5/5 promoted) vs B1 tok=605, B2 ret=0.700",
       "mode": "mock",
-      "preflight_live_usd_est": 7.3311
+      "preflight_live_usd_est": 7.0668
     },
     {
       "actual_spend_usd": 0.0,
-      "elapsed_s": 0.95,
+      "elapsed_s": 5.25,
       "experiment": "E2",
       "headline": "10k-MC FWER(N=130): unbudg=0.1860, fresh=0.0421, bonf=0.0511, geom=0.0249",
       "mode": "mock",
@@ -30,31 +30,31 @@
     },
     {
       "actual_spend_usd": 0.0,
-      "elapsed_s": 6.37,
+      "elapsed_s": 6.47,
       "experiment": "E3",
       "headline": "4/4 frameworks verified offline (llm_calls=0)",
       "mode": "mock",
-      "preflight_live_usd_est": 3.1496
+      "preflight_live_usd_est": 7.4696
     },
     {
       "actual_spend_usd": 0.0,
-      "elapsed_s": 7.27,
+      "elapsed_s": 6.07,
       "experiment": "E4",
-      "headline": "8 models (prior vs late-2026) x (L1+8K/32K/64K); 64K gain prior=+0.230, late2026=+0.196",
+      "headline": "7 models (prior vs late-2026) x (L1+8K/32K/64K); 64K gain prior=+0.212, late2026=+0.196",
       "mode": "mock",
-      "preflight_live_usd_est": 3.3972
+      "preflight_live_usd_est": 3.3815
     },
     {
       "actual_spend_usd": 0.0,
-      "elapsed_s": 1.01,
+      "elapsed_s": 2.57,
       "experiment": "E5",
-      "headline": "Bloat: sym=8/20 vs asym=1/20; Security: 14/14 PASS",
+      "headline": "Bloat: sym=8/20 vs asym=1/20; Security: 16/16 PASS",
       "mode": "mock",
       "preflight_live_usd_est": 0.0
     }
   ],
   "total_actual_spend_usd": 0.0,
-  "total_elapsed_s": 22.79,
-  "total_preflight_live_usd_est": 13.8779,
-  "within_global_live_cap": true
+  "total_elapsed_s": 27.05,
+  "total_preflight_live_usd_est": 17.9179,
+  "within_global_live_cap": false
 }
