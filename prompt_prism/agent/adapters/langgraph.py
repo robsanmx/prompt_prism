@@ -11,7 +11,6 @@ import copy
 import hashlib
 import json
 import re
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Literal, Mapping, Sequence
@@ -27,13 +26,16 @@ from ..errors import AgentHarnessError, ErrorCode
 from ..importers import (
     ImportReport,
     _build_import_metadata,
-    _decode_otlp_attrs,
     _dedupe,
     _detect_skill,
+    _extract_otel_parent_span_id,
+    _extract_otel_span_attrs,
+    _extract_otel_span_id,
     _extract_tool_param_schemas,
     _iter_otel_spans,
     _maybe_parse_json,
-    _read_ndjson,
+    _normalize_openinference_span_attrs,
+    _read_json_or_ndjson,
     _resolve_attached_tools,
     _resolve_rubric_rules,
     _text,
@@ -216,11 +218,6 @@ _ROUTING_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 
-_OPENINFERENCE_MSG_RE = re.compile(
-    r"^llm\.(input_messages|output_messages)\.(\d+)\.message\.(.+)$"
-)
-_OPENINFERENCE_TC_RE = re.compile(r"^tool_calls\.(\d+)\.tool_call\.(.+)$")
-_OPENINFERENCE_TOOL_RE = re.compile(r"^llm\.tools\.(\d+)\.tool\.(.+)$")
 _PATCH_HEADER_RE = re.compile(r"^\+\+\+\s+b/(.+)$", re.MULTILINE)
 
 
@@ -259,37 +256,13 @@ def _read_json_records(
     path: Path, skipped: list[dict[str, str]]
 ) -> list[dict[str, Any]] | None:
     """Read either JSONL (one JSON object per line) or JSON (object/list/envelope)."""
-    raw_text = path.read_text(encoding="utf-8")
-    stripped = raw_text.strip()
-    if not stripped:
+    records = _read_json_or_ndjson(path, path.name, skipped)
+    if records is None:
+        return None
+    if not records:
         skipped.append({"session": path.stem, "reason": f"Empty file: {path.name}"})
         return None
-    # Try whole-file JSON first when it starts with '[' or is a single multi-line JSON doc.
-    try:
-        parsed = json.loads(stripped)
-        if isinstance(parsed, dict):
-            return [parsed]
-        if isinstance(parsed, list):
-            objs = [item for item in parsed if isinstance(item, dict)]
-            if not objs:
-                skipped.append(
-                    {
-                        "session": path.stem,
-                        "reason": f"JSON array in {path.name} contained no objects",
-                    }
-                )
-                return None
-            return objs
-        skipped.append(
-            {
-                "session": path.stem,
-                "reason": f"Unsupported top-level JSON type in {path.name}",
-            }
-        )
-        return None
-    except json.JSONDecodeError:
-        pass
-    return _read_ndjson(path, path.name, skipped)
+    return records
 
 
 def _is_otel_object(obj: Mapping[str, Any]) -> bool:
@@ -300,19 +273,26 @@ def _is_otel_object(obj: Mapping[str, Any]) -> bool:
         return True
     if "run_type" in obj or "child_runs" in obj or "parent_run_id" in obj:
         return False
-    attrs = _decode_otlp_attrs(obj.get("attributes"))
+    attrs = _extract_otel_span_attrs(obj)
     if any(
         k.startswith(("gen_ai.", "openinference.", "llm.", "langfuse.", "langgraph."))
         for k in attrs
     ):
         return True
     if ("span_id" in obj or "spanId" in obj) and (
-        "trace_id" in obj or "traceId" in obj or "context" in obj
+        "trace_id" in obj
+        or "traceId" in obj
+        or "context" in obj
+        or "child_spans" in obj
+        or "childSpans" in obj
+        or "span_attributes" in obj
+        or "spanAttributes" in obj
     ):
         return True
     events = obj.get("events")
     if isinstance(events, list) and any(
-        isinstance(e, Mapping) and str(e.get("name") or "").startswith("gen_ai.")
+        isinstance(e, Mapping)
+        and str(e.get("name") or e.get("Name") or "").startswith("gen_ai.")
         for e in events
     ):
         return True
@@ -426,65 +406,6 @@ def _extract_otel_thread_and_node(
     return thread_id, node_name
 
 
-def _normalize_openinference_span_attrs(attrs: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Translate OpenInference flattened ``llm.input_messages.N.message.*`` attrs into OTel GenAI attrs."""
-    in_buckets: dict[int, dict[str, Any]] = {}
-    out_buckets: dict[int, dict[str, Any]] = {}
-    in_tcs: dict[tuple[int, int], dict[str, Any]] = {}
-    out_tcs: dict[tuple[int, int], dict[str, Any]] = {}
-    tool_buckets: dict[int, dict[str, Any]] = {}
-    found = False
-
-    for key, val in attrs.items():
-        if m := _OPENINFERENCE_MSG_RE.match(key):
-            found = True
-            kind, idx, sub = m.group(1), int(m.group(2)), m.group(3)
-            msg_map = in_buckets if kind == "input_messages" else out_buckets
-            tc_map = in_tcs if kind == "input_messages" else out_tcs
-            if tc_m := _OPENINFERENCE_TC_RE.match(sub):
-                tc_idx, tc_field = int(tc_m.group(1)), tc_m.group(2)
-                tc_entry = tc_map.setdefault((idx, tc_idx), {})
-                if tc_field.startswith("function."):
-                    fn = tc_entry.setdefault("function", {})
-                    if isinstance(fn, dict):
-                        fn[tc_field[len("function.") :]] = val
-                else:
-                    tc_entry[tc_field] = val
-            else:
-                msg_map.setdefault(idx, {})[sub] = val
-        elif tm := _OPENINFERENCE_TOOL_RE.match(key):
-            found = True
-            t_idx, t_field = int(tm.group(1)), tm.group(2)
-            parsed_val = _maybe_parse_json(val)
-            if t_field == "json_schema" and isinstance(parsed_val, Mapping):
-                tool_buckets.setdefault(t_idx, {}).update(parsed_val)
-            else:
-                tool_buckets.setdefault(t_idx, {})[t_field] = parsed_val
-
-    if not found:
-        return None
-
-    out_attrs = dict(attrs)
-    for bucket, tcs, dest_key, default_role in (
-        (in_buckets, in_tcs, "gen_ai.input.messages", "user"),
-        (out_buckets, out_tcs, "gen_ai.output.messages", "assistant"),
-    ):
-        for (m_idx, _), tc_data in sorted(tcs.items()):
-            bucket.setdefault(m_idx, {}).setdefault("tool_calls", []).append(tc_data)
-        if bucket and dest_key not in out_attrs:
-            msgs = []
-            for m_idx in sorted(bucket):
-                entry = dict(bucket[m_idx])
-                entry.setdefault("role", default_role)
-                msgs.append(entry)
-            out_attrs[dest_key] = msgs
-    if tool_buckets and "gen_ai.tool.definitions" not in out_attrs:
-        out_attrs["gen_ai.tool.definitions"] = [
-            tool_buckets[i] for i in sorted(tool_buckets)
-        ]
-    return out_attrs
-
-
 def _import_langgraph_otel(
     paths: Sequence[Path],
     *,
@@ -493,27 +414,29 @@ def _import_langgraph_otel(
     rules: RubricRuleSet | None,
     slice_id: str,
     deduplicate: bool,
+    include_text_turns: bool = False,
     out_dir: Path | None,
     holdout_fraction: float,
     seed: int,
 ) -> ImportReport:
     """Compose with ``import_otel_genai`` while preserving ``thread_id`` and ``langgraph_node``."""
     span_info_by_key: dict[tuple[str, str], tuple[str | None, str | None]] = {}
+    span_parent_by_key: dict[tuple[str, str], str] = {}
     trace_thread_map: dict[str, str] = {}
     trace_node_map: dict[str, str] = {}
-    needs_openinference_norm = False
-    normalized_spans: list[dict[str, Any]] = []
 
     skipped_scan: list[dict[str, str]] = []
     for path in paths:
         if not path.is_file():
             continue
-        raw_objs = _read_json_records(path, skipped_scan)
+        raw_objs = _read_json_or_ndjson(path, path.name, skipped_scan)
         if raw_objs is None:
             continue
         for obj in raw_objs:
             for span, res_attrs in _iter_otel_spans(obj):
-                attrs = {**res_attrs, **_decode_otlp_attrs(span.get("attributes"))}
+                attrs = _normalize_openinference_span_attrs(
+                    _extract_otel_span_attrs(span, res_attrs)
+                )
                 ctx = span.get("context")
                 ctx_trace = ctx.get("trace_id") if isinstance(ctx, Mapping) else None
                 raw_tid = (
@@ -526,7 +449,8 @@ def _import_langgraph_otel(
                     or path.stem
                 )
                 trace_id = str(raw_tid).strip() or path.stem
-                span_id = _clean_non_empty_str(span.get("span_id") or span.get("spanId"))
+                span_id = _extract_otel_span_id(span)
+                parent_span_id = _extract_otel_parent_span_id(span)
                 thread_id, node_name = _extract_otel_thread_and_node(attrs)
                 if thread_id is not None and trace_id not in trace_thread_map:
                     trace_thread_map[trace_id] = thread_id
@@ -534,61 +458,45 @@ def _import_langgraph_otel(
                     trace_node_map[trace_id] = node_name
                 if span_id is not None:
                     span_info_by_key[(trace_id, span_id)] = (thread_id, node_name)
+                    if parent_span_id and parent_span_id != span_id:
+                        span_parent_by_key[(trace_id, span_id)] = parent_span_id
 
-                norm_attrs = _normalize_openinference_span_attrs(attrs)
-                if norm_attrs is not None:
-                    needs_openinference_norm = True
-                    span_copy = dict(span)
-                    span_copy["attributes"] = norm_attrs
-                    span_copy.setdefault("trace_id", trace_id)
-                    normalized_spans.append(span_copy)
-                else:
-                    span_copy = dict(span)
-                    if res_attrs:
-                        span_copy["attributes"] = attrs
-                    normalized_spans.append(span_copy)
-
-    if needs_openinference_norm:
-        with tempfile.TemporaryDirectory(prefix="prism_lg_otel_") as tmp_dir:
-            norm_path = Path(tmp_dir) / "normalized_otel.jsonl"
-            norm_path.write_text(
-                "".join(
-                    json.dumps(sp, ensure_ascii=False) + "\n" for sp in normalized_spans
-                ),
-                encoding="utf-8",
-            )
-            base_report = import_otel_genai(
-                [norm_path],
-                default_slice_id=slice_id,
-                deduplicate=False,
-                tools_path=tools_path,
-                tools=tools,
-                rules_path=None,
-                rules=None,
-                out_dir=None,
-            )
-    else:
-        base_report = import_otel_genai(
-            list(paths),
-            default_slice_id=slice_id,
-            deduplicate=False,
-            tools_path=tools_path,
-            tools=tools,
-            rules_path=None,
-            rules=None,
-            out_dir=None,
-        )
+    base_report = import_otel_genai(
+        list(paths),
+        default_slice_id=slice_id,
+        deduplicate=False,
+        include_text_turns=include_text_turns,
+        tools_path=tools_path,
+        tools=tools,
+        rules_path=None,
+        rules=None,
+        out_dir=None,
+    )
 
     remapped: list[CheckpointRecordV1] = []
     seen_ckpt_ids: set[str] = set()
+    old_to_new_ckpt_id: dict[str, str] = {}
+    new_session_by_ckpt_id: dict[str, str] = {}
     for rec in base_report.checkpoints:
         meta = dict(rec.metadata)
         trace_id = str(meta.get("trace_id") or rec.session_id)
         span_id = _clean_non_empty_str(meta.get("span_id"))
         rec_thread_id: str | None = None
         rec_node_name: str | None = None
-        if span_id is not None and (trace_id, span_id) in span_info_by_key:
-            rec_thread_id, rec_node_name = span_info_by_key[(trace_id, span_id)]
+        if span_id is not None:
+            cur_sid: str | None = span_id
+            visited_sids: set[str] = set()
+            while cur_sid and cur_sid not in visited_sids:
+                visited_sids.add(cur_sid)
+                if (trace_id, cur_sid) in span_info_by_key:
+                    cand_tid, cand_node = span_info_by_key[(trace_id, cur_sid)]
+                    if rec_thread_id is None and cand_tid is not None:
+                        rec_thread_id = cand_tid
+                    if rec_node_name is None and cand_node is not None:
+                        rec_node_name = cand_node
+                    if rec_thread_id is not None and rec_node_name is not None:
+                        break
+                cur_sid = span_parent_by_key.get((trace_id, cur_sid))
         if rec_thread_id is None:
             rec_thread_id = trace_thread_map.get(trace_id)
         if rec_node_name is None:
@@ -613,6 +521,8 @@ def _import_langgraph_otel(
                 suffix += 1
             ckpt_id = f"{ckpt_id}_{suffix}"
         seen_ckpt_ids.add(ckpt_id)
+        old_to_new_ckpt_id[rec.checkpoint_id] = ckpt_id
+        new_session_by_ckpt_id[ckpt_id] = new_session_id
 
         remapped.append(
             rec.model_copy(
@@ -626,7 +536,31 @@ def _import_langgraph_otel(
             )
         )
 
-    deduped, dropped = _dedupe(remapped, deduplicate)
+    reconciled_remapped: list[CheckpointRecordV1] = []
+    for rec in remapped:
+        raw_parents = rec.metadata.get("parent_checkpoint_ids")
+        if isinstance(raw_parents, list):
+            mapped_parents: list[str] = []
+            for p in raw_parents:
+                if not isinstance(p, str):
+                    continue
+                target_id = old_to_new_ckpt_id.get(p, p)
+                if (
+                    target_id != rec.checkpoint_id
+                    and new_session_by_ckpt_id.get(target_id) == rec.session_id
+                    and target_id not in mapped_parents
+                ):
+                    mapped_parents.append(target_id)
+            if mapped_parents != raw_parents:
+                new_meta = dict(rec.metadata)
+                if mapped_parents:
+                    new_meta["parent_checkpoint_ids"] = mapped_parents
+                else:
+                    new_meta.pop("parent_checkpoint_ids", None)
+                rec = rec.model_copy(update={"metadata": new_meta})
+        reconciled_remapped.append(rec)
+
+    deduped, dropped = _dedupe(reconciled_remapped, deduplicate)
     if not deduped:
         raise AgentHarnessError.from_code(
             ErrorCode.IMPORT_ERROR,
@@ -642,9 +576,12 @@ def _import_langgraph_otel(
             holdout_fraction=holdout_fraction,
             seed=seed,
             out_dir=out_dir,
+            allow_multi_turn_per_slice=not deduplicate,
         )
     import_mode, warnings = _build_import_metadata(
-        deduped, rules_matched_checkpoints=matched_rules_count
+        deduped,
+        rules_matched_checkpoints=matched_rules_count,
+        deduplicated_count=dropped,
     )
     return ImportReport(
         source_format="langgraph_otel_genai",
@@ -1160,10 +1097,14 @@ def _import_langsmith_runs(
                                 active_skill = hit
 
             names: list[str] = []
+            emitted_tool_call_ids: list[str] = []
             skill_hit: str | None = None
             for _, calls in out_entries:
-                for _, nm, args in calls:
+                for call_obj, nm, args in calls:
                     names.append(nm)
+                    if cid := _clean_non_empty_str(call_obj.get("id")):
+                        if cid not in emitted_tool_call_ids:
+                            emitted_tool_call_ids.append(cid)
                     skill_hit = skill_hit or _detect_skill(nm, args)
 
             meta: dict[str, Any] = {"source_file": src_name}
@@ -1173,6 +1114,10 @@ def _import_langsmith_runs(
                 meta["thread_id"] = thread_id
             if rid := _clean_non_empty_str(run.get("id") or run.get("run_id")):
                 meta["run_id"] = rid
+            if pid := _clean_non_empty_str(run.get("parent_run_id")):
+                meta["parent_run_id"] = pid
+            if emitted_tool_call_ids:
+                meta["emitted_tool_call_ids"] = emitted_tool_call_ids
             if node_name:
                 meta["langgraph_node"] = node_name
                 meta["node_name"] = node_name
@@ -1249,8 +1194,42 @@ def _import_langsmith_runs(
                 }
             )
             continue
+
+        ckpt_by_run_id: dict[str, str] = {}
+        for rec in session_recs:
+            rec_rid = _clean_non_empty_str(rec.metadata.get("run_id"))
+            if rec_rid and rec_rid not in ckpt_by_run_id:
+                ckpt_by_run_id[rec_rid] = rec.checkpoint_id
+
+        linked_session_recs: list[CheckpointRecordV1] = []
+        for rec in session_recs:
+            rec_rid = _clean_non_empty_str(rec.metadata.get("run_id"))
+            cur_pid = _clean_non_empty_str(rec.metadata.get("parent_run_id"))
+            visited: set[str] = {rec_rid} if rec_rid else set()
+            ancestor_ckpt_id: str | None = None
+            while cur_pid and cur_pid not in visited:
+                visited.add(cur_pid)
+                if (
+                    cur_pid in ckpt_by_run_id
+                    and ckpt_by_run_id[cur_pid] != rec.checkpoint_id
+                ):
+                    ancestor_ckpt_id = ckpt_by_run_id[cur_pid]
+                    break
+                parent_run = runs_by_id.get(cur_pid)
+                if parent_run is None:
+                    break
+                cur_pid = _clean_non_empty_str(parent_run.get("parent_run_id"))
+            if ancestor_ckpt_id is not None:
+                updated_meta = dict(rec.metadata)
+                updated_meta["parent_checkpoint_ids"] = [ancestor_ckpt_id]
+                linked_session_recs.append(
+                    rec.model_copy(update={"metadata": updated_meta})
+                )
+            else:
+                linked_session_recs.append(rec)
+
         sessions.add(sid)
-        all_recs.extend(session_recs)
+        all_recs.extend(linked_session_recs)
 
     deduped, dropped = _dedupe(all_recs, deduplicate)
     if not deduped:
@@ -1268,9 +1247,12 @@ def _import_langsmith_runs(
             holdout_fraction=holdout_fraction,
             seed=seed,
             out_dir=out_dir,
+            allow_multi_turn_per_slice=not deduplicate,
         )
     import_mode, warnings = _build_import_metadata(
-        deduped, rules_matched_checkpoints=matched_rules_count
+        deduped,
+        rules_matched_checkpoints=matched_rules_count,
+        deduplicated_count=dropped,
     )
     return ImportReport(
         source_format="langsmith_run_tree",
@@ -1291,6 +1273,7 @@ def import_langgraph_traces(
     rules_path: Path | str | None = None,
     slice_id: str = "default",
     deduplicate: bool = True,
+    include_text_turns: bool = False,
     out_dir: Path | str | None = None,
     holdout_fraction: float = 0.5,
     seed: int = 42,
@@ -1319,6 +1302,7 @@ def import_langgraph_traces(
             rules=resolved_rules,
             slice_id=slice_id,
             deduplicate=deduplicate,
+            include_text_turns=include_text_turns,
             out_dir=od,
             holdout_fraction=holdout_fraction,
             seed=seed,
@@ -1356,6 +1340,7 @@ class LangGraphTraceAdapter:
         rules_path: Path | str | None = None,
         slice_id: str = "default",
         deduplicate: bool = True,
+        include_text_turns: bool = False,
         out_dir: Path | str | None = None,
         holdout_fraction: float = 0.5,
         seed: int = 42,
@@ -1366,6 +1351,7 @@ class LangGraphTraceAdapter:
             rules_path=rules_path,
             slice_id=slice_id,
             deduplicate=deduplicate,
+            include_text_turns=include_text_turns,
             out_dir=out_dir,
             holdout_fraction=holdout_fraction,
             seed=seed,

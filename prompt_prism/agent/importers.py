@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Mapping, Sequence
 
@@ -54,6 +55,60 @@ _OTEL_PROMPT_KEY_RE = re.compile(r"^gen_ai\.prompt\.(\d+)\.(.+)$")
 _OTEL_COMPLETION_KEY_RE = re.compile(r"^gen_ai\.completion\.(\d+)\.(.+)$")
 _OTEL_TOOL_CALL_KEY_RE = re.compile(r"^tool_calls\.(\d+)\.(.+)$")
 _OTEL_FUNC_DEF_KEY_RE = re.compile(r"^llm\.request\.functions\.(\d+)\.(.+)$")
+_OPENINFERENCE_MSG_RE = re.compile(
+    r"^llm\.(input_messages|output_messages)\.(\d+)\.message\.(.+)$"
+)
+_OPENINFERENCE_TC_RE = re.compile(r"^tool_calls\.(\d+)\.(?:tool_call\.)?(.+)$")
+_OPENINFERENCE_CONTENT_RE = re.compile(r"^contents\.(\d+)\.message_content\.(.+)$")
+_OPENINFERENCE_TOOL_RE = re.compile(r"^llm\.tools\.(\d+)\.(?:tool\.)?(.+)$")
+_TOOL_CALL_ID_PREFIX_RE = re.compile(r"^\s*Call\s+id:\s*([^\s,\n]+)", re.IGNORECASE)
+_ISO_FRAC_OVERFLOW_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})\.(\d{6})(\d+)(.*)$"
+)
+_GENERIC_STEP_SPAN_RE = re.compile(r"^(?:step|turn|iteration)\s+\d+$", re.IGNORECASE)
+_GENERIC_OTEL_SPAN_NAMES: frozenset[str] = frozenset(
+    {
+        "main",
+        "litellmmodel.__call__",
+        "openai.chat",
+        "openai.chat.completions",
+        "chat",
+        "chat.completions",
+        "llm",
+        "llm.__call__",
+        "agent",
+        "chain",
+        "run",
+        "root",
+        "request",
+        "invoke",
+        "call",
+        "completion",
+        "completions",
+        "generate",
+        "generate_content",
+        "anthropic.messages",
+        "bedrock.converse",
+        "chatopenai",
+        "chatanthropic",
+        "runnablesequence",
+        "runnablelambda",
+        "runnableparallel",
+        "runnablebranch",
+        "langgraph",
+    }
+)
+_OTEL_AGENT_ATTR_KEYS: tuple[str, ...] = ("gen_ai.agent.name", "agent.name")
+_OTEL_NODE_ATTR_KEYS: tuple[str, ...] = (
+    "langgraph_node",
+    "langgraph.node",
+    "langgraph.node.name",
+    "graph.node.name",
+    "node_name",
+)
+_MAX_TOOL_SPAN_ERRORS = 3
+_MAX_TOOL_SPAN_ERROR_CHARS = 160
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _SKIP_COPY_DIRS = frozenset(
     {".git", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache"}
 )
@@ -222,8 +277,15 @@ def _build_import_metadata(
     checkpoints: Sequence[CheckpointRecordV1],
     *,
     rules_matched_checkpoints: int = 0,
+    deduplicated_count: int = 0,
 ) -> tuple[Literal["incumbent_imitation", "annotated"], list[str]]:
     warnings: list[str] = []
+    if deduplicated_count > 0:
+        warnings.append(
+            f"Deduplication dropped {deduplicated_count} checkpoint(s) sharing the same "
+            "(session_id, slice_id); pass --no-deduplicate or --preserve-trajectory "
+            "when full multi-turn trajectory DAGs are needed."
+        )
     missing_tools = sum(1 for c in checkpoints if c.tools is None)
     if missing_tools > 0:
         warnings.append(
@@ -361,6 +423,30 @@ def _read_ndjson(
     return items
 
 
+def _read_json_or_ndjson(
+    path: Path, label: str, skipped: list[dict[str, str]]
+) -> list[dict[str, Any]] | None:
+    """Read a JSON object/array file (including pretty-printed multi-line JSON) or NDJSON/JSONL."""
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return _read_ndjson(path, label, skipped)
+    if isinstance(parsed, dict):
+        return [parsed]
+    if isinstance(parsed, list) and all(isinstance(x, dict) for x in parsed):
+        return parsed
+    skipped.append(
+        {
+            "session": label,
+            "reason": f"Malformed {path.name}: root must be JSON object(s).",
+        }
+    )
+    return None
+
+
 def _dedupe(
     records: list[CheckpointRecordV1], enabled: bool
 ) -> tuple[list[CheckpointRecordV1], int]:
@@ -368,15 +454,63 @@ def _dedupe(
         return records, 0
     kept: list[CheckpointRecordV1] = []
     seen: set[tuple[str, str]] = set()
+    kept_ids: set[str] = set()
+    dropped_parents: dict[str, list[str]] = {}
     dropped = 0
     for rec in records:
         key = (rec.session_id, rec.slice_id)
         if key in seen:
             dropped += 1
+            raw_parents = rec.metadata.get("parent_checkpoint_ids")
+            dropped_parents[rec.checkpoint_id] = (
+                [p for p in raw_parents if isinstance(p, str) and p]
+                if isinstance(raw_parents, list)
+                else []
+            )
         else:
             seen.add(key)
             kept.append(rec)
-    return kept, dropped
+            kept_ids.add(rec.checkpoint_id)
+
+    if not dropped_parents:
+        return kept, dropped
+
+    def _resolve_parents(raw_ids: list[str], self_id: str) -> list[str]:
+        resolved: list[str] = []
+        stack = list(reversed(raw_ids))
+        visited: set[str] = {self_id}
+        while stack:
+            cid = stack.pop()
+            if cid in visited:
+                continue
+            visited.add(cid)
+            if cid in kept_ids:
+                resolved.append(cid)
+            elif cid in dropped_parents:
+                for gp in reversed(dropped_parents[cid]):
+                    if gp not in visited:
+                        stack.append(gp)
+        return resolved
+
+    reconciled: list[CheckpointRecordV1] = []
+    for rec in kept:
+        raw_parents = rec.metadata.get("parent_checkpoint_ids")
+        if isinstance(raw_parents, list) and any(
+            isinstance(p, str) and p in dropped_parents for p in raw_parents
+        ):
+            new_parents = _resolve_parents(
+                [p for p in raw_parents if isinstance(p, str) and p],
+                rec.checkpoint_id,
+            )
+            new_meta = dict(rec.metadata)
+            if new_parents:
+                new_meta["parent_checkpoint_ids"] = new_parents
+            else:
+                new_meta.pop("parent_checkpoint_ids", None)
+            reconciled.append(rec.model_copy(update={"metadata": new_meta}))
+        else:
+            reconciled.append(rec)
+    return reconciled, dropped
 
 
 def _build_session_checkpoints(
@@ -400,6 +534,7 @@ def _build_session_checkpoints(
         names: list[str],
         skill_hit: str | None,
         extra_tags: list[str] | None = None,
+        tool_call_ids: Sequence[str] | None = None,
     ) -> None:
         nonlocal active_skill
         if history:
@@ -421,6 +556,19 @@ def _build_session_checkpoints(
                 for n in dict.fromkeys(names)
                 if n in tool_schemas
             }
+            rec_meta = dict(meta)
+            if emitted:
+                rec_meta["parent_checkpoint_ids"] = [emitted[-1].checkpoint_id]
+            if tool_call_ids:
+                dedup_cids = list(
+                    dict.fromkeys(
+                        cid.strip()
+                        for cid in tool_call_ids
+                        if isinstance(cid, str) and cid.strip()
+                    )
+                )
+                if dedup_cids:
+                    rec_meta["emitted_tool_call_ids"] = dedup_cids
             emitted.append(
                 CheckpointRecordV1(
                     checkpoint_id=f"{sid}_t{idx}",
@@ -435,7 +583,7 @@ def _build_session_checkpoints(
                     expected_skill=skill_hit or active_skill,
                     should_trigger_skill=True if skill_hit else None,
                     surface_tags=(extra_tags or []) + [f"tool:{n}" for n in names],
-                    metadata=dict(meta),
+                    metadata=rec_meta,
                 )
             )
         if skill_hit:
@@ -479,7 +627,12 @@ def _build_session_checkpoints(
             call_obj, name, args = _norm_call(data, idx)
             if not name:
                 continue
-            _emit(idx, [name], _detect_skill(name, args))
+            _emit(
+                idx,
+                [name],
+                _detect_skill(name, args),
+                tool_call_ids=[str(call_obj["id"])],
+            )
             history.append(
                 {"role": "assistant", "content": None, "tool_calls": [call_obj]}
             )
@@ -528,7 +681,12 @@ def _build_session_checkpoints(
                         names.append(nm)
                         skill_hit = skill_hit or _detect_skill(nm, args)
             if names:
-                _emit(idx, names, skill_hit)
+                _emit(
+                    idx,
+                    names,
+                    skill_hit,
+                    tool_call_ids=[str(c["id"]) for c in calls if c.get("id")],
+                )
             elif history and fallback is None:
                 fallback = CheckpointRecordV1(
                     checkpoint_id=f"{sid}_t{idx}",
@@ -635,7 +793,9 @@ def import_agent_traces(
     if resolved_rules is not None:
         deduped, matched_rules_count = apply_rubric_rules(deduped, resolved_rules)
     import_mode, warnings = _build_import_metadata(
-        deduped, rules_matched_checkpoints=matched_rules_count
+        deduped,
+        rules_matched_checkpoints=matched_rules_count,
+        deduplicated_count=dropped,
     )
     return ImportReport(
         source_format="agent_trace_v1",
@@ -836,7 +996,9 @@ def import_jsonl_transcripts(
     if resolved_rules is not None:
         deduped, matched_rules_count = apply_rubric_rules(deduped, resolved_rules)
     import_mode, warnings = _build_import_metadata(
-        deduped, rules_matched_checkpoints=matched_rules_count
+        deduped,
+        rules_matched_checkpoints=matched_rules_count,
+        deduplicated_count=dropped,
     )
     return ImportReport(
         source_format="jsonl_transcript",
@@ -964,22 +1126,205 @@ def _maybe_parse_json(val: Any) -> Any:
     return val
 
 
+def _extract_otel_span_attrs(
+    span: Mapping[str, Any],
+    res_attrs: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Merge resource attributes, ``span_attributes``, and ``attributes`` from an OTel span."""
+    merged: dict[str, Any] = {}
+    if res_attrs:
+        merged.update(res_attrs)
+    for key in ("resource_attributes", "resourceAttributes"):
+        if key in span:
+            merged.update(_decode_otlp_attrs(span.get(key)))
+    for key in ("span_attributes", "spanAttributes"):
+        if key in span:
+            merged.update(_decode_otlp_attrs(span.get(key)))
+    if "attributes" in span:
+        merged.update(_decode_otlp_attrs(span.get("attributes")))
+    return merged
+
+
+def _normalize_openinference_span_attrs(attrs: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize OpenInference v0.1 flattened ``llm.*`` attributes into canonical OTel GenAI attrs."""
+    if not any(isinstance(k, str) and k.startswith("llm.") for k in attrs):
+        return dict(attrs)
+
+    in_buckets: dict[int, dict[str, Any]] = {}
+    out_buckets: dict[int, dict[str, Any]] = {}
+    in_tcs: dict[tuple[int, int], dict[str, Any]] = {}
+    out_tcs: dict[tuple[int, int], dict[str, Any]] = {}
+    in_contents: dict[tuple[int, int], dict[str, Any]] = {}
+    out_contents: dict[tuple[int, int], dict[str, Any]] = {}
+    tool_buckets: dict[int, dict[str, Any]] = {}
+    found_messages_or_tools = False
+
+    for key, val in attrs.items():
+        if m := _OPENINFERENCE_MSG_RE.match(key):
+            found_messages_or_tools = True
+            kind, idx, sub = m.group(1), int(m.group(2)), m.group(3)
+            msg_map = in_buckets if kind == "input_messages" else out_buckets
+            tc_map = in_tcs if kind == "input_messages" else out_tcs
+            content_map = in_contents if kind == "input_messages" else out_contents
+            if tc_m := _OPENINFERENCE_TC_RE.match(sub):
+                tc_idx, tc_field = int(tc_m.group(1)), tc_m.group(2)
+                tc_entry = tc_map.setdefault((idx, tc_idx), {})
+                if tc_field.startswith("function."):
+                    fn = tc_entry.setdefault("function", {})
+                    if isinstance(fn, dict):
+                        fn[tc_field[len("function.") :]] = val
+                else:
+                    tc_entry[tc_field] = val
+            elif cm := _OPENINFERENCE_CONTENT_RE.match(sub):
+                c_idx, c_field = int(cm.group(1)), cm.group(2)
+                content_map.setdefault((idx, c_idx), {})[c_field] = val
+            else:
+                msg_map.setdefault(idx, {})[sub] = val
+        elif tm := _OPENINFERENCE_TOOL_RE.match(key):
+            found_messages_or_tools = True
+            t_idx, t_field = int(tm.group(1)), tm.group(2)
+            parsed_val = _maybe_parse_json(val)
+            if t_field == "json_schema" and isinstance(parsed_val, Mapping):
+                tool_buckets.setdefault(t_idx, {}).update(parsed_val)
+            else:
+                tool_buckets.setdefault(t_idx, {})[t_field] = parsed_val
+
+    out_attrs = dict(attrs)
+    if found_messages_or_tools:
+        for bucket, tcs, contents, dest_key, default_role in (
+            (in_buckets, in_tcs, in_contents, "gen_ai.input.messages", "user"),
+            (out_buckets, out_tcs, out_contents, "gen_ai.output.messages", "assistant"),
+        ):
+            for (m_idx, _), tc_data in sorted(tcs.items()):
+                bucket.setdefault(m_idx, {}).setdefault("tool_calls", []).append(
+                    tc_data
+                )
+            for (m_idx, _), c_data in sorted(contents.items()):
+                bucket.setdefault(m_idx, {}).setdefault("_oi_parts", []).append(c_data)
+            if bucket and dest_key not in out_attrs:
+                msgs: list[dict[str, Any]] = []
+                for m_idx in sorted(bucket):
+                    entry = dict(bucket[m_idx])
+                    oi_parts = entry.pop("_oi_parts", None)
+                    if oi_parts and not entry.get("content") and "parts" not in entry:
+                        entry["parts"] = oi_parts
+                    entry.setdefault("role", default_role)
+                    msgs.append(entry)
+                out_attrs[dest_key] = msgs
+        if tool_buckets and "gen_ai.tool.definitions" not in out_attrs:
+            out_attrs["gen_ai.tool.definitions"] = [
+                tool_buckets[i] for i in sorted(tool_buckets)
+            ]
+
+    if "gen_ai.request.model" not in out_attrs:
+        raw_model = out_attrs.get("llm.model_name")
+        if isinstance(raw_model, str) and raw_model.strip():
+            out_attrs["gen_ai.request.model"] = raw_model.strip()
+
+    if "gen_ai.system" not in out_attrs and "gen_ai.provider.name" not in out_attrs:
+        for sys_key in ("llm.system", "llm.provider"):
+            raw_sys = out_attrs.get(sys_key)
+            if isinstance(raw_sys, str) and raw_sys.strip():
+                out_attrs["gen_ai.system"] = raw_sys.strip()
+                break
+
+    return out_attrs
+
+
+def _extract_resource_attrs_from_mapping(obj: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    res_obj = obj.get("resource")
+    if isinstance(res_obj, Mapping):
+        out.update(_decode_otlp_attrs(res_obj.get("attributes")))
+    for key in ("resource_attributes", "resourceAttributes"):
+        if key in obj:
+            out.update(_decode_otlp_attrs(obj.get(key)))
+    return out
+
+
+def _extract_trace_id_from_mapping(obj: Mapping[str, Any]) -> str | None:
+    for cand in (obj.get("trace_id"), obj.get("traceId")):
+        if tid := _clean_otel_id(cand):
+            return tid
+    ctx = obj.get("context")
+    if isinstance(ctx, Mapping):
+        for cand in (ctx.get("trace_id"), ctx.get("traceId")):
+            if tid := _clean_otel_id(cand):
+                return tid
+    return None
+
+
 def _iter_otel_spans(
     obj: Mapping[str, Any],
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
-    """Expand flat spans or OTLP ``resourceSpans`` / ``scopeSpans`` / ``spans`` envelopes."""
+    """Expand flat spans, recursive ``child_spans`` trees, or OTLP envelopes."""
     spans_out: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    visited_obj_ids: set[int] = set()
+    visited_span_keys: set[tuple[str | None, str]] = set()
+
+    def _expand_span(
+        sp: Mapping[str, Any],
+        inherited_res_attrs: Mapping[str, Any],
+        *,
+        inherited_trace_id: str | None = None,
+        inherited_parent_span_id: str | None = None,
+    ) -> None:
+        obj_id = id(sp)
+        if obj_id in visited_obj_ids:
+            return
+        visited_obj_ids.add(obj_id)
+
+        sp_copy = dict(sp)
+        sp_res = _extract_resource_attrs_from_mapping(sp)
+        eff_res_attrs = {**inherited_res_attrs, **sp_res}
+
+        own_trace_id = _extract_trace_id_from_mapping(sp_copy)
+        eff_trace_id = own_trace_id or inherited_trace_id
+        if own_trace_id is None and inherited_trace_id:
+            sp_copy["trace_id"] = inherited_trace_id
+
+        sp_id = _extract_otel_span_id(sp_copy)
+        if sp_id is not None:
+            span_key = (eff_trace_id, sp_id)
+            if span_key in visited_span_keys:
+                return
+            visited_span_keys.add(span_key)
+
+        if (
+            _extract_otel_parent_span_id(sp_copy) is None
+            and inherited_parent_span_id
+            and inherited_parent_span_id != sp_id
+        ):
+            sp_copy["parent_span_id"] = inherited_parent_span_id
+
+        children = sp.get("child_spans")
+        if not isinstance(children, list):
+            children = sp.get("childSpans")
+        sp_copy.pop("child_spans", None)
+        sp_copy.pop("childSpans", None)
+
+        spans_out.append((sp_copy, eff_res_attrs))
+
+        if isinstance(children, list):
+            next_parent = sp_id or inherited_parent_span_id
+            for child in children:
+                if isinstance(child, Mapping):
+                    _expand_span(
+                        child,
+                        eff_res_attrs,
+                        inherited_trace_id=eff_trace_id,
+                        inherited_parent_span_id=next_parent,
+                    )
+
+    top_res_attrs = _extract_resource_attrs_from_mapping(obj)
+    top_trace_id = _extract_trace_id_from_mapping(obj)
+
     res_spans = obj.get("resourceSpans") or obj.get("resource_spans")
     if isinstance(res_spans, list):
         for rs in res_spans:
             if not isinstance(rs, Mapping):
                 continue
-            res_obj = rs.get("resource")
-            res_attrs = (
-                _decode_otlp_attrs(res_obj.get("attributes"))
-                if isinstance(res_obj, Mapping)
-                else {}
-            )
+            rs_res_attrs = {**top_res_attrs, **_extract_resource_attrs_from_mapping(rs)}
             scope_spans = rs.get("scopeSpans") or rs.get("scope_spans") or []
             if isinstance(scope_spans, list):
                 for ss in scope_spans:
@@ -987,7 +1332,11 @@ def _iter_otel_spans(
                         continue
                     for sp in ss.get("spans") or []:
                         if isinstance(sp, Mapping):
-                            spans_out.append((dict(sp), res_attrs))
+                            _expand_span(
+                                sp,
+                                rs_res_attrs,
+                                inherited_trace_id=top_trace_id,
+                            )
         return spans_out
 
     scope_spans = obj.get("scopeSpans") or obj.get("scope_spans")
@@ -996,16 +1345,24 @@ def _iter_otel_spans(
             if isinstance(ss, Mapping):
                 for sp in ss.get("spans") or []:
                     if isinstance(sp, Mapping):
-                        spans_out.append((dict(sp), {}))
+                        _expand_span(
+                            sp,
+                            top_res_attrs,
+                            inherited_trace_id=top_trace_id,
+                        )
         return spans_out
 
     if isinstance(obj.get("spans"), list):
         for sp in obj["spans"]:
             if isinstance(sp, Mapping):
-                spans_out.append((dict(sp), {}))
+                _expand_span(
+                    sp,
+                    top_res_attrs,
+                    inherited_trace_id=top_trace_id,
+                )
         return spans_out
 
-    spans_out.append((dict(obj), {}))
+    _expand_span(obj, top_res_attrs, inherited_trace_id=top_trace_id)
     return spans_out
 
 
@@ -1013,12 +1370,18 @@ def _normalize_otel_message(
     raw_msg: Mapping[str, Any], idx: int
 ) -> tuple[dict[str, Any] | None, list[tuple[dict[str, Any], str, Any]]]:
     """Normalize an OTel GenAI message (parts-based or OpenAI-style) to chat message + tool calls."""
+    if isinstance(raw_msg.get("message"), Mapping) and not raw_msg.get("role"):
+        raw_msg = raw_msg["message"]
     role = str(raw_msg.get("role") or "").strip().lower()
+    if role in ("tool-response", "tool_response", "tool_result"):
+        role = "tool"
     if not role:
         return None, []
     parsed_calls: list[tuple[dict[str, Any], str, Any]] = []
     text_parts: list[str] = []
-    tool_call_id = raw_msg.get("tool_call_id") or raw_msg.get("id")
+    tool_call_id = (
+        raw_msg.get("tool_call_id") or raw_msg.get("call_id") or raw_msg.get("id")
+    )
 
     parts = raw_msg.get("parts")
     if isinstance(parts, list):
@@ -1065,6 +1428,11 @@ def _normalize_otel_message(
     )
     msg: dict[str, Any] = {"role": role, "content": content_val}
     if role == "tool":
+        if not tool_call_id and content_val:
+            if m_cid := _TOOL_CALL_ID_PREFIX_RE.match(content_val):
+                extracted_cid = m_cid.group(1).strip("'\"")
+                if extracted_cid:
+                    tool_call_id = extracted_cid
         msg["tool_call_id"] = str(tool_call_id or f"call_{idx}")
     if parsed_calls:
         msg["tool_calls"] = [c[0] for c in parsed_calls]
@@ -1115,13 +1483,14 @@ def _extract_indexed_otel_messages(
 
 
 def _extract_otel_span_tools(attrs: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    norm_attrs = _normalize_openinference_span_attrs(attrs)
     for key in ("gen_ai.tool.definitions", "gen_ai.request.tools", "llm.tools"):
-        if key in attrs:
-            parsed = _maybe_parse_json(attrs[key])
+        if key in norm_attrs:
+            parsed = _maybe_parse_json(norm_attrs[key])
             if norm := _try_normalize_inline_tools(parsed):
                 return norm
     fn_buckets: dict[int, dict[str, Any]] = {}
-    for key, val in attrs.items():
+    for key, val in norm_attrs.items():
         if m := _OTEL_FUNC_DEF_KEY_RE.match(key):
             fn_buckets.setdefault(int(m.group(1)), {})[m.group(2)] = _maybe_parse_json(
                 val
@@ -1140,6 +1509,7 @@ def _extract_otel_span_io(
     list[tuple[dict[str, Any], list[tuple[dict[str, Any], str, Any]]]],
 ]:
     """Extract normalized ``(input_messages, output_messages_with_calls)`` from an OTel GenAI span."""
+    norm_attrs = _normalize_openinference_span_attrs(attrs)
     input_messages: list[dict[str, Any]] = []
     output_entries: list[
         tuple[dict[str, Any], list[tuple[dict[str, Any], str, Any]]]
@@ -1151,7 +1521,7 @@ def _extract_otel_span_io(
         "gen_ai.prompt.messages",
         "llm.input_messages",
     ):
-        raw_in = _maybe_parse_json(attrs.get(in_key))
+        raw_in = _maybe_parse_json(norm_attrs.get(in_key))
         if isinstance(raw_in, list):
             for idx, item in enumerate(raw_in):
                 if isinstance(item, Mapping):
@@ -1162,7 +1532,7 @@ def _extract_otel_span_io(
                 break
 
     for out_key in ("gen_ai.output.messages", "llm.output_messages"):
-        raw_out = _maybe_parse_json(attrs.get(out_key))
+        raw_out = _maybe_parse_json(norm_attrs.get(out_key))
         if isinstance(raw_out, list):
             for idx, item in enumerate(raw_out):
                 if isinstance(item, Mapping):
@@ -1178,13 +1548,13 @@ def _extract_otel_span_io(
     # 2. OpenLLMetry / OTel v1.26-v1.30 indexed gen_ai.prompt.* and gen_ai.completion.*
     if not input_messages:
         indexed_in = _extract_indexed_otel_messages(
-            attrs, _OTEL_PROMPT_KEY_RE, default_role="user"
+            norm_attrs, _OTEL_PROMPT_KEY_RE, default_role="user"
         )
         input_messages.extend(m for m, _ in indexed_in)
     if not output_entries:
         output_entries.extend(
             _extract_indexed_otel_messages(
-                attrs, _OTEL_COMPLETION_KEY_RE, default_role="assistant"
+                norm_attrs, _OTEL_COMPLETION_KEY_RE, default_role="assistant"
             )
         )
 
@@ -1200,8 +1570,8 @@ def _extract_otel_span_io(
         for e_idx, ev in enumerate(raw_events):
             if not isinstance(ev, Mapping):
                 continue
-            ev_name = str(ev.get("name") or "").strip().lower()
-            ev_attrs = _decode_otlp_attrs(ev.get("attributes"))
+            ev_name = str(ev.get("name") or ev.get("Name") or "").strip().lower()
+            ev_attrs = _decode_otlp_attrs(ev.get("attributes") or ev.get("Attributes"))
             body_raw = _maybe_parse_json(ev.get("body", ev_attrs.get("body")))
             body_map = dict(body_raw) if isinstance(body_raw, Mapping) else {}
             merged = {**body_map, **ev_attrs}
@@ -1258,23 +1628,432 @@ def _extract_otel_span_io(
     return input_messages, output_entries
 
 
+def _clean_otel_id(val: Any) -> str | None:
+    if isinstance(val, str):
+        cleaned = val.strip()
+        return cleaned if cleaned else None
+    if isinstance(val, int) and not isinstance(val, bool):
+        return str(val)
+    return None
+
+
+def _extract_otel_span_id(span: Mapping[str, Any]) -> str | None:
+    for cand in (span.get("span_id"), span.get("spanId")):
+        if sid := _clean_otel_id(cand):
+            return sid
+    ctx = span.get("context")
+    if isinstance(ctx, Mapping):
+        for cand in (ctx.get("span_id"), ctx.get("spanId")):
+            if sid := _clean_otel_id(cand):
+                return sid
+    return None
+
+
+def _extract_otel_parent_span_id(span: Mapping[str, Any]) -> str | None:
+    for cand in (span.get("parent_span_id"), span.get("parentSpanId")):
+        if pid := _clean_otel_id(cand):
+            return pid
+    parent_obj = span.get("parent")
+    if isinstance(parent_obj, Mapping):
+        for cand in (parent_obj.get("span_id"), parent_obj.get("spanId")):
+            if pid := _clean_otel_id(cand):
+                return pid
+    return None
+
+
+def _parse_iso_timestamp_ns(raw: str) -> int | None:
+    """Parse an ISO-8601 timestamp string into UTC integer nanoseconds."""
+    s = raw.strip()
+    if not s:
+        return None
+    norm = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    extra_ns = 0
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        m = _ISO_FRAC_OVERFLOW_RE.match(norm)
+        if not m:
+            return None
+        prefix, micro, extra, suffix = m.groups()
+        extra_digits = (extra + "000")[:3]
+        if not extra_digits.isdigit():
+            return None
+        extra_ns = int(extra_digits)
+        try:
+            dt = datetime.fromisoformat(f"{prefix}.{micro}{suffix}")
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    delta = dt - _EPOCH_UTC
+    return (
+        (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+    ) * 1_000 + extra_ns
+
+
 def _span_sort_key(
     item: tuple[int, dict[str, Any], dict[str, Any], str],
 ) -> tuple[int, int]:
     order_idx, span, _, _ = item
-    raw_ts = (
-        span.get("start_time_unix_nano")
-        or span.get("startTimeUnixNano")
-        or span.get("start_time")
-    )
-    if isinstance(raw_ts, int):
-        return (raw_ts, order_idx)
-    if isinstance(raw_ts, str):
-        try:
-            return (int(raw_ts), order_idx)
-        except ValueError:
-            pass
+    for key in (
+        "start_time_unix_nano",
+        "startTimeUnixNano",
+        "start_time",
+        "startTime",
+        "timestamp",
+    ):
+        raw_ts = span.get(key)
+        if raw_ts is None:
+            continue
+        if isinstance(raw_ts, int) and not isinstance(raw_ts, bool):
+            return (raw_ts, order_idx)
+        if isinstance(raw_ts, str):
+            s = raw_ts.strip()
+            if not s:
+                continue
+            try:
+                return (int(s), order_idx)
+            except ValueError:
+                pass
+            iso_ns = _parse_iso_timestamp_ns(s)
+            if iso_ns is not None:
+                return (iso_ns, order_idx)
     return (0, order_idx)
+
+
+def _extract_otel_span_name(span: Mapping[str, Any]) -> str | None:
+    for key in ("span_name", "name"):
+        raw = span.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
+def _is_generic_otel_span_name(name: str) -> bool:
+    cleaned = name.strip()
+    if not cleaned:
+        return True
+    low = cleaned.lower()
+    if low in _GENERIC_OTEL_SPAN_NAMES:
+        return True
+    return bool(_GENERIC_STEP_SPAN_RE.match(cleaned))
+
+
+def _is_otel_tool_span(attrs: Mapping[str, Any]) -> bool:
+    oi_kind = str(attrs.get("openinference.span.kind") or "").strip().upper()
+    if oi_kind == "TOOL":
+        return True
+    if oi_kind == "LLM":
+        return False
+    op_name = str(attrs.get("gen_ai.operation.name") or "").strip().lower()
+    if op_name == "execute_tool":
+        return True
+    if ("tool.name" in attrs or "gen_ai.tool.name" in attrs) and op_name not in (
+        "chat",
+        "text_completion",
+        "generate_content",
+        "embeddings",
+    ):
+        return True
+    return False
+
+
+def _is_otel_llm_span(attrs: Mapping[str, Any]) -> bool:
+    if _is_otel_tool_span(attrs):
+        return False
+    oi_kind = str(attrs.get("openinference.span.kind") or "").strip().upper()
+    if oi_kind and oi_kind != "LLM":
+        return False
+    op_name = str(attrs.get("gen_ai.operation.name") or "").strip().lower()
+    if op_name == "execute_tool":
+        return False
+    return True
+
+
+def _truncate_concise(text: str, max_chars: int) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= max_chars:
+        return collapsed
+    return collapsed[: max_chars - 3].rstrip() + "..."
+
+
+def _extract_otel_tool_span_error(
+    span: Mapping[str, Any],
+    attrs: Mapping[str, Any],
+) -> str | None:
+    """Return a concise ``<= 160`` char error string when a ``TOOL`` span failed, else ``None``."""
+    status_obj = span.get("status")
+    status_map = status_obj if isinstance(status_obj, Mapping) else {}
+
+    raw_codes = (
+        span.get("status_code"),
+        span.get("statusCode"),
+        status_map.get("code"),
+        status_map.get("status_code"),
+        status_map.get("statusCode"),
+        attrs.get("otel.status_code"),
+    )
+    has_error_status = False
+    for code in raw_codes:
+        if isinstance(code, bool) or code is None:
+            continue
+        if isinstance(code, int) and code == 2:
+            has_error_status = True
+            break
+        if isinstance(code, str) and code.strip().upper() in (
+            "ERROR",
+            "STATUS_CODE_ERROR",
+            "2",
+        ):
+            has_error_status = True
+            break
+
+    status_msg = ""
+    for msg_cand in (
+        span.get("status_message"),
+        span.get("statusMessage"),
+        status_map.get("message"),
+        status_map.get("description"),
+        attrs.get("otel.status_description"),
+    ):
+        if isinstance(msg_cand, str) and msg_cand.strip():
+            status_msg = msg_cand.strip()
+            break
+
+    has_exception_event = False
+    exc_detail = ""
+    raw_events = span.get("events")
+    if isinstance(raw_events, list):
+        for ev in raw_events:
+            if not isinstance(ev, Mapping):
+                continue
+            ev_name = str(ev.get("name") or ev.get("Name") or "").strip().lower()
+            ev_attrs = _decode_otlp_attrs(ev.get("attributes") or ev.get("Attributes"))
+            ev_exc_type = str(ev_attrs.get("exception.type") or "").strip()
+            ev_exc_msg = str(ev_attrs.get("exception.message") or "").strip()
+            if ev_name == "exception" or ev_exc_type or ev_exc_msg:
+                has_exception_event = True
+                if not exc_detail:
+                    if ev_exc_type and ev_exc_msg:
+                        if ev_exc_msg.lower().startswith(ev_exc_type.lower()):
+                            exc_detail = ev_exc_msg
+                        else:
+                            exc_detail = f"{ev_exc_type}: {ev_exc_msg}"
+                    else:
+                        exc_detail = ev_exc_msg or ev_exc_type or "exception"
+
+    err_type = str(
+        attrs.get("error.type") or attrs.get("exception.type") or ""
+    ).strip()
+    err_msg = str(
+        attrs.get("error.message") or attrs.get("exception.message") or ""
+    ).strip()
+    attr_detail = ""
+    if err_type and err_msg:
+        attr_detail = (
+            err_msg
+            if err_msg.lower().startswith(err_type.lower())
+            else f"{err_type}: {err_msg}"
+        )
+    elif err_msg or err_type:
+        attr_detail = err_msg or err_type
+
+    if not (has_error_status or has_exception_event or bool(err_type)):
+        return None
+
+    tool_name = (
+        _clean_otel_id(attrs.get("tool.name"))
+        or _clean_otel_id(attrs.get("gen_ai.tool.name"))
+        or _extract_otel_span_name(span)
+        or "tool"
+    )
+    detail = (
+        (status_msg if has_error_status and status_msg else "")
+        or exc_detail
+        or attr_detail
+        or status_msg
+        or "tool execution error"
+    )
+    detail_clean = " ".join(detail.split())
+    if detail_clean.lower().startswith(f"{tool_name.lower()}:"):
+        combined = detail_clean
+    else:
+        combined = f"{tool_name}: {detail_clean}"
+    return _truncate_concise(combined, _MAX_TOOL_SPAN_ERROR_CHARS)
+
+
+def _resolve_otel_node_and_agent_labels(
+    span: Mapping[str, Any],
+    attrs: Mapping[str, Any],
+    span_by_id: Mapping[str, Mapping[str, Any]],
+    span_attrs_by_id: Mapping[str, Mapping[str, Any]],
+    span_parent_map: Mapping[str, str],
+) -> tuple[str | None, str | None, str | None]:
+    """Return ``(span_name, node_name, agent_name)`` from explicit attrs or enclosing ancestors."""
+    span_name = _extract_otel_span_name(span)
+
+    def _first_attr(src: Mapping[str, Any], keys: tuple[str, ...]) -> str | None:
+        for k in keys:
+            raw = src.get(k)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+        return None
+
+    agent_name = _first_attr(attrs, _OTEL_AGENT_ATTR_KEYS)
+    node_name = _first_attr(attrs, _OTEL_NODE_ATTR_KEYS) or agent_name
+
+    if node_name is None or agent_name is None:
+        own_sid = _extract_otel_span_id(span)
+        cur_parent = _extract_otel_parent_span_id(span)
+        visited: set[str] = {own_sid} if own_sid else set()
+        anc_explicit_agent: str | None = None
+        anc_explicit_node: str | None = None
+        anc_agent_span_name: str | None = None
+        anc_chain_span_name: str | None = None
+        anc_other_span_name: str | None = None
+
+        while cur_parent and cur_parent not in visited:
+            visited.add(cur_parent)
+            anc_span = span_by_id.get(cur_parent)
+            anc_attrs = span_attrs_by_id.get(cur_parent, {})
+            if anc_span is not None:
+                if anc_explicit_agent is None:
+                    anc_explicit_agent = _first_attr(anc_attrs, _OTEL_AGENT_ATTR_KEYS)
+                if anc_explicit_node is None:
+                    anc_explicit_node = _first_attr(anc_attrs, _OTEL_NODE_ATTR_KEYS)
+                anc_name = _extract_otel_span_name(anc_span)
+                if anc_name and not _is_generic_otel_span_name(anc_name):
+                    anc_kind = (
+                        str(anc_attrs.get("openinference.span.kind") or "")
+                        .strip()
+                        .upper()
+                    )
+                    if anc_kind == "AGENT" and anc_agent_span_name is None:
+                        anc_agent_span_name = anc_name
+                    elif anc_kind == "CHAIN" and anc_chain_span_name is None:
+                        anc_chain_span_name = anc_name
+                    elif (
+                        anc_kind not in ("LLM", "TOOL")
+                        and anc_other_span_name is None
+                    ):
+                        anc_other_span_name = anc_name
+            cur_parent = span_parent_map.get(cur_parent)
+
+        if agent_name is None:
+            agent_name = anc_explicit_agent or anc_agent_span_name
+        if node_name is None:
+            node_name = (
+                anc_explicit_node
+                or anc_chain_span_name
+                or anc_explicit_agent
+                or anc_agent_span_name
+                or anc_other_span_name
+            )
+
+    if node_name is None and span_name and not _is_generic_otel_span_name(span_name):
+        node_name = span_name
+
+    return span_name, node_name, agent_name
+
+
+def _project_tool_span_errors(
+    trace_recs: Sequence[CheckpointRecordV1],
+    failing_tool_spans: Sequence[
+        tuple[int, str | None, str | None, str | None, str | None, str]
+    ],
+) -> list[CheckpointRecordV1]:
+    """Attach up to 3 concise ``tool_span_errors`` onto each triggering LLM checkpoint."""
+    if not failing_tool_spans or not trace_recs:
+        return list(trace_recs)
+
+    errors_by_ckpt: dict[str, list[str]] = {}
+    for (
+        tool_idx,
+        tool_call_id,
+        tool_parent_id,
+        tool_name,
+        tool_span_name,
+        err_msg,
+    ) in failing_tool_spans:
+        target: CheckpointRecordV1 | None = None
+
+        # 1. Exact tool_call_id match against emitted_tool_call_ids
+        if tool_call_id:
+            preceding_hits = [
+                rec
+                for rec in trace_recs
+                if rec.turn_index <= tool_idx
+                and tool_call_id in (rec.metadata.get("emitted_tool_call_ids") or ())
+            ]
+            if preceding_hits:
+                target = preceding_hits[-1]
+            else:
+                any_hits = [
+                    rec
+                    for rec in trace_recs
+                    if tool_call_id
+                    in (rec.metadata.get("emitted_tool_call_ids") or ())
+                ]
+                if any_hits:
+                    target = any_hits[0]
+
+        # 2. Nearest preceding LLM checkpoint sharing parent_span_id (or direct parent LLM span)
+        if target is None and tool_parent_id:
+            direct_hits = [
+                rec
+                for rec in trace_recs
+                if rec.turn_index < tool_idx
+                and _clean_otel_id(rec.metadata.get("span_id")) == tool_parent_id
+            ]
+            if direct_hits:
+                target = direct_hits[-1]
+            else:
+                sibling_hits = [
+                    rec
+                    for rec in trace_recs
+                    if rec.turn_index < tool_idx
+                    and _clean_otel_id(rec.metadata.get("parent_span_id"))
+                    == tool_parent_id
+                ]
+                if sibling_hits:
+                    target = sibling_hits[-1]
+
+        # 3. Nearest preceding LLM checkpoint invoking tool.name
+        if target is None and (tool_name or tool_span_name):
+            name_targets = {
+                n.lower()
+                for n in (tool_name, tool_span_name)
+                if isinstance(n, str) and n.strip()
+            }
+            tool_hits = [
+                rec
+                for rec in trace_recs
+                if rec.turn_index < tool_idx
+                and any(et.lower() in name_targets for et in rec.expected_tools)
+            ]
+            if tool_hits:
+                target = tool_hits[-1]
+
+        if target is not None:
+            bucket = errors_by_ckpt.setdefault(target.checkpoint_id, [])
+            if err_msg not in bucket and len(bucket) < _MAX_TOOL_SPAN_ERRORS:
+                bucket.append(err_msg)
+
+    if not errors_by_ckpt:
+        return list(trace_recs)
+
+    projected: list[CheckpointRecordV1] = []
+    for rec in trace_recs:
+        errs = errors_by_ckpt.get(rec.checkpoint_id)
+        if errs:
+            updated_meta = dict(rec.metadata)
+            updated_meta["tool_span_errors"] = list(errs[:_MAX_TOOL_SPAN_ERRORS])
+            projected.append(rec.model_copy(update={"metadata": updated_meta}))
+        else:
+            projected.append(rec)
+    return projected
 
 
 def import_otel_genai(
@@ -1282,6 +2061,7 @@ def import_otel_genai(
     *,
     default_slice_id: str = "default",
     deduplicate: bool = True,
+    include_text_turns: bool = False,
     tools_path: Path | None = None,
     tools: Sequence[dict[str, Any]] | None = None,
     rules_path: Path | None = None,
@@ -1290,7 +2070,7 @@ def import_otel_genai(
     holdout_fraction: float = 0.5,
     seed: int = 42,
 ) -> ImportReport:
-    """Import OpenTelemetry GenAI semantic convention JSONL spans (flat or OTLP ``resourceSpans``)."""
+    """Import OpenTelemetry GenAI & OpenInference v0.1 JSON/JSONL spans (flat, nested, or OTLP)."""
     attached_tools = _resolve_attached_tools(tools_path, tools)
     resolved_rules = _resolve_rubric_rules(rules_path, rules)
 
@@ -1321,12 +2101,14 @@ def import_otel_genai(
         if not path.is_file():
             skipped.append({"session": path.stem, "reason": f"File not found: {path}"})
             continue
-        raw_objs = _read_ndjson(path, path.name, skipped)
+        raw_objs = _read_json_or_ndjson(path, path.name, skipped)
         if raw_objs is None:
             continue
         for obj in raw_objs:
             for span, res_attrs in _iter_otel_spans(obj):
-                attrs = {**res_attrs, **_decode_otlp_attrs(span.get("attributes"))}
+                attrs = _normalize_openinference_span_attrs(
+                    _extract_otel_span_attrs(span, res_attrs)
+                )
                 ctx = span.get("context")
                 ctx_trace = ctx.get("trace_id") if isinstance(ctx, Mapping) else None
                 raw_tid = (
@@ -1349,15 +2131,54 @@ def import_otel_genai(
 
     for trace_id, span_items in by_trace.items():
         ordered_spans = sorted(span_items, key=_span_sort_key)
+        span_parent_map: dict[str, str] = {}
+        span_by_id: dict[str, Mapping[str, Any]] = {}
+        span_attrs_by_id: dict[str, Mapping[str, Any]] = {}
+        for _, raw_span, raw_attrs, _ in ordered_spans:
+            sp_sid = _extract_otel_span_id(raw_span)
+            sp_pid = _extract_otel_parent_span_id(raw_span)
+            if sp_sid:
+                if sp_sid not in span_by_id:
+                    span_by_id[sp_sid] = raw_span
+                    span_attrs_by_id[sp_sid] = raw_attrs
+                if sp_pid and sp_sid != sp_pid:
+                    span_parent_map[sp_sid] = sp_pid
+
         emitted: list[CheckpointRecordV1] = []
         fallback: CheckpointRecordV1 | None = None
         active_skill: str | None = None
         running_history: list[dict[str, Any]] = []
+        failing_tool_spans: list[
+            tuple[int, str | None, str | None, str | None, str | None, str]
+        ] = []
         cur_tools = (
             copy.deepcopy(attached_tools) if attached_tools is not None else None
         )
 
         for s_idx, (_, span, attrs, source_file) in enumerate(ordered_spans):
+            if _is_otel_tool_span(attrs):
+                if err_str := _extract_otel_tool_span_error(span, attrs):
+                    t_call_id = (
+                        _clean_otel_id(attrs.get("tool.call.id"))
+                        or _clean_otel_id(attrs.get("gen_ai.tool.call.id"))
+                        or _clean_otel_id(attrs.get("call_id"))
+                        or _clean_otel_id(attrs.get("tool_call_id"))
+                        or _clean_otel_id(span.get("tool_call_id"))
+                        or _clean_otel_id(span.get("call_id"))
+                    )
+                    t_parent_id = _extract_otel_parent_span_id(span)
+                    t_name = _clean_otel_id(attrs.get("tool.name")) or _clean_otel_id(
+                        attrs.get("gen_ai.tool.name")
+                    )
+                    t_span_name = _extract_otel_span_name(span)
+                    failing_tool_spans.append(
+                        (s_idx, t_call_id, t_parent_id, t_name, t_span_name, err_str)
+                    )
+                continue
+
+            if not _is_otel_llm_span(attrs):
+                continue
+
             span_tools = _extract_otel_span_tools(attrs)
             if span_tools is not None:
                 cur_tools = span_tools
@@ -1393,17 +2214,36 @@ def import_otel_genai(
                 "gen_ai.response.model"
             ):
                 meta["gen_ai_request_model"] = str(raw_model)
-            if raw_span_id := span.get("span_id") or span.get("spanId"):
-                meta["span_id"] = str(raw_span_id)
+            if span_id := _extract_otel_span_id(span):
+                meta["span_id"] = span_id
+            if parent_span_id := _extract_otel_parent_span_id(span):
+                meta["parent_span_id"] = parent_span_id
+
+            span_name, node_name, agent_name = _resolve_otel_node_and_agent_labels(
+                span, attrs, span_by_id, span_attrs_by_id, span_parent_map
+            )
+            if span_name:
+                meta["span_name"] = span_name
+            if node_name:
+                meta["node_name"] = node_name
+            if agent_name:
+                meta["agent_name"] = agent_name
 
             names: list[str] = []
+            emitted_tool_call_ids: list[str] = []
             skill_hit: str | None = None
             out_msgs_only: list[dict[str, Any]] = []
             for out_msg, calls in out_entries:
                 out_msgs_only.append(out_msg)
-                for _, nm, args in calls:
+                for call_obj, nm, args in calls:
                     names.append(nm)
+                    if cid := _clean_otel_id(call_obj.get("id")):
+                        if cid not in emitted_tool_call_ids:
+                            emitted_tool_call_ids.append(cid)
                     skill_hit = skill_hit or _detect_skill(nm, args)
+
+            if emitted_tool_call_ids:
+                meta["emitted_tool_call_ids"] = emitted_tool_call_ids
 
             if names:
                 slc = (
@@ -1441,6 +2281,25 @@ def import_otel_genai(
                 )
                 if skill_hit:
                     active_skill = skill_hit
+            elif out_entries and include_text_turns:
+                slc = (
+                    f"L2_execution:{active_skill}"
+                    if active_skill
+                    else default_slice_id
+                )
+                emitted.append(
+                    CheckpointRecordV1(
+                        checkpoint_id=f"{trace_id}_t{s_idx}",
+                        session_id=trace_id,
+                        slice_id=slc,
+                        turn_index=s_idx,
+                        messages=copy.deepcopy(turn_history),
+                        tools=copy.deepcopy(cur_tools),
+                        expected_skill=active_skill,
+                        should_trigger_skill=False if active_skill is None else None,
+                        metadata=meta,
+                    )
+                )
             elif out_entries and fallback is None:
                 fallback = CheckpointRecordV1(
                     checkpoint_id=f"{trace_id}_t{s_idx}",
@@ -1465,8 +2324,41 @@ def import_otel_genai(
                 }
             )
             continue
+
+        trace_recs = _project_tool_span_errors(trace_recs, failing_tool_spans)
+
+        ckpt_by_span_id: dict[str, str] = {}
+        for rec in trace_recs:
+            rec_sid = _clean_otel_id(rec.metadata.get("span_id"))
+            if rec_sid and rec_sid not in ckpt_by_span_id:
+                ckpt_by_span_id[rec_sid] = rec.checkpoint_id
+
+        linked_trace_recs: list[CheckpointRecordV1] = []
+        for rec in trace_recs:
+            rec_sid = _clean_otel_id(rec.metadata.get("span_id"))
+            cur_parent = _clean_otel_id(rec.metadata.get("parent_span_id"))
+            visited: set[str] = {rec_sid} if rec_sid else set()
+            ancestor_ckpt_id: str | None = None
+            while cur_parent and cur_parent not in visited:
+                visited.add(cur_parent)
+                if (
+                    cur_parent in ckpt_by_span_id
+                    and ckpt_by_span_id[cur_parent] != rec.checkpoint_id
+                ):
+                    ancestor_ckpt_id = ckpt_by_span_id[cur_parent]
+                    break
+                cur_parent = span_parent_map.get(cur_parent)
+            if ancestor_ckpt_id is not None:
+                updated_meta = dict(rec.metadata)
+                updated_meta["parent_checkpoint_ids"] = [ancestor_ckpt_id]
+                linked_trace_recs.append(
+                    rec.model_copy(update={"metadata": updated_meta})
+                )
+            else:
+                linked_trace_recs.append(rec)
+
         sessions.add(trace_id)
-        all_recs.extend(trace_recs)
+        all_recs.extend(linked_trace_recs)
 
     deduped, dropped = _dedupe(all_recs, deduplicate)
     if not deduped:
@@ -1484,9 +2376,12 @@ def import_otel_genai(
             holdout_fraction=holdout_fraction,
             seed=seed,
             out_dir=out_dir,
+            allow_multi_turn_per_slice=not deduplicate,
         )
     import_mode, warnings = _build_import_metadata(
-        deduped, rules_matched_checkpoints=matched_rules_count
+        deduped,
+        rules_matched_checkpoints=matched_rules_count,
+        deduplicated_count=dropped,
     )
     return ImportReport(
         source_format="otel_genai",
@@ -1539,6 +2434,7 @@ def split_screen_holdout(
     holdout_fraction: float = 0.5,
     seed: int = 42,
     out_dir: Path | None = None,
+    allow_multi_turn_per_slice: bool = False,
 ) -> SplitResult:
     """Deterministically stratify checkpoints by ``session_id`` with zero cross-split overlap."""
     if not (0.0 < holdout_fraction < 1.0):
@@ -1551,14 +2447,23 @@ def split_screen_holdout(
             ErrorCode.IMPORT_ERROR, "Cannot split an empty checkpoint sequence."
         )
     seen_pairs: set[tuple[str, str]] = set()
+    seen_ckpt_ids: set[str] = set()
     by_session: dict[str, list[CheckpointRecordV1]] = {}
     for rec in checkpoints:
-        if (pair := (rec.session_id, rec.slice_id)) in seen_pairs:
-            raise AgentHarnessError.from_code(
-                ErrorCode.SPLIT_LEAKAGE,
-                f"Duplicate checkpoint for (session_id, slice_id)={pair!r}.",
-            )
-        seen_pairs.add(pair)
+        if allow_multi_turn_per_slice:
+            if rec.checkpoint_id in seen_ckpt_ids:
+                raise AgentHarnessError.from_code(
+                    ErrorCode.SPLIT_LEAKAGE,
+                    f"Duplicate checkpoint_id={rec.checkpoint_id!r}.",
+                )
+            seen_ckpt_ids.add(rec.checkpoint_id)
+        else:
+            if (pair := (rec.session_id, rec.slice_id)) in seen_pairs:
+                raise AgentHarnessError.from_code(
+                    ErrorCode.SPLIT_LEAKAGE,
+                    f"Duplicate checkpoint for (session_id, slice_id)={pair!r}.",
+                )
+            seen_pairs.add(pair)
         by_session.setdefault(rec.session_id, []).append(rec)
     if len(by_session) < 2:
         raise AgentHarnessError.from_code(

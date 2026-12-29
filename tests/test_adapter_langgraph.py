@@ -1262,3 +1262,322 @@ def test_langmem_build_payload_rejects_drifted_stale_store_header_and_no_mutatio
         adapter.build_payload("memory/store.json", mod_text, base_text, orig_msgs, None)
     assert exc_stale.value.code == ErrorCode.SPAN_NOT_FOUND
     assert json.dumps(orig_msgs) == orig_copy
+
+
+def test_langgraph_langsmith_and_otel_preserve_parent_lineage_and_wrapper_compression(
+    tmp_path: Path,
+) -> None:
+    # A. LangSmith run-tree: LLM -> tool wrapper -> chain wrapper -> child LLM,
+    # plus sibling chain LLM without an ancestor LLM run.
+    ls_runs = [
+        {
+            "id": "root_graph",
+            "trace_id": "tr_ls_lin",
+            "name": "LangGraph",
+            "run_type": "chain",
+            "start_time": "2026-12-28T10:00:00Z",
+            "extra": {"metadata": {"thread_id": "th_ls_lin"}},
+        },
+        {
+            "id": "run_llm_router",
+            "parent_run_id": "root_graph",
+            "trace_id": "tr_ls_lin",
+            "name": "ChatOpenAI",
+            "run_type": "llm",
+            "start_time": "2026-12-28T10:00:01Z",
+            "extra": {"metadata": {"langgraph_node": "router_node"}},
+            "inputs": {"messages": [{"role": "user", "content": "Inspect orders"}]},
+            "outputs": {
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc_route_1",
+                                "name": "route_ticket",
+                                "args": {"queue": "analytics"},
+                            }
+                        ],
+                    }
+                ]
+            },
+        },
+        {
+            "id": "run_tool_wrap",
+            "parent_run_id": "run_llm_router",
+            "trace_id": "tr_ls_lin",
+            "name": "route_ticket",
+            "run_type": "tool",
+            "start_time": "2026-12-28T10:00:02Z",
+        },
+        {
+            "id": "run_chain_wrap",
+            "parent_run_id": "run_tool_wrap",
+            "trace_id": "tr_ls_lin",
+            "name": "sql_node",
+            "run_type": "chain",
+            "start_time": "2026-12-28T10:00:03Z",
+            "extra": {"metadata": {"langgraph_node": "sql_node"}},
+        },
+        {
+            "id": "run_llm_sql",
+            "parent_run_id": "run_chain_wrap",
+            "trace_id": "tr_ls_lin",
+            "name": "ChatOpenAI",
+            "run_type": "llm",
+            "start_time": "2026-12-28T10:00:04Z",
+            "inputs": {
+                "messages": [
+                    {"role": "user", "content": "Inspect orders"},
+                    {
+                        "role": "tool",
+                        "tool_call_id": "tc_route_1",
+                        "content": "routed",
+                    },
+                ]
+            },
+            "outputs": {
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc_sql_1",
+                                "name": "describe_table",
+                                "args": {"table": "analytics.orders"},
+                            }
+                        ],
+                    }
+                ]
+            },
+        },
+        {
+            "id": "run_chain_review",
+            "parent_run_id": "root_graph",
+            "trace_id": "tr_ls_lin",
+            "name": "review_node",
+            "run_type": "chain",
+            "start_time": "2026-12-28T10:00:05Z",
+            "extra": {"metadata": {"langgraph_node": "review_node"}},
+        },
+        {
+            "id": "run_llm_review",
+            "parent_run_id": "run_chain_review",
+            "trace_id": "tr_ls_lin",
+            "name": "ChatOpenAI",
+            "run_type": "llm",
+            "start_time": "2026-12-28T10:00:06Z",
+            "inputs": {"messages": [{"role": "user", "content": "Summarize result"}]},
+            "outputs": {
+                "messages": [{"role": "assistant", "content": "All checks passed."}]
+            },
+        },
+    ]
+    ls_path = tmp_path / "ls_lineage.jsonl"
+    ls_path.write_text(
+        "".join(json.dumps(r) + "\n" for r in ls_runs), encoding="utf-8"
+    )
+
+    ls_rep = import_langgraph_traces(ls_path, deduplicate=False)
+    by_slice = {cp.slice_id: cp for cp in ls_rep.checkpoints}
+    cp_router = by_slice["router_node"]
+    cp_sql = by_slice["sql_node"]
+    cp_review = by_slice["review_node"]
+
+    assert cp_router.metadata["run_id"] == "run_llm_router"
+    assert cp_router.metadata["parent_run_id"] == "root_graph"
+    assert "parent_checkpoint_ids" not in cp_router.metadata
+    assert cp_router.metadata["emitted_tool_call_ids"] == ["tc_route_1"]
+
+    assert cp_sql.metadata["run_id"] == "run_llm_sql"
+    assert cp_sql.metadata["parent_run_id"] == "run_chain_wrap"
+    assert cp_sql.metadata["parent_checkpoint_ids"] == [cp_router.checkpoint_id]
+    assert cp_sql.metadata["emitted_tool_call_ids"] == ["tc_sql_1"]
+
+    assert cp_review.metadata["run_id"] == "run_llm_review"
+    assert cp_review.metadata["parent_run_id"] == "run_chain_review"
+    assert "parent_checkpoint_ids" not in cp_review.metadata
+    assert "emitted_tool_call_ids" not in cp_review.metadata
+
+    # B. LangGraph OTel (OpenInference + non-LLM wrapper span) preserves parent_span_id,
+    # compressed parent_checkpoint_ids, and emitted_tool_call_ids.
+    otel_spans = [
+        {
+            "trace_id": "tr_lg_otel_lin",
+            "span_id": "sp_oi_router",
+            "start_time_unix_nano": 1000,
+            "attributes": {
+                "langgraph.thread_id": "th_otel_lin",
+                "langgraph_node": "router_node",
+                "llm.input_messages.0.message.role": "user",
+                "llm.input_messages.0.message.content": "Route analytics query",
+                "llm.output_messages.0.message.role": "assistant",
+                "llm.output_messages.0.message.tool_calls.0.tool_call.id": "oi_tc_1",
+                "llm.output_messages.0.message.tool_calls.0.tool_call.function.name": "route_ticket",
+                "llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments": '{"queue": "analytics"}',
+            },
+        },
+        {
+            "trace_id": "tr_lg_otel_lin",
+            "span_id": "sp_oi_wrap",
+            "parent_span_id": "sp_oi_router",
+            "start_time_unix_nano": 1500,
+            "attributes": {"langgraph.thread_id": "th_otel_lin"},
+        },
+        {
+            "trace_id": "tr_lg_otel_lin",
+            "span_id": "sp_oi_sql",
+            "parent_span_id": "sp_oi_wrap",
+            "start_time_unix_nano": 2000,
+            "attributes": {
+                "langgraph.thread_id": "th_otel_lin",
+                "langgraph_node": "sql_node",
+                "llm.input_messages.0.message.role": "user",
+                "llm.input_messages.0.message.content": "Describe orders table",
+                "llm.output_messages.0.message.role": "assistant",
+                "llm.output_messages.0.message.tool_calls.0.tool_call.id": "oi_tc_2",
+                "llm.output_messages.0.message.tool_calls.0.tool_call.function.name": "describe_table",
+                "llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments": '{"table": "analytics.orders"}',
+            },
+        },
+    ]
+    otel_path = tmp_path / "lg_otel_lineage.jsonl"
+    otel_path.write_text(
+        "".join(json.dumps(s) + "\n" for s in otel_spans), encoding="utf-8"
+    )
+
+    otel_rep = import_langgraph_traces(otel_path, deduplicate=False)
+    otel_by_slice = {cp.slice_id: cp for cp in otel_rep.checkpoints}
+    otel_router = otel_by_slice["router_node"]
+    otel_sql = otel_by_slice["sql_node"]
+
+    assert otel_router.session_id == "th_otel_lin"
+    assert "parent_span_id" not in otel_router.metadata
+    assert "parent_checkpoint_ids" not in otel_router.metadata
+    assert otel_router.metadata["emitted_tool_call_ids"] == ["oi_tc_1"]
+
+    assert otel_sql.session_id == "th_otel_lin"
+    assert otel_sql.metadata["parent_span_id"] == "sp_oi_wrap"
+    assert otel_sql.metadata["parent_checkpoint_ids"] == [otel_router.checkpoint_id]
+    assert otel_sql.metadata["emitted_tool_call_ids"] == ["oi_tc_2"]
+
+
+def test_import_langgraph_otel_pretty_json_child_spans_span_attributes_and_text_turns(
+    tmp_path: Path,
+) -> None:
+    """LangGraph OTel adapter reuses shared pretty-JSON, child_spans, span_attributes, and OpenInference helpers."""
+    trace_dir = tmp_path / "lg_nested"
+    trace_dir.mkdir()
+    for idx in range(2):
+        doc = {
+            "trace_id": f"tr_lg_nested_{idx}",
+            "spans": [
+                {
+                    "span_id": f"sp_graph_{idx}",
+                    "span_name": "graph_root",
+                    "timestamp": f"2025-03-19T20:0{idx}:00Z",
+                    "span_attributes": {
+                        "openinference.span.kind": "CHAIN",
+                        "langgraph.thread_id": f"thread_nested_{idx}",
+                    },
+                    "child_spans": [
+                        {
+                            "span_id": f"sp_plan_node_{idx}",
+                            "span_name": "planner_node",
+                            "timestamp": f"2025-03-19T20:0{idx}:01Z",
+                            "span_attributes": {
+                                "openinference.span.kind": "CHAIN",
+                                "langgraph_node": "planner_node",
+                            },
+                            "child_spans": [
+                                {
+                                    "span_id": f"sp_llm_plan_{idx}",
+                                    "span_name": "LiteLLMModel.__call__",
+                                    "timestamp": f"2025-03-19T20:0{idx}:02Z",
+                                    "span_attributes": {
+                                        "openinference.span.kind": "LLM",
+                                        "llm.model_name": "gpt-4o-mini",
+                                        "llm.input_messages.0.message.role": "user",
+                                        "llm.input_messages.0.message.content": f"Plan query {idx}",
+                                        "llm.output_messages.0.message.role": "assistant",
+                                        "llm.output_messages.0.message.content": f"Draft plan {idx}",
+                                    },
+                                }
+                            ],
+                        },
+                        {
+                            "span_id": f"sp_sql_node_{idx}",
+                            "span_name": "sql_node",
+                            "timestamp": f"2025-03-19T20:0{idx}:03Z",
+                            "span_attributes": {
+                                "openinference.span.kind": "CHAIN",
+                                "langgraph_node": "sql_node",
+                            },
+                            "child_spans": [
+                                {
+                                    "span_id": f"sp_llm_sql_{idx}",
+                                    "span_name": "LiteLLMModel.__call__",
+                                    "timestamp": f"2025-03-19T20:0{idx}:04Z",
+                                    "span_attributes": {
+                                        "openinference.span.kind": "LLM",
+                                        "llm.input_messages.0.message.role": "user",
+                                        "llm.input_messages.0.message.content": f"Inspect table t_{idx}",
+                                        "llm.output_messages.0.message.role": "assistant",
+                                        "llm.output_messages.0.message.tool_calls.0.tool_call.id": f"tc_lg_{idx}",
+                                        "llm.output_messages.0.message.tool_calls.0.tool_call.function.name": "describe_table",
+                                        "llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments": '{"table": "orders"}',
+                                    },
+                                },
+                                {
+                                    "span_id": f"sp_tool_err_{idx}",
+                                    "span_name": "DescribeTableTool",
+                                    "timestamp": f"2025-03-19T20:0{idx}:05Z",
+                                    "status_code": "Error",
+                                    "status_message": "TableNotFoundError: orders",
+                                    "span_attributes": {
+                                        "openinference.span.kind": "TOOL",
+                                        "tool.name": "describe_table",
+                                        "tool.call.id": f"tc_lg_{idx}",
+                                    },
+                                },
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        (trace_dir / f"trace_{idx}.json").write_text(
+            json.dumps(doc, indent=2), encoding="utf-8"
+        )
+
+    adapter = LangGraphTraceAdapter()
+    assert adapter.can_handle(trace_dir) is True
+
+    splits_dir = tmp_path / "lg_splits"
+    rep = adapter.import_traces(
+        trace_dir,
+        deduplicate=False,
+        include_text_turns=True,
+        out_dir=splits_dir,
+    )
+    assert rep.source_format == "langgraph_otel_genai"
+    assert rep.sessions_imported == 2
+    assert len(rep.checkpoints) == 4
+    by_key = {(c.session_id, c.slice_id): c for c in rep.checkpoints}
+    assert ("thread_nested_0", "planner_node") in by_key
+    assert ("thread_nested_0", "sql_node") in by_key
+    sql_cp = by_key[("thread_nested_0", "sql_node")]
+    assert sql_cp.metadata["tool_span_errors"] == [
+        "describe_table: TableNotFoundError: orders"
+    ]
+    assert sql_cp.metadata["node_name"] == "sql_node"
+    assert sql_cp.metadata["langgraph_node"] == "sql_node"
+
+    screen_cps = load_checkpoints_jsonl(splits_dir / "screen.jsonl")
+    holdout_cps = load_checkpoints_jsonl(splits_dir / "holdout.jsonl")
+    assert {c.session_id for c in screen_cps}.isdisjoint(
+        {c.session_id for c in holdout_cps}
+    )
+    assert len(screen_cps) + len(holdout_cps) == 4

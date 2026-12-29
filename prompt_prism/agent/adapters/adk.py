@@ -20,13 +20,17 @@ from ..errors import AgentHarnessError, ErrorCode
 from ..importers import (
     ImportReport,
     _build_import_metadata,
-    _decode_otlp_attrs,
     _dedupe,
     _detect_skill,
+    _extract_otel_parent_span_id,
+    _extract_otel_span_attrs,
+    _extract_otel_span_id,
     _extract_otel_span_io,
     _extract_tool_param_schemas,
     _iter_otel_spans,
     _norm_call,
+    _normalize_openinference_span_attrs,
+    _read_json_or_ndjson,
     _read_ndjson,
     _resolve_attached_tools,
     _resolve_rubric_rules,
@@ -351,14 +355,19 @@ def _is_otel_object(obj: Any) -> bool:
         return True
     if isinstance(obj.get("spans"), list):
         return True
-    attrs = _decode_otlp_attrs(obj.get("attributes"))
+    attrs = _extract_otel_span_attrs(obj)
     if any(
-        k.startswith(("gen_ai.", "gcp.vertex.agent.", "adk.", "llm."))
+        k.startswith(("gen_ai.", "openinference.", "gcp.vertex.agent.", "adk.", "llm."))
         for k in attrs
     ):
         return True
     if ("trace_id" in obj or "traceId" in obj) and (
-        "attributes" in obj or "events" in obj
+        "attributes" in obj
+        or "span_attributes" in obj
+        or "spanAttributes" in obj
+        or "child_spans" in obj
+        or "childSpans" in obj
+        or "events" in obj
     ):
         return True
     return False
@@ -494,12 +503,14 @@ def _collect_otel_adk_span_enrichment(
     for path in paths:
         if not path.is_file():
             continue
-        raw_objs = _read_ndjson(path, path.name, dummy_skipped)
+        raw_objs = _read_json_or_ndjson(path, path.name, dummy_skipped)
         if raw_objs is None:
             continue
         for obj in raw_objs:
             for span, res_attrs in _iter_otel_spans(obj):
-                attrs = {**res_attrs, **_decode_otlp_attrs(span.get("attributes"))}
+                attrs = _normalize_openinference_span_attrs(
+                    _extract_otel_span_attrs(span, res_attrs)
+                )
                 ctx = span.get("context")
                 ctx_trace = ctx.get("trace_id") if isinstance(ctx, Mapping) else None
                 raw_tid = (
@@ -522,6 +533,16 @@ def _collect_otel_adk_span_enrichment(
 
     for trace_id, span_items in by_trace.items():
         ordered = sorted(span_items, key=_span_sort_key)
+        span_parent_map: dict[str, str] = {}
+        span_attrs_map: dict[str, dict[str, Any]] = {}
+        for _, raw_span, raw_attrs, _ in ordered:
+            sp_sid = _extract_otel_span_id(raw_span)
+            sp_pid = _extract_otel_parent_span_id(raw_span)
+            if sp_sid:
+                span_attrs_map.setdefault(sp_sid, raw_attrs)
+                if sp_pid and sp_pid != sp_sid:
+                    span_parent_map[sp_sid] = sp_pid
+
         for s_idx, (_, span, attrs, _src) in enumerate(ordered):
             agent_name: str | None = None
             for key in _ADK_AGENT_ATTR_KEYS:
@@ -542,6 +563,40 @@ def _collect_otel_adk_span_enrichment(
                 if isinstance(raw_inv, str) and raw_inv.strip():
                     adk_invocation_id = raw_inv.strip()
                     break
+
+            # Walk enclosing parent spans in nested child_spans trees for inherited ADK context.
+            if agent_name is None or adk_session_id is None or adk_invocation_id is None:
+                own_sid = _extract_otel_span_id(span)
+                cur_parent = _extract_otel_parent_span_id(span)
+                visited_p: set[str] = {own_sid} if own_sid else set()
+                while cur_parent and cur_parent not in visited_p:
+                    visited_p.add(cur_parent)
+                    p_attrs = span_attrs_map.get(cur_parent)
+                    if p_attrs is not None:
+                        if agent_name is None:
+                            for key in _ADK_AGENT_ATTR_KEYS:
+                                if cand := _clean_agent_name(p_attrs.get(key)):
+                                    agent_name = cand
+                                    break
+                        if adk_session_id is None:
+                            for key in _ADK_SESSION_ATTR_KEYS:
+                                raw_sid = p_attrs.get(key)
+                                if isinstance(raw_sid, str) and raw_sid.strip():
+                                    adk_session_id = raw_sid.strip()
+                                    break
+                        if adk_invocation_id is None:
+                            for key in _ADK_INVOCATION_ATTR_KEYS:
+                                raw_inv = p_attrs.get(key)
+                                if isinstance(raw_inv, str) and raw_inv.strip():
+                                    adk_invocation_id = raw_inv.strip()
+                                    break
+                    if (
+                        agent_name is not None
+                        and adk_session_id is not None
+                        and adk_invocation_id is not None
+                    ):
+                        break
+                    cur_parent = span_parent_map.get(cur_parent)
 
             transfer_target: str | None = None
             for key in _ADK_TRANSFER_ATTR_KEYS:
@@ -566,8 +621,8 @@ def _collect_otel_adk_span_enrichment(
                 "transfer_target": transfer_target,
             }
             by_turn[(trace_id, s_idx)] = info
-            if raw_span_id := span.get("span_id") or span.get("spanId"):
-                by_span_id[(trace_id, str(raw_span_id))] = info
+            if extracted_span_id := _extract_otel_span_id(span):
+                by_span_id[(trace_id, extracted_span_id)] = info
 
     return by_span_id, by_turn
 
@@ -577,12 +632,14 @@ def _import_adk_otel_files(
     *,
     slice_id: str,
     tools_path: Path | None,
+    include_text_turns: bool = False,
 ) -> tuple[list[CheckpointRecordV1], list[dict[str, str]]]:
     """Compose with ``import_otel_genai`` and enrich ADK routing & agent attributes."""
     base_report = import_otel_genai(
         paths,
         default_slice_id=slice_id,
         deduplicate=False,
+        include_text_turns=include_text_turns,
         tools_path=tools_path,
         rules_path=None,
         out_dir=None,
@@ -591,6 +648,8 @@ def _import_adk_otel_files(
 
     enriched: list[CheckpointRecordV1] = []
     active_transfer_by_session: dict[str, str] = {}
+    pending_transfer_ckpt_by_session: dict[str, tuple[str, str]] = {}
+    session_by_ckpt_id: dict[str, str] = {}
 
     for ckpt in base_report.checkpoints:
         trace_id = str(ckpt.metadata.get("trace_id") or ckpt.session_id)
@@ -608,6 +667,7 @@ def _import_adk_otel_files(
 
         eff_session_id = adk_session_id or ckpt.session_id
         prior_transfer = active_transfer_by_session.get(eff_session_id)
+        pending_transfer = pending_transfer_ckpt_by_session.get(eff_session_id)
 
         meta = dict(ckpt.metadata)
         if agent_name:
@@ -619,6 +679,15 @@ def _import_adk_otel_files(
             meta["adk_invocation_id"] = adk_invocation_id
         if transfer_target:
             meta["adk_transfer_target"] = transfer_target
+        if (
+            agent_name
+            and pending_transfer is not None
+            and pending_transfer[0] == agent_name
+            and pending_transfer[1] != ckpt.checkpoint_id
+        ):
+            if not meta.get("parent_checkpoint_ids"):
+                meta["parent_checkpoint_ids"] = [pending_transfer[1]]
+            pending_transfer_ckpt_by_session.pop(eff_session_id, None)
 
         extra_tags: list[str] = []
         if agent_name:
@@ -646,7 +715,12 @@ def _import_adk_otel_files(
         )
         if transfer_target:
             active_transfer_by_session[eff_session_id] = transfer_target
+            pending_transfer_ckpt_by_session[eff_session_id] = (
+                transfer_target,
+                ckpt.checkpoint_id,
+            )
 
+        session_by_ckpt_id[ckpt.checkpoint_id] = eff_session_id
         enriched.append(
             ckpt.model_copy(
                 update={
@@ -660,7 +734,27 @@ def _import_adk_otel_files(
             )
         )
 
-    return enriched, list(base_report.skipped)
+    reconciled_enriched: list[CheckpointRecordV1] = []
+    for rec in enriched:
+        raw_parents = rec.metadata.get("parent_checkpoint_ids")
+        if isinstance(raw_parents, list):
+            same_session_parents = [
+                p
+                for p in raw_parents
+                if isinstance(p, str)
+                and p != rec.checkpoint_id
+                and session_by_ckpt_id.get(p) == rec.session_id
+            ]
+            if same_session_parents != raw_parents:
+                new_meta = dict(rec.metadata)
+                if same_session_parents:
+                    new_meta["parent_checkpoint_ids"] = same_session_parents
+                else:
+                    new_meta.pop("parent_checkpoint_ids", None)
+                rec = rec.model_copy(update={"metadata": new_meta})
+        reconciled_enriched.append(rec)
+
+    return reconciled_enriched, list(base_report.skipped)
 
 
 def _extract_eval_case_turns(
@@ -746,6 +840,7 @@ def _import_adk_evalset_file(
         emitted: list[CheckpointRecordV1] = []
         fallback: CheckpointRecordV1 | None = None
         active_skill: str | None = None
+        transfer_ckpt_by_target: dict[str, str] = {}
 
         for t_idx, turn in enumerate(turns):
             user_raw = turn.get("user_content") or turn.get("userContent")
@@ -853,6 +948,13 @@ def _import_adk_evalset_file(
 
             if calls_out and history:
                 names = [nm for _, nm, _ in calls_out]
+                emitted_tool_call_ids = list(
+                    dict.fromkeys(
+                        str(call_obj["id"]).strip()
+                        for call_obj, _, _ in calls_out
+                        if isinstance(call_obj.get("id"), str) and call_obj["id"].strip()
+                    )
+                )
                 transfer_target: str | None = None
                 skill_hit: str | None = None
                 for _, nm, args in calls_out:
@@ -861,6 +963,16 @@ def _import_adk_evalset_file(
                 eff_hit = transfer_target or skill_hit
                 if transfer_target:
                     meta["adk_transfer_target"] = transfer_target
+                if emitted_tool_call_ids:
+                    meta["emitted_tool_call_ids"] = emitted_tool_call_ids
+
+                parent_ckpt_id: str | None = None
+                if agent_name and agent_name in transfer_ckpt_by_target:
+                    parent_ckpt_id = transfer_ckpt_by_target.pop(agent_name)
+                elif emitted:
+                    parent_ckpt_id = emitted[-1].checkpoint_id
+                if parent_ckpt_id is not None:
+                    meta["parent_checkpoint_ids"] = [parent_ckpt_id]
 
                 extra_tags: list[str] = []
                 if agent_name:
@@ -889,9 +1001,10 @@ def _import_adk_evalset_file(
                     for n in dict.fromkeys(names)
                     if n in tool_schemas
                 }
+                ckpt_id = f"{sid}_t{t_idx}"
                 emitted.append(
                     CheckpointRecordV1(
-                        checkpoint_id=f"{sid}_t{t_idx}",
+                        checkpoint_id=ckpt_id,
                         session_id=sid,
                         slice_id=eff_slice,
                         turn_index=t_idx,
@@ -908,6 +1021,8 @@ def _import_adk_evalset_file(
                         metadata=meta,
                     )
                 )
+                if transfer_target:
+                    transfer_ckpt_by_target[transfer_target] = ckpt_id
                 if eff_hit:
                     active_skill = eff_hit
                 history.append(
@@ -971,6 +1086,7 @@ def _build_adk_session_checkpoints(
     emitted: list[CheckpointRecordV1] = []
     fallback: CheckpointRecordV1 | None = None
     active_skill: str | None = None
+    transfer_ckpt_by_target: dict[str, str] = {}
     tool_schemas = _extract_tool_param_schemas(attached_tools)
 
     for idx, ev in enumerate(events):
@@ -1019,6 +1135,13 @@ def _build_adk_session_checkpoints(
                 calls = [(synth_call, synth_nm, synth_args)]
 
             names = [nm for _, nm, _ in calls]
+            emitted_tool_call_ids = list(
+                dict.fromkeys(
+                    str(call_obj["id"]).strip()
+                    for call_obj, _, _ in calls
+                    if isinstance(call_obj.get("id"), str) and call_obj["id"].strip()
+                )
+            )
             transfer_target = action_transfer
             skill_hit: str | None = None
             for _, nm, args in calls:
@@ -1027,8 +1150,18 @@ def _build_adk_session_checkpoints(
             eff_hit = transfer_target or skill_hit
             if transfer_target:
                 meta["adk_transfer_target"] = transfer_target
+            if emitted_tool_call_ids:
+                meta["emitted_tool_call_ids"] = emitted_tool_call_ids
 
             if history:
+                parent_ckpt_id: str | None = None
+                if agent_name and agent_name in transfer_ckpt_by_target:
+                    parent_ckpt_id = transfer_ckpt_by_target.pop(agent_name)
+                elif emitted:
+                    parent_ckpt_id = emitted[-1].checkpoint_id
+                if parent_ckpt_id is not None:
+                    meta["parent_checkpoint_ids"] = [parent_ckpt_id]
+
                 extra_tags: list[str] = []
                 if agent_name:
                     extra_tags.append(f"adk_agent:{agent_name}")
@@ -1056,9 +1189,10 @@ def _build_adk_session_checkpoints(
                     for n in dict.fromkeys(names)
                     if n in tool_schemas
                 }
+                ckpt_id = f"{sid}_t{idx}"
                 emitted.append(
                     CheckpointRecordV1(
-                        checkpoint_id=f"{sid}_t{idx}",
+                        checkpoint_id=ckpt_id,
                         session_id=sid,
                         slice_id=eff_slice,
                         turn_index=idx,
@@ -1075,6 +1209,8 @@ def _build_adk_session_checkpoints(
                         metadata=meta,
                     )
                 )
+                if transfer_target:
+                    transfer_ckpt_by_target[transfer_target] = ckpt_id
             if eff_hit:
                 active_skill = eff_hit
             history.append(
@@ -1251,6 +1387,7 @@ def import_adk_traces(
     rules_path: Path | str | None = None,
     slice_id: str = "default",
     deduplicate: bool = True,
+    include_text_turns: bool = False,
     out_dir: Path | str | None = None,
     holdout_fraction: float = 0.5,
     seed: int = 42,
@@ -1299,6 +1436,7 @@ def import_adk_traces(
             otel_paths,
             slice_id=slice_id,
             tools_path=resolved_tools_path,
+            include_text_turns=include_text_turns,
         )
         all_recs.extend(otel_recs)
         skipped.extend(otel_skipped)
@@ -1344,10 +1482,13 @@ def import_adk_traces(
             holdout_fraction=holdout_fraction,
             seed=seed,
             out_dir=Path(out_dir),
+            allow_multi_turn_per_slice=not deduplicate,
         )
 
     import_mode, warnings = _build_import_metadata(
-        deduped, rules_matched_checkpoints=matched_rules_count
+        deduped,
+        rules_matched_checkpoints=matched_rules_count,
+        deduplicated_count=dropped,
     )
     source_format = (
         next(iter(formats_seen)) if len(formats_seen) == 1 else "adk_mixed"
@@ -1393,6 +1534,7 @@ class ADKTraceAdapter:
         rules_path: Path | str | None = None,
         slice_id: str = "default",
         deduplicate: bool = True,
+        include_text_turns: bool = False,
         out_dir: Path | str | None = None,
         holdout_fraction: float = 0.5,
         seed: int = 42,
@@ -1403,6 +1545,7 @@ class ADKTraceAdapter:
             rules_path=rules_path,
             slice_id=slice_id,
             deduplicate=deduplicate,
+            include_text_turns=include_text_turns,
             out_dir=out_dir,
             holdout_fraction=holdout_fraction,
             seed=seed,

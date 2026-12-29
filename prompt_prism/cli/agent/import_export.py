@@ -62,22 +62,46 @@ def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         )
     eff_adapter = implied_adapter or adapter_opt
 
-    dedupe = not bool(args.no_deduplicate)
+    preserve_trajectory = bool(getattr(args, "preserve_trajectory", False))
+    include_text_turns = (
+        bool(getattr(args, "include_text_turns", False)) or preserve_trajectory
+    )
+    dedupe = (not bool(args.no_deduplicate)) and (not preserve_trajectory)
     tools_path = Path(args.tools) if args.tools else None
     rules_path = Path(args.rules) if args.rules else None
     if eff_adapter:
+        import inspect
+
         _log(f"Importing traces via '{eff_adapter}' adapter from {source_path_str}...")
         adapter = resolve_trace_adapter(eff_adapter)
-        report = adapter.import_traces(
-            Path(source_path_str),
-            tools_path=tools_path,
-            rules_path=rules_path,
-            slice_id=args.slice_id,
-            deduplicate=dedupe,
-            out_dir=None,
-            holdout_fraction=float(args.holdout_fraction),
-            seed=int(args.seed),
-        )
+        if (
+            include_text_turns
+            and "include_text_turns"
+            in inspect.signature(adapter.import_traces).parameters
+        ):
+            import_fn: Any = adapter.import_traces
+            report = import_fn(
+                Path(source_path_str),
+                tools_path=tools_path,
+                rules_path=rules_path,
+                slice_id=args.slice_id,
+                deduplicate=dedupe,
+                include_text_turns=include_text_turns,
+                out_dir=None,
+                holdout_fraction=float(args.holdout_fraction),
+                seed=int(args.seed),
+            )
+        else:
+            report = adapter.import_traces(
+                Path(source_path_str),
+                tools_path=tools_path,
+                rules_path=rules_path,
+                slice_id=args.slice_id,
+                deduplicate=dedupe,
+                out_dir=None,
+                holdout_fraction=float(args.holdout_fraction),
+                seed=int(args.seed),
+            )
     elif args.from_agent_trace:
         _log(f"Importing agent-trace v1 sessions from {args.from_agent_trace}...")
         report = import_agent_traces(
@@ -93,6 +117,7 @@ def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             Path(args.from_otel),
             default_slice_id=args.slice_id,
             deduplicate=dedupe,
+            include_text_turns=include_text_turns,
             tools_path=tools_path,
             rules_path=rules_path,
         )
@@ -114,6 +139,7 @@ def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         holdout_fraction=float(args.holdout_fraction),
         seed=int(args.seed),
         out_dir=Path(args.out_dir),
+        allow_multi_turn_per_slice=not dedupe,
     )
     _log(
         f"Imported {report.sessions_imported} session(s) -> "
@@ -127,6 +153,8 @@ def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             "command": "import",
             "source_format": report.source_format,
             "import_mode": report.import_mode,
+            "include_text_turns": include_text_turns,
+            "preserve_trajectory": preserve_trajectory,
             "rules_matched_checkpoints": report.rules_matched_checkpoints,
             "warnings": list(report.warnings),
             "sessions_imported": report.sessions_imported,
@@ -314,6 +342,16 @@ def register_import_export_subcommands(agent_sub: Any) -> None:
         "--no-deduplicate",
         action="store_true",
         help="Keep multiple checkpoints per (session_id, slice_id) instead of deduplicating",
+    )
+    p_imp.add_argument(
+        "--include-text-turns",
+        action="store_true",
+        help="Emit checkpoints for text-only / non-tool LLM turns on OTel imports",
+    )
+    p_imp.add_argument(
+        "--preserve-trajectory",
+        action="store_true",
+        help="Preserve full multi-turn trajectories (enables --no-deduplicate and --include-text-turns)",
     )
     p_imp.set_defaults(_handler=lambda a: _run_handler(_handle_import, a))
 

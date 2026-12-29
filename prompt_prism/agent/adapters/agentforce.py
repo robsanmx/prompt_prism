@@ -1213,6 +1213,7 @@ def import_agentforce_stdm(
         s_meta = session_meta.get(sid, {})
         history: list[dict[str, Any]] = []
         emitted_for_session = 0
+        prev_ckpt_id: str | None = None
 
         for turn_idx, turn in enumerate(turns):
             for sys_msg in turn.system_messages:
@@ -1274,6 +1275,10 @@ def import_agentforce_stdm(
                 else (True if turn.topic_name else None)
             )
             eff_slice = turn.slice_id or slice_id
+            ckpt_id = f"{sid}_t{turn_idx}"
+            emitted_tool_call_ids = [
+                f"af_call_{turn_idx}_{step_i}" for step_i in range(len(turn.actions))
+            ]
             meta_payload: dict[str, Any] = {
                 "source": "agentforce_stdm",
                 "interaction_id": turn.interaction_id,
@@ -1281,6 +1286,10 @@ def import_agentforce_stdm(
             }
             if turn.topic_name:
                 meta_payload["topic_name"] = turn.topic_name
+            if prev_ckpt_id is not None:
+                meta_payload["parent_checkpoint_ids"] = [prev_ckpt_id]
+            if emitted_tool_call_ids:
+                meta_payload["emitted_tool_call_ids"] = emitted_tool_call_ids
 
             forbidden = list(
                 dict.fromkeys(
@@ -1297,7 +1306,7 @@ def import_agentforce_stdm(
 
             all_recs.append(
                 CheckpointRecordV1(
-                    checkpoint_id=f"{sid}_t{turn_idx}",
+                    checkpoint_id=ckpt_id,
                     session_id=sid,
                     slice_id=eff_slice,
                     turn_index=turn_idx,
@@ -1313,6 +1322,7 @@ def import_agentforce_stdm(
                     metadata=meta_payload,
                 )
             )
+            prev_ckpt_id = ckpt_id
             emitted_for_session += 1
 
             # Advance session history with this turn's actions and assistant response for multi-turn fidelity.

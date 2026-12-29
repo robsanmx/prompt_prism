@@ -1378,3 +1378,409 @@ def test_e2e_adk_memory_json_mixed_add_replace_prune_consolidation(tmp_path: Pat
     assert verified.verified is True
     assert verified.llm_calls == 0
     assert emit_unified_diff(repo, splice_campaign(camp, repo, verdict.selected_levels)) == scr.patch
+
+
+def test_adk_lineage_metadata_across_otel_evalset_and_session_importers(
+    tmp_path: Path,
+) -> None:
+    # 1. ADK OTel: both wrapper-span parent_span_id compression AND cross-trace ADK handoff fallback
+    otel_spans = [
+        # Session A: explicit parent_span_id through wrapper span
+        {
+            "trace_id": "tr_adk_wrap",
+            "span_id": "sp_triage_w",
+            "start_time_unix_nano": 1000,
+            "attributes": {
+                "gen_ai.agent.name": "triage_agent",
+                "gcp.vertex.agent.session_id": "adk_sess_wrap",
+                "gen_ai.input.messages": [{"role": "user", "content": "Check INV-1"}],
+                "gen_ai.output.messages": [
+                    {
+                        "role": "assistant",
+                        "parts": [
+                            {
+                                "type": "tool_call",
+                                "id": "call_w1",
+                                "name": "transfer_to_agent",
+                                "arguments": {"agent_name": "billing_agent"},
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+        {
+            "trace_id": "tr_adk_wrap",
+            "span_id": "sp_adk_wrapper",
+            "parent_span_id": "sp_triage_w",
+            "start_time_unix_nano": 1500,
+            "attributes": {"gcp.vertex.agent.session_id": "adk_sess_wrap"},
+        },
+        {
+            "trace_id": "tr_adk_wrap",
+            "span_id": "sp_billing_w",
+            "parent_span_id": "sp_adk_wrapper",
+            "start_time_unix_nano": 2000,
+            "attributes": {
+                "gen_ai.agent.name": "billing_agent",
+                "gcp.vertex.agent.session_id": "adk_sess_wrap",
+                "gen_ai.input.messages": [{"role": "user", "content": "Check INV-1"}],
+                "gen_ai.output.messages": [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "call_w2",
+                                "function": {
+                                    "name": "lookup_invoice",
+                                    "arguments": '{"invoice_id": "INV-1"}',
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+        # Follow-up billing_agent span in a later trace of adk_sess_wrap without parent_span_id:
+        # must NOT re-attach to stale sp_triage_w transfer (pending handoff already consumed by sp_billing_w).
+        {
+            "trace_id": "tr_adk_wrap_followup",
+            "span_id": "sp_billing_w_followup",
+            "start_time_unix_nano": 2500,
+            "attributes": {
+                "gen_ai.agent.name": "billing_agent",
+                "gcp.vertex.agent.session_id": "adk_sess_wrap",
+                "gen_ai.input.messages": [
+                    {"role": "user", "content": "Confirm refund for INV-1"}
+                ],
+                "gen_ai.output.messages": [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "call_w3",
+                                "function": {
+                                    "name": "lookup_invoice",
+                                    "arguments": '{"invoice_id": "INV-1"}',
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+        # Session B: no parent_span_id; ADK transfer_to_agent handoff links billing_agent
+        {
+            "trace_id": "tr_adk_h1",
+            "span_id": "sp_triage_h",
+            "start_time_unix_nano": 3000,
+            "attributes": {
+                "gen_ai.agent.name": "triage_agent",
+                "gcp.vertex.agent.session_id": "adk_sess_handoff",
+                "gen_ai.input.messages": [{"role": "user", "content": "Check INV-2"}],
+                "gen_ai.output.messages": [
+                    {
+                        "role": "assistant",
+                        "parts": [
+                            {
+                                "type": "tool_call",
+                                "id": "call_h1",
+                                "name": "transfer_to_agent",
+                                "arguments": {"agent_name": "billing_agent"},
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+        {
+            "trace_id": "tr_adk_h2",
+            "span_id": "sp_billing_h",
+            "start_time_unix_nano": 4000,
+            "attributes": {
+                "gen_ai.agent.name": "billing_agent",
+                "gcp.vertex.agent.session_id": "adk_sess_handoff",
+                "gen_ai.input.messages": [{"role": "user", "content": "Check INV-2"}],
+                "gen_ai.output.messages": [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "call_h2",
+                                "function": {
+                                    "name": "lookup_invoice",
+                                    "arguments": '{"invoice_id": "INV-2"}',
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+    ]
+    otel_path = tmp_path / "adk_otel_lineage.jsonl"
+    otel_path.write_text(
+        "\n".join(json.dumps(s) for s in otel_spans) + "\n", encoding="utf-8"
+    )
+    otel_rep = import_adk_traces(otel_path, deduplicate=False)
+    by_span = {c.metadata["span_id"]: c for c in otel_rep.checkpoints}
+
+    w_triage = by_span["sp_triage_w"]
+    w_billing = by_span["sp_billing_w"]
+    w_billing_followup = by_span["sp_billing_w_followup"]
+    assert "parent_checkpoint_ids" not in w_triage.metadata
+    assert w_triage.metadata["emitted_tool_call_ids"] == ["call_w1"]
+    assert w_billing.metadata["parent_span_id"] == "sp_adk_wrapper"
+    assert w_billing.metadata["parent_checkpoint_ids"] == [w_triage.checkpoint_id]
+    assert w_billing.metadata["emitted_tool_call_ids"] == ["call_w2"]
+    assert "parent_checkpoint_ids" not in w_billing_followup.metadata
+    assert w_billing_followup.metadata["emitted_tool_call_ids"] == ["call_w3"]
+
+    h_triage = by_span["sp_triage_h"]
+    h_billing = by_span["sp_billing_h"]
+    assert "parent_checkpoint_ids" not in h_triage.metadata
+    assert h_triage.metadata["emitted_tool_call_ids"] == ["call_h1"]
+    assert h_billing.metadata["parent_checkpoint_ids"] == [h_triage.checkpoint_id]
+    assert h_billing.metadata["emitted_tool_call_ids"] == ["call_h2"]
+
+    # 2. ADK .evalset.json: non-adjacent handoff target matches transfer_to_agent checkpoint
+    evalset_doc = {
+        "eval_set_id": "handoff_suite",
+        "eval_cases": [
+            {
+                "eval_id": "case_handoff",
+                "conversation": [
+                    {
+                        "user_content": {"role": "user", "parts": [{"text": "Route INV-3"}]},
+                        "intermediate_data": {
+                            "tool_uses": [
+                                {
+                                    "id": "ev_c1",
+                                    "name": "transfer_to_agent",
+                                    "args": {"agent_name": "billing_agent"},
+                                }
+                            ],
+                            "intermediate_responses": [["router_agent", [{"text": "ok"}]]],
+                        },
+                    },
+                    {
+                        "user_content": {"role": "user", "parts": [{"text": "Log audit"}]},
+                        "author": "audit_agent",
+                        "intermediate_data": {
+                            "tool_uses": [
+                                {
+                                    "id": "ev_c2",
+                                    "name": "lookup_invoice",
+                                    "args": {"invoice_id": "INV-3"},
+                                }
+                            ]
+                        },
+                    },
+                    {
+                        "user_content": {"role": "user", "parts": [{"text": "Handle INV-3"}]},
+                        "author": "billing_agent",
+                        "intermediate_data": {
+                            "tool_uses": [
+                                {
+                                    "id": "ev_c3",
+                                    "name": "lookup_invoice",
+                                    "args": {"invoice_id": "INV-3"},
+                                }
+                            ]
+                        },
+                    },
+                    {
+                        "user_content": {"role": "user", "parts": [{"text": "Close INV-3"}]},
+                        "author": "closing_agent",
+                        "intermediate_data": {
+                            "tool_uses": [
+                                {
+                                    "id": "ev_c4",
+                                    "name": "lookup_invoice",
+                                    "args": {"invoice_id": "INV-3"},
+                                }
+                            ]
+                        },
+                    },
+                ],
+            }
+        ],
+    }
+    evalset_path = tmp_path / "handoff.evalset.json"
+    evalset_path.write_text(json.dumps(evalset_doc), encoding="utf-8")
+    eval_rep = import_adk_traces(evalset_path, deduplicate=False)
+    ev_by_slice = {c.slice_id: c for c in eval_rep.checkpoints}
+    assert "parent_checkpoint_ids" not in ev_by_slice["router_agent"].metadata
+    assert ev_by_slice["router_agent"].metadata["emitted_tool_call_ids"] == ["ev_c1"]
+    assert ev_by_slice["audit_agent"].metadata["parent_checkpoint_ids"] == [
+        ev_by_slice["router_agent"].checkpoint_id
+    ]
+    assert ev_by_slice["billing_agent"].metadata["parent_checkpoint_ids"] == [
+        ev_by_slice["router_agent"].checkpoint_id
+    ]
+    assert ev_by_slice["closing_agent"].metadata["parent_checkpoint_ids"] == [
+        ev_by_slice["billing_agent"].checkpoint_id
+    ]
+    assert ev_by_slice["closing_agent"].metadata["emitted_tool_call_ids"] == ["ev_c4"]
+
+    # 3. ADK Session JSON: handoff + sequential follow-up lineage & emitted_tool_call_ids
+    session_doc = {
+        "id": "sess_lin_01",
+        "app_name": "support_app",
+        "events": [
+            {
+                "invocation_id": "inv_1",
+                "author": "user",
+                "content": {"role": "user", "parts": [{"text": "Check INV-4"}]},
+            },
+            {
+                "invocation_id": "inv_1",
+                "author": "frontdesk_agent",
+                "actions": {"transfer_to_agent": "billing_agent"},
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "function_call": {
+                                "id": "sf_1",
+                                "name": "transfer_to_agent",
+                                "args": {"agent_name": "billing_agent"},
+                            }
+                        }
+                    ],
+                },
+            },
+            {
+                "invocation_id": "inv_2",
+                "author": "billing_agent",
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "function_call": {
+                                "id": "sf_2",
+                                "name": "lookup_invoice",
+                                "args": {"invoice_id": "INV-4"},
+                            }
+                        }
+                    ],
+                },
+            },
+            {
+                "invocation_id": "inv_3",
+                "author": "escalation_agent",
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "function_call": {
+                                "id": "sf_3",
+                                "name": "lookup_invoice",
+                                "args": {"invoice_id": "INV-4"},
+                            }
+                        }
+                    ],
+                },
+            },
+        ],
+    }
+    sess_path = tmp_path / "sess_lineage.json"
+    sess_path.write_text(json.dumps(session_doc), encoding="utf-8")
+    sess_rep = import_adk_traces(sess_path, deduplicate=False)
+    s_by_slice = {c.slice_id: c for c in sess_rep.checkpoints}
+    assert "parent_checkpoint_ids" not in s_by_slice["frontdesk_agent"].metadata
+    assert s_by_slice["frontdesk_agent"].metadata["emitted_tool_call_ids"] == ["sf_1"]
+    assert s_by_slice["billing_agent"].metadata["parent_checkpoint_ids"] == [
+        s_by_slice["frontdesk_agent"].checkpoint_id
+    ]
+    assert s_by_slice["billing_agent"].metadata["emitted_tool_call_ids"] == ["sf_2"]
+    assert s_by_slice["escalation_agent"].metadata["parent_checkpoint_ids"] == [
+        s_by_slice["billing_agent"].checkpoint_id
+    ]
+    assert s_by_slice["escalation_agent"].metadata["emitted_tool_call_ids"] == ["sf_3"]
+
+
+def test_import_adk_otel_pretty_json_child_spans_span_attributes_and_openinference(
+    tmp_path: Path,
+) -> None:
+    """ADK OTel enrichment handles pretty-printed JSON, recursive child_spans, span_attributes, and OpenInference."""
+    otel_dir = tmp_path / "adk_nested_otel"
+    otel_dir.mkdir()
+    for idx in range(2):
+        doc = {
+            "trace_id": f"tr_adk_nested_{idx}",
+            "spans": [
+                {
+                    "span_id": f"sp_triage_agent_{idx}",
+                    "span_name": "triage_agent",
+                    "timestamp": f"2025-03-19T21:0{idx}:00Z",
+                    "span_attributes": {
+                        "openinference.span.kind": "AGENT",
+                        "gen_ai.agent.name": "triage_agent",
+                        "gcp.vertex.agent.session_id": f"adk_nested_sess_{idx}",
+                        "gcp.vertex.agent.invocation_id": f"inv_nested_{idx}",
+                    },
+                    "child_spans": [
+                        {
+                            "span_id": f"sp_triage_plan_{idx}",
+                            "span_name": "LiteLLMModel.__call__",
+                            "timestamp": f"2025-03-19T21:0{idx}:01Z",
+                            "span_attributes": {
+                                "openinference.span.kind": "LLM",
+                                "llm.model_name": "gemini-2.5-flash",
+                                "llm.input_messages.0.message.role": "user",
+                                "llm.input_messages.0.message.content": f"Check billing issue {idx}",
+                                "llm.output_messages.0.message.role": "assistant",
+                                "llm.output_messages.0.message.content": "Routing to billing specialist.",
+                            },
+                        },
+                        {
+                            "span_id": f"sp_triage_call_{idx}",
+                            "span_name": "LiteLLMModel.__call__",
+                            "timestamp": f"2025-03-19T21:0{idx}:02Z",
+                            "span_attributes": {
+                                "openinference.span.kind": "LLM",
+                                "llm.input_messages.0.message.role": "user",
+                                "llm.input_messages.0.message.content": f"Check billing issue {idx}",
+                                "llm.output_messages.0.message.role": "assistant",
+                                "llm.output_messages.0.message.tool_calls.0.tool_call.id": f"adk_tc_{idx}",
+                                "llm.output_messages.0.message.tool_calls.0.tool_call.function.name": "transfer_to_agent",
+                                "llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments": '{"agent_name": "billing_agent"}',
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        (otel_dir / f"adk_trace_{idx}.json").write_text(
+            json.dumps(doc, indent=2), encoding="utf-8"
+        )
+
+    adapter = ADKTraceAdapter()
+    assert adapter.can_handle(otel_dir) is True
+
+    splits_dir = tmp_path / "adk_nested_splits"
+    rep = adapter.import_traces(
+        otel_dir,
+        deduplicate=False,
+        include_text_turns=True,
+        out_dir=splits_dir,
+    )
+    assert rep.source_format == "adk_otel_genai"
+    assert rep.sessions_imported == 2
+    assert len(rep.checkpoints) == 4
+    sess0_cps = [c for c in rep.checkpoints if c.session_id == "adk_nested_sess_0"]
+    assert len(sess0_cps) == 2
+    assert all(c.slice_id == "triage_agent" for c in sess0_cps)
+    assert all(c.metadata["adk_agent"] == "triage_agent" for c in sess0_cps)
+    assert all(c.metadata["adk_invocation_id"] == "inv_nested_0" for c in sess0_cps)
+    assert sess0_cps[0].metadata["gen_ai_request_model"] == "gemini-2.5-flash"
+    assert sess0_cps[1].expected_skill == "billing_agent"
+    assert sess0_cps[1].should_trigger_skill is True
+
+    screen_cps = load_checkpoints_jsonl(splits_dir / "screen.jsonl")
+    holdout_cps = load_checkpoints_jsonl(splits_dir / "holdout.jsonl")
+    assert {c.session_id for c in screen_cps}.isdisjoint(
+        {c.session_id for c in holdout_cps}
+    )
+    assert len(screen_cps) == 2 and len(holdout_cps) == 2

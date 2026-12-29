@@ -1037,3 +1037,99 @@ def test_e2e_mock_agentforce_xml_screen_confirm_verify_promotion(
     assert "instruction_schema_workflow" in winner_xml
     assert "instruction_aggressive_export" not in winner_xml
     assert "instruction_conversational_tone" not in winner_xml
+
+
+def test_stdm_multi_turn_parent_lineage_and_emitted_tool_call_ids(
+    tmp_path: Path,
+) -> None:
+    stdm_path = tmp_path / "multi_turn_stdm.jsonl"
+    records = [
+        {
+            "recordType": "AiAgentSession",
+            "sessionId": "af_mt_01",
+            "agentName": "OrderSupportAgent",
+        },
+        {
+            "recordType": "AiAgentInteraction",
+            "sessionId": "af_mt_01",
+            "interactionId": "int_1",
+            "sliceId": "triage",
+            "userUtterance": "Check order ORD-77",
+            "topicName": "Order_Management",
+            "steps": [
+                {
+                    "actionName": "Verify_Customer",
+                    "inputValue": {"customerId": "C-1"},
+                    "outputValue": {"verified": True},
+                },
+                {
+                    "actionName": "Get_Order_Status",
+                    "inputValue": {"orderId": "ORD-77"},
+                    "outputValue": {"status": "Delayed"},
+                },
+            ],
+            "agentResponse": "Order ORD-77 is delayed.",
+        },
+        {
+            "recordType": "AiAgentInteraction",
+            "sessionId": "af_mt_01",
+            "interactionId": "int_2",
+            "sliceId": "resolution",
+            "userUtterance": "Please refund shipping for ORD-77",
+            "topicName": "Order_Management",
+            "steps": [
+                {
+                    "actionName": "Issue_Shipping_Refund",
+                    "inputValue": {"orderId": "ORD-77"},
+                    "outputValue": {"refunded": True},
+                }
+            ],
+            "agentResponse": "Shipping refunded.",
+        },
+        {
+            "recordType": "AiAgentInteraction",
+            "sessionId": "af_mt_01",
+            "interactionId": "int_3",
+            "sliceId": "closing",
+            "userUtterance": "Thanks, that's all!",
+            "agentResponse": "Glad to help!",
+        },
+        {
+            "recordType": "AiAgentInteraction",
+            "sessionId": "af_mt_02",
+            "interactionId": "int_other",
+            "sliceId": "triage",
+            "userUtterance": "Track ORD-88",
+            "topicName": "Order_Management",
+            "actionName": "Get_Order_Status",
+            "inputValue": '{"orderId": "ORD-88"}',
+        },
+    ]
+    stdm_path.write_text(
+        "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+    )
+
+    rep = import_agentforce_stdm(stdm_path, deduplicate=False)
+    assert rep.sessions_imported == 2
+    by_cid = {c.checkpoint_id: c for c in rep.checkpoints}
+
+    t0 = by_cid["af_mt_01_t0"]
+    t1 = by_cid["af_mt_01_t1"]
+    t2 = by_cid["af_mt_01_t2"]
+    other = by_cid["af_mt_02_t0"]
+
+    assert "parent_checkpoint_ids" not in t0.metadata
+    assert t0.metadata["emitted_tool_call_ids"] == ["af_call_0_0", "af_call_0_1"]
+
+    assert t1.metadata["parent_checkpoint_ids"] == [t0.checkpoint_id]
+    assert t1.metadata["emitted_tool_call_ids"] == ["af_call_1_0"]
+    tool_msg_ids = [
+        m["tool_call_id"] for m in t1.messages if m.get("role") == "tool"
+    ]
+    assert tool_msg_ids == ["af_call_0_0", "af_call_0_1"]
+
+    assert t2.metadata["parent_checkpoint_ids"] == [t1.checkpoint_id]
+    assert "emitted_tool_call_ids" not in t2.metadata
+
+    assert "parent_checkpoint_ids" not in other.metadata
+    assert other.metadata["emitted_tool_call_ids"] == ["af_call_0_0"]

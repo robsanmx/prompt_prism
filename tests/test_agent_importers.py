@@ -192,6 +192,10 @@ def test_import_agent_traces_v1_valid_dedup_and_malformed_skipped(tmp_path: Path
     assert report.source_format == "agent_trace_v1"
     assert report.sessions_imported == 2
     assert report.deduplicated_count == 1
+    assert any(
+        "--no-deduplicate" in w and "--preserve-trajectory" in w
+        for w in report.warnings
+    )
     assert (
         len(report.checkpoints) == 3
     )  # sess_1 (L1 + L2) + sess_2 (L1 via SKILL.md read)
@@ -1948,3 +1952,1034 @@ def test_rubric_rules_edge_cases_otel_variants_and_mcp_promptfoo_export(tmp_path
         a["metric"] == "no_spurious_skill_trigger"
         for a in mcp_cfg["tests"][0]["assert"]
     )
+
+
+# ---------------------------------------------------------------------------
+# 11. Additive parent-lineage & emitted_tool_call_ids metadata preservation
+# ---------------------------------------------------------------------------
+
+
+def test_otel_genai_preserves_parent_span_wrapper_compression_and_emitted_tool_call_ids(
+    tmp_path: Path,
+) -> None:
+    spans = [
+        # Trace 1: root -> llm_1 -> tool_wrapper -> agent_wrapper (parent.span_id) -> llm_2
+        {
+            "trace_id": "trace_lineage_1",
+            "span_id": "sp_root",
+            "start_time_unix_nano": 100,
+            "attributes": {"service.name": "agent-runtime"},
+        },
+        {
+            "trace_id": "trace_lineage_1",
+            "span_id": "sp_llm_1",
+            "parent_span_id": "sp_root",
+            "start_time_unix_nano": 200,
+            "attributes": {
+                "gen_ai.input.messages": [
+                    {"role": "user", "content": "Query revenue table."}
+                ],
+                "gen_ai.output.messages": [
+                    {
+                        "role": "assistant",
+                        "parts": [
+                            {
+                                "type": "tool_call",
+                                "id": "tc_1",
+                                "name": "activate_skill",
+                                "arguments": {"name": "warehouse_query"},
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+        {
+            "trace_id": "trace_lineage_1",
+            "span_id": "sp_tool_wrap",
+            "parent_span_id": "sp_llm_1",
+            "start_time_unix_nano": 300,
+            "attributes": {"tool.name": "activate_skill"},
+        },
+        {
+            "trace_id": "trace_lineage_1",
+            "span_id": "sp_agent_wrap",
+            "parent": {"span_id": "sp_tool_wrap"},
+            "start_time_unix_nano": 400,
+            "attributes": {"component": "orchestrator"},
+        },
+        {
+            "trace_id": "trace_lineage_1",
+            "span_id": "sp_llm_2",
+            "parent": {"span_id": "sp_agent_wrap"},
+            "start_time_unix_nano": 500,
+            "attributes": {
+                "gen_ai.input.messages": [
+                    {"role": "user", "content": "Query revenue table."},
+                    {
+                        "role": "tool",
+                        "tool_call_id": "tc_1",
+                        "content": "Loaded warehouse_query skill.",
+                    },
+                ],
+                "gen_ai.output.messages": [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "tc_2",
+                                "function": {
+                                    "name": "run_sql",
+                                    "arguments": '{"query": "SELECT 1"}',
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+        # Trace 2: OTLP resourceSpans camelCase parentSpanId with wrapper span
+        {
+            "resourceSpans": [
+                {
+                    "scopeSpans": [
+                        {
+                            "spans": [
+                                {
+                                    "traceId": "trace_otlp_parent",
+                                    "spanId": "sp_o1",
+                                    "parentSpanId": "",
+                                    "startTimeUnixNano": "1000",
+                                    "attributes": [
+                                        {
+                                            "key": "gen_ai.prompt.0.role",
+                                            "value": {"stringValue": "user"},
+                                        },
+                                        {
+                                            "key": "gen_ai.prompt.0.content",
+                                            "value": {"stringValue": "Load skill"},
+                                        },
+                                        {
+                                            "key": "gen_ai.completion.0.role",
+                                            "value": {"stringValue": "assistant"},
+                                        },
+                                        {
+                                            "key": "gen_ai.completion.0.tool_calls.0.id",
+                                            "value": {"stringValue": "tc_o1"},
+                                        },
+                                        {
+                                            "key": "gen_ai.completion.0.tool_calls.0.name",
+                                            "value": {"stringValue": "activate_skill"},
+                                        },
+                                        {
+                                            "key": "gen_ai.completion.0.tool_calls.0.arguments",
+                                            "value": {
+                                                "stringValue": '{"name": "warehouse_query"}'
+                                            },
+                                        },
+                                    ],
+                                },
+                                {
+                                    "traceId": "trace_otlp_parent",
+                                    "spanId": "sp_o_wrap",
+                                    "parentSpanId": "sp_o1",
+                                    "startTimeUnixNano": "1100",
+                                    "attributes": [],
+                                },
+                                {
+                                    "traceId": "trace_otlp_parent",
+                                    "spanId": "sp_o2",
+                                    "parentSpanId": "sp_o_wrap",
+                                    "startTimeUnixNano": "1200",
+                                    "attributes": [
+                                        {
+                                            "key": "gen_ai.prompt.0.role",
+                                            "value": {"stringValue": "user"},
+                                        },
+                                        {
+                                            "key": "gen_ai.prompt.0.content",
+                                            "value": {"stringValue": "Run query"},
+                                        },
+                                        {
+                                            "key": "gen_ai.completion.0.role",
+                                            "value": {"stringValue": "assistant"},
+                                        },
+                                        {
+                                            "key": "gen_ai.completion.0.tool_calls.0.id",
+                                            "value": {"stringValue": "tc_o2"},
+                                        },
+                                        {
+                                            "key": "gen_ai.completion.0.tool_calls.0.name",
+                                            "value": {"stringValue": "run_sql"},
+                                        },
+                                        {
+                                            "key": "gen_ai.completion.0.tool_calls.0.arguments",
+                                            "value": {"stringValue": '{"query": "SELECT 2"}'},
+                                        },
+                                    ],
+                                },
+                            ]
+                        }
+                    ]
+                }
+            ]
+        },
+        # Trace 3: malformed cycle in wrapper spans must terminate cleanly
+        {
+            "trace_id": "trace_cycle",
+            "span_id": "sp_cyc_wrap_a",
+            "parent_span_id": "sp_cyc_wrap_b",
+            "start_time_unix_nano": 2000,
+            "attributes": {},
+        },
+        {
+            "trace_id": "trace_cycle",
+            "span_id": "sp_cyc_wrap_b",
+            "parent_span_id": "sp_cyc_wrap_a",
+            "start_time_unix_nano": 2050,
+            "attributes": {},
+        },
+        {
+            "trace_id": "trace_cycle",
+            "span_id": "sp_cyc_llm",
+            "parent_span_id": "sp_cyc_wrap_a",
+            "start_time_unix_nano": 2100,
+            "attributes": {
+                "gen_ai.input.messages": [{"role": "user", "content": "Hello"}],
+                "gen_ai.output.messages": [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "tc_cyc",
+                                "function": {"name": "run_sql", "arguments": "{}"},
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+    ]
+    otel_path = tmp_path / "otel_lineage.jsonl"
+    otel_path.write_text(
+        "".join(json.dumps(s) + "\n" for s in spans), encoding="utf-8"
+    )
+
+    rep = import_otel_genai(otel_path, deduplicate=False)
+    by_span = {c.metadata["span_id"]: c for c in rep.checkpoints}
+
+    cp1 = by_span["sp_llm_1"]
+    assert cp1.metadata["parent_span_id"] == "sp_root"
+    assert "parent_checkpoint_ids" not in cp1.metadata
+    assert cp1.metadata["emitted_tool_call_ids"] == ["tc_1"]
+
+    cp2 = by_span["sp_llm_2"]
+    assert cp2.metadata["parent_span_id"] == "sp_agent_wrap"
+    assert cp2.metadata["parent_checkpoint_ids"] == [cp1.checkpoint_id]
+    assert cp2.metadata["emitted_tool_call_ids"] == ["tc_2"]
+
+    cpo1 = by_span["sp_o1"]
+    assert "parent_span_id" not in cpo1.metadata
+    assert "parent_checkpoint_ids" not in cpo1.metadata
+    assert cpo1.metadata["emitted_tool_call_ids"] == ["tc_o1"]
+
+    cpo2 = by_span["sp_o2"]
+    assert cpo2.metadata["parent_span_id"] == "sp_o_wrap"
+    assert cpo2.metadata["parent_checkpoint_ids"] == [cpo1.checkpoint_id]
+    assert cpo2.metadata["emitted_tool_call_ids"] == ["tc_o2"]
+
+    cp_cyc = by_span["sp_cyc_llm"]
+    assert cp_cyc.metadata["parent_span_id"] == "sp_cyc_wrap_a"
+    assert "parent_checkpoint_ids" not in cp_cyc.metadata
+    assert cp_cyc.metadata["emitted_tool_call_ids"] == ["tc_cyc"]
+
+
+def test_agent_traces_and_jsonl_preserve_parent_lineage_tool_ids_and_dedupe_bridging(
+    tmp_path: Path,
+) -> None:
+    traces = tmp_path / ".agent-traces"
+    _write_agent_trace_session(
+        traces,
+        "sess_chain",
+        meta={"session_id": "tr_chain"},
+        events=[
+            {"event": "user_prompt", "data": {"prompt": "Query daily sales."}},
+            {"event": "skill", "data": {"skill_name": "warehouse_query"}},
+            {
+                "event": "tool_call",
+                "data": {
+                    "id": "call_a",
+                    "tool_name": "run_sql",
+                    "tool_input": {"query": "SELECT 1"},
+                    "tool_output": "1",
+                },
+            },
+            {
+                "event": "tool_call",
+                "data": {
+                    "id": "call_b",
+                    "tool_name": "run_sql",
+                    "tool_input": {"query": "SELECT 2"},
+                },
+            },
+        ],
+    )
+    rep_all = import_agent_traces(traces, deduplicate=False)
+    assert len(rep_all.checkpoints) == 3
+    t1, t2, t3 = rep_all.checkpoints
+    assert "parent_checkpoint_ids" not in t1.metadata
+    assert "emitted_tool_call_ids" not in t1.metadata
+    assert t2.metadata["parent_checkpoint_ids"] == [t1.checkpoint_id]
+    assert t2.metadata["emitted_tool_call_ids"] == ["call_a"]
+    assert t3.metadata["parent_checkpoint_ids"] == [t2.checkpoint_id]
+    assert t3.metadata["emitted_tool_call_ids"] == ["call_b"]
+
+    # JSONL multi-turn transcript where turn 2 is deduplicated (same slice as turn 1)
+    # and turn 3 (new slice) bridges cleanly back to turn 1.
+    jsonl_path = tmp_path / "bridge.jsonl"
+    lines = [
+        {
+            "type": "user",
+            "sessionId": "j_sess",
+            "message": {"role": "user", "content": [{"type": "text", "text": "Start"}]},
+        },
+        {
+            "type": "assistant",
+            "sessionId": "j_sess",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu_1",
+                        "name": "describe_table",
+                        "input": {"table": "orders"},
+                    }
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "sessionId": "j_sess",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}
+                ],
+            },
+        },
+        {
+            "type": "assistant",
+            "sessionId": "j_sess",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu_2",
+                        "name": "describe_table",
+                        "input": {"table": "users"},
+                    }
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "sessionId": "j_sess",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_2", "content": "ok"}
+                ],
+            },
+        },
+        {
+            "type": "assistant",
+            "sessionId": "j_sess",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu_3",
+                        "name": "activate_skill",
+                        "input": {"name": "warehouse_query"},
+                    }
+                ],
+            },
+        },
+    ]
+    jsonl_path.write_text(
+        "".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8"
+    )
+
+    rep_dedup = import_jsonl_transcripts([jsonl_path], deduplicate=True)
+    assert rep_dedup.deduplicated_count == 1
+    assert any(
+        "--no-deduplicate" in w and "--preserve-trajectory" in w
+        for w in rep_dedup.warnings
+    )
+    assert len(rep_dedup.checkpoints) == 2
+    j1, j3 = rep_dedup.checkpoints
+    assert "parent_checkpoint_ids" not in j1.metadata
+    assert j1.metadata["emitted_tool_call_ids"] == ["tu_1"]
+    assert j3.metadata["parent_checkpoint_ids"] == [j1.checkpoint_id]
+    assert j3.metadata["emitted_tool_call_ids"] == ["tu_3"]
+
+
+# ---------------------------------------------------------------------------
+# 14. OTel / OpenInference v0.1 hardening: pretty JSON, child_spans,
+#     span_attributes, ISO-8601 sort, tool-response norm, text turns,
+#     dedupe warning, node/agent labels, TOOL-span error projection, CLI flags
+# ---------------------------------------------------------------------------
+
+
+def test_otel_pretty_json_child_spans_openinference_and_iso8601_sort(
+    tmp_path: Path,
+) -> None:
+    from prompt_prism.agent.importers import (
+        _iter_otel_spans,
+        _normalize_otel_message,
+        _read_json_or_ndjson,
+    )
+
+    # 1. Pretty-printed multi-line JSON envelope with nested child_spans, span_attributes,
+    #    resource_attributes, OpenInference v0.1 dotted keys, ISO-8601 timestamps (out of order),
+    #    and tool-response + "Call id: <id>" prefix normalization.
+    pretty_trace = {
+        "trace_id": "tr_oi_nested_01",
+        "resource_attributes": {"service.name": "openinference-svc"},
+        "spans": [
+            {
+                "span_id": "sp_main",
+                "span_name": "main",
+                "timestamp": "2025-03-19T16:32:00.000000Z",
+                "span_attributes": {},
+                "child_spans": [
+                    {
+                        "span_id": "sp_agent",
+                        "span_name": "ResearchAgent.run",
+                        "timestamp": "2025-03-19T16:32:01.000000Z",
+                        "span_attributes": {"openinference.span.kind": "AGENT"},
+                        "child_spans": [
+                            # Deliberately placed BEFORE Step 1 in JSON to prove ISO-8601 sorting
+                            {
+                                "span_id": "sp_step_2",
+                                "span_name": "Step 2",
+                                "timestamp": "2025-03-19T16:32:10.000000Z",
+                                "span_attributes": {"openinference.span.kind": "CHAIN"},
+                                "child_spans": [
+                                    {
+                                        "span_id": "sp_llm_2",
+                                        "span_name": "LiteLLMModel.__call__",
+                                        "timestamp": "2025-03-19T16:32:10.500000123Z",
+                                        "span_attributes": {
+                                            "openinference.span.kind": "LLM",
+                                            "llm.model_name": "gpt-4o-mini",
+                                            "llm.input_messages.0.message.role": "user",
+                                            "llm.input_messages.0.message.contents.0.message_content.type": "text",
+                                            "llm.input_messages.0.message.contents.0.message_content.text": "Find Q1 revenue.",
+                                            "llm.input_messages.1.message.role": "tool-response",
+                                            "llm.input_messages.1.message.content": (
+                                                "Call id: call_oi_001\nObservation:\nRevenue is $4.2M"
+                                            ),
+                                            "llm.output_messages.0.message.role": "assistant",
+                                            "llm.output_messages.0.message.tool_calls.0.tool_call.id": "call_oi_002",
+                                            "llm.output_messages.0.message.tool_calls.0.tool_call.function.name": "final_answer",
+                                            "llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments": '{"answer": "$4.2M"}',
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "span_id": "sp_step_1",
+                                "span_name": "Step 1",
+                                "timestamp": "2025-03-19T16:32:02.000000Z",
+                                "span_attributes": {"openinference.span.kind": "CHAIN"},
+                                "childSpans": [
+                                    {
+                                        "span_id": "sp_llm_1",
+                                        "span_name": "LiteLLMModel.__call__",
+                                        "startTime": "2025-03-19T16:32:02.250000Z",
+                                        "span_attributes": {
+                                            "openinference.span.kind": "LLM",
+                                            "llm.model_name": "gpt-4o-mini",
+                                            "llm.tools.0.tool.json_schema": json.dumps(
+                                                {
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": "web_search",
+                                                        "description": "Search the web.",
+                                                        "parameters": {
+                                                            "type": "object",
+                                                            "properties": {
+                                                                "query": {
+                                                                    "type": "string"
+                                                                }
+                                                            },
+                                                            "required": ["query"],
+                                                        },
+                                                    },
+                                                }
+                                            ),
+                                            "llm.tools.1.tool.json_schema": json.dumps(
+                                                {
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": "final_answer",
+                                                        "description": "Return final answer.",
+                                                        "parameters": {
+                                                            "type": "object",
+                                                            "properties": {
+                                                                "answer": {
+                                                                    "type": "string"
+                                                                }
+                                                            },
+                                                            "required": ["answer"],
+                                                        },
+                                                    },
+                                                }
+                                            ),
+                                            "llm.input_messages.0.message.role": "user",
+                                            "llm.input_messages.0.message.content": "Find Q1 revenue.",
+                                            "llm.output_messages.0.message.role": "assistant",
+                                            "llm.output_messages.0.message.tool_calls.0.tool_call.id": "call_oi_001",
+                                            "llm.output_messages.0.message.tool_calls.0.tool_call.function.name": "web_search",
+                                            "llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments": '{"query": "Q1 revenue"}',
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+
+    pretty_file = tmp_path / "pretty_trace.json"
+    pretty_file.write_text(json.dumps(pretty_trace, indent=2) + "\n", encoding="utf-8")
+
+    # Also test JSON list root and malformed primitive JSON root
+    list_file = tmp_path / "list_spans.json"
+    list_file.write_text(
+        json.dumps(
+            [
+                {
+                    "trace_id": "tr_list_01",
+                    "span_id": "sp_list_1",
+                    "start_time": "2025-03-19T17:00:00+00:00",
+                    "attributes": {
+                        "gen_ai.input.messages": [
+                            {"role": "user", "content": "Ping"}
+                        ],
+                        "gen_ai.output.messages": [
+                            {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_ping",
+                                        "function": {
+                                            "name": "ping",
+                                            "arguments": "{}",
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                }
+            ],
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    bad_file = tmp_path / "bad_root.json"
+    bad_file.write_text("[1, 2, 3]\n", encoding="utf-8")
+    skipped_check: list[dict[str, str]] = []
+    assert _read_json_or_ndjson(bad_file, bad_file.name, skipped_check) is None
+    assert len(skipped_check) == 1 and "root must be JSON object(s)" in skipped_check[0]["reason"]
+
+    rep = import_otel_genai([pretty_file, list_file, bad_file], deduplicate=False)
+    assert rep.sessions_imported == 2
+    assert len(rep.skipped) == 1
+    oi_cps = [c for c in rep.checkpoints if c.session_id == "tr_oi_nested_01"]
+    assert len(oi_cps) == 2
+
+    # ISO-8601 sort puts sp_llm_1 (16:32:02) before sp_llm_2 (16:32:10)
+    cp1, cp2 = oi_cps
+    assert cp1.metadata["span_id"] == "sp_llm_1"
+    assert cp1.metadata["parent_span_id"] == "sp_step_1"
+    assert cp1.expected_tools == ["web_search"]
+    assert cp1.metadata["emitted_tool_call_ids"] == ["call_oi_001"]
+    assert cp1.metadata["gen_ai_request_model"] == "gpt-4o-mini"
+    assert cp1.metadata["span_name"] == "LiteLLMModel.__call__"
+    assert cp1.metadata["node_name"] == "ResearchAgent.run"
+    assert cp1.metadata["agent_name"] == "ResearchAgent.run"
+    assert cp1.tools is not None and len(cp1.tools) == 2
+    assert "web_search" in cp1.expected_tool_arg_schemas
+
+    assert cp2.metadata["span_id"] == "sp_llm_2"
+    assert cp2.metadata["parent_span_id"] == "sp_step_2"
+    assert cp2.expected_tools == ["final_answer"]
+    assert cp2.metadata["emitted_tool_call_ids"] == ["call_oi_002"]
+    assert cp2.metadata["node_name"] == "ResearchAgent.run"
+    assert cp2.metadata["agent_name"] == "ResearchAgent.run"
+    assert cp2.messages[0]["content"] == "Find Q1 revenue."
+    # tool-response normalized to "tool" + "Call id: call_oi_001" parsed for Tier-2a TOOL_DATAFLOW
+    assert cp2.messages[1]["role"] == "tool"
+    assert cp2.messages[1]["tool_call_id"] == "call_oi_001"
+
+    # Direct checks for non-standard tool roles and Call id prefix without clobbering explicit ID
+    for raw_role in ("tool-response", "tool_response", "tool_result"):
+        m_norm, _ = _normalize_otel_message(
+            {"role": raw_role, "content": "  call id: tc_norm_42, done"}, 0
+        )
+        assert m_norm is not None
+        assert m_norm["role"] == "tool"
+        assert m_norm["tool_call_id"] == "tc_norm_42"
+    m_explicit, _ = _normalize_otel_message(
+        {
+            "role": "tool-response",
+            "tool_call_id": "explicit_id",
+            "content": "Call id: ignored_id\nok",
+        },
+        0,
+    )
+    assert m_explicit is not None and m_explicit["tool_call_id"] == "explicit_id"
+
+    # Cycle guard on child_spans (both in-memory reference cycle and duplicate span_id cycle)
+    cyc_parent: dict[str, object] = {"trace_id": "tr_cyc", "span_id": "s_a"}
+    cyc_child: dict[str, object] = {
+        "trace_id": "tr_cyc",
+        "span_id": "s_b",
+        "child_spans": [cyc_parent],
+    }
+    cyc_parent["child_spans"] = [cyc_child]
+    expanded_ref = _iter_otel_spans(cyc_parent)
+    assert [sp["span_id"] for sp, _ in expanded_ref] == ["s_a", "s_b"]
+
+    dup_id_tree = {
+        "trace_id": "tr_dup",
+        "span_id": "s_1",
+        "child_spans": [
+            {"span_id": "s_2", "child_spans": [{"span_id": "s_1"}]}
+        ],
+    }
+    expanded_dup = _iter_otel_spans(dup_id_tree)
+    assert [sp["span_id"] for sp, _ in expanded_dup] == ["s_1", "s_2"]
+
+
+def test_otel_include_text_turns_dedupe_warning_node_labels_and_tool_span_errors(
+    tmp_path: Path,
+) -> None:
+    # Trace combining:
+    # - text-only LLM planning turn (no tool_calls) under CodeAgent.run
+    # - text-only LLM Step 1 turn + failing TOOL span (Strategy 2: shared parent_span_id, TitleCase event)
+    # - tool-calling LLM Step 2 turn + failing TOOL span (Strategy 1: matching tool.call.id)
+    # - tool-calling LLM Step 3 turn + failing TOOL spans (Strategy 3: matching tool.name, cap at 3, <=160 chars)
+    # - non-failing TOOL span (must NOT attach tool_span_errors)
+    # - CHAIN/AGENT explicit node vs agent labels & generic span fallback
+    long_err = "ValueError: " + ("x" * 240)
+    trace_doc = {
+        "trace_id": "tr_full_diag",
+        "spans": [
+            {
+                "span_id": "sp_root_agent",
+                "span_name": "CodeAgent.run",
+                "timestamp": "2025-03-19T18:00:00Z",
+                "span_attributes": {"openinference.span.kind": "AGENT"},
+                "child_spans": [
+                    {
+                        "span_id": "sp_llm_plan",
+                        "span_name": "LiteLLMModel.__call__",
+                        "timestamp": "2025-03-19T18:00:01Z",
+                        "span_attributes": {
+                            "openinference.span.kind": "LLM",
+                            "llm.input_messages.0.message.role": "user",
+                            "llm.input_messages.0.message.content": "Inspect page and run query.",
+                            "llm.output_messages.0.message.role": "assistant",
+                            "llm.output_messages.0.message.content": "Plan: open page then query.",
+                        },
+                    },
+                    {
+                        "span_id": "sp_step_1",
+                        "span_name": "Step 1",
+                        "timestamp": "2025-03-19T18:00:02Z",
+                        "span_attributes": {"openinference.span.kind": "CHAIN"},
+                        "child_spans": [
+                            {
+                                "span_id": "sp_llm_code",
+                                "span_name": "LiteLLMModel.__call__",
+                                "timestamp": "2025-03-19T18:00:03Z",
+                                "span_attributes": {
+                                    "openinference.span.kind": "LLM",
+                                    "llm.input_messages.0.message.role": "user",
+                                    "llm.input_messages.0.message.content": "Scroll down.",
+                                    "llm.output_messages.0.message.role": "assistant",
+                                    "llm.output_messages.0.message.content": "Code:\npage_down()",
+                                },
+                            },
+                            {
+                                "span_id": "sp_tool_err_sibling",
+                                "span_name": "PageDownTool",
+                                "timestamp": "2025-03-19T18:00:04Z",
+                                "status_code": "Error",
+                                "status_message": "TypeError: unexpected keyword argument ''",
+                                "events": [
+                                    {
+                                        "Name": "exception",
+                                        "Attributes": {
+                                            "exception.type": "TypeError",
+                                            "exception.message": "unexpected keyword argument ''",
+                                        },
+                                    }
+                                ],
+                                "span_attributes": {
+                                    "openinference.span.kind": "TOOL",
+                                    "tool.name": "page_down",
+                                },
+                            },
+                        ],
+                    },
+                    {
+                        "span_id": "sp_sql_chain",
+                        "span_name": "sql_executor",
+                        "timestamp": "2025-03-19T18:00:05Z",
+                        "span_attributes": {"openinference.span.kind": "CHAIN"},
+                        "child_spans": [
+                            {
+                                "span_id": "sp_llm_tc_1",
+                                "span_name": "openai.chat",
+                                "timestamp": "2025-03-19T18:00:06Z",
+                                "span_attributes": {
+                                    "openinference.span.kind": "LLM",
+                                    "gen_ai.input.messages": [
+                                        {"role": "user", "content": "Run SQL."}
+                                    ],
+                                    "gen_ai.output.messages": [
+                                        {
+                                            "role": "assistant",
+                                            "tool_calls": [
+                                                {
+                                                    "id": "call_sql_1",
+                                                    "function": {
+                                                        "name": "run_sql",
+                                                        "arguments": '{"q": "SELECT 1"}',
+                                                    },
+                                                }
+                                            ],
+                                        }
+                                    ],
+                                },
+                            },
+                            {
+                                "span_id": "sp_tool_ok",
+                                "span_name": "OkTool",
+                                "timestamp": "2025-03-19T18:00:06.500000Z",
+                                "status_code": "Ok",
+                                "span_attributes": {
+                                    "openinference.span.kind": "TOOL",
+                                    "tool.name": "run_sql",
+                                    "tool.call.id": "call_sql_1",
+                                },
+                            },
+                        ],
+                    },
+                    {
+                        "span_id": "sp_tool_err_by_call_id",
+                        "span_name": "RunSqlTool",
+                        "timestamp": "2025-03-19T18:00:07Z",
+                        "status_code": 2,
+                        "span_attributes": {
+                            "gen_ai.operation.name": "execute_tool",
+                            "gen_ai.tool.name": "run_sql",
+                            "gen_ai.tool.call.id": "call_sql_1",
+                            "error.type": "PermissionError",
+                            "error.message": "read-only replica",
+                        },
+                    },
+                    {
+                        "span_id": "sp_llm_tc_2",
+                        "span_name": "custom_fetcher",
+                        "timestamp": "2025-03-19T18:00:08Z",
+                        "span_attributes": {
+                            "openinference.span.kind": "LLM",
+                            "graph.node.name": "fetch_node",
+                            "gen_ai.input.messages": [
+                                {"role": "user", "content": "Fetch URL."}
+                            ],
+                            "gen_ai.output.messages": [
+                                {
+                                    "role": "assistant",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_fetch_1",
+                                            "function": {
+                                                "name": "visit_page",
+                                                "arguments": '{"url": "https://example.com"}',
+                                            },
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                    },
+                    # 4 failing TOOL spans matching only via tool.name (Strategy 3) -> cap at 3
+                    *[
+                        {
+                            "span_id": f"sp_tool_name_err_{i}",
+                            "parent_span_id": "sp_unrelated_parent",
+                            "span_name": "VisitTool",
+                            "timestamp": f"2025-03-19T18:00:09.{i}00000Z",
+                            "status_code": "STATUS_CODE_ERROR",
+                            "status_message": long_err if i == 0 else f"HTTP 50{i}",
+                            "span_attributes": {
+                                "openinference.span.kind": "TOOL",
+                                "tool.name": "visit_page",
+                            },
+                        }
+                        for i in range(4)
+                    ],
+                ],
+            }
+        ],
+    }
+    trace_file = tmp_path / "full_diag.json"
+    trace_file.write_text(json.dumps(trace_doc, indent=2), encoding="utf-8")
+
+    # Default include_text_turns=False: backwards-compatible (only tool-calling turns!)
+    rep_default = import_otel_genai(trace_file, deduplicate=False)
+    assert [c.metadata["span_id"] for c in rep_default.checkpoints] == [
+        "sp_llm_tc_1",
+        "sp_llm_tc_2",
+    ]
+    assert not any("--preserve-trajectory" in w for w in rep_default.warnings)
+
+    # deduplicate=True drops 1 checkpoint sharing ("tr_full_diag", "default") and emits warning
+    rep_dedup = import_otel_genai(trace_file, deduplicate=True)
+    assert rep_dedup.deduplicated_count == 1
+    assert len(rep_dedup.checkpoints) == 1
+    assert any(
+        "--no-deduplicate" in w and "--preserve-trajectory" in w
+        for w in rep_dedup.warnings
+    )
+
+    # include_text_turns=True emits ALL 4 LLM turns (2 text-only + 2 tool-calling) and ZERO TOOL/CHAIN/AGENT turns
+    rep_full = import_otel_genai(
+        trace_file, deduplicate=False, include_text_turns=True
+    )
+    by_sid = {c.metadata["span_id"]: c for c in rep_full.checkpoints}
+    assert list(by_sid.keys()) == [
+        "sp_llm_plan",
+        "sp_llm_code",
+        "sp_llm_tc_1",
+        "sp_llm_tc_2",
+    ]
+
+    # Gap 5: node_name / agent_name / span_name checks
+    assert by_sid["sp_llm_plan"].metadata["node_name"] == "CodeAgent.run"
+    assert by_sid["sp_llm_plan"].metadata["agent_name"] == "CodeAgent.run"
+    assert "tool_span_errors" not in by_sid["sp_llm_plan"].metadata
+
+    # Step 1 is generic so sp_llm_code walks up to CodeAgent.run
+    assert by_sid["sp_llm_code"].metadata["node_name"] == "CodeAgent.run"
+    assert by_sid["sp_llm_code"].metadata["agent_name"] == "CodeAgent.run"
+
+    # sql_executor is non-generic CHAIN -> node_name=sql_executor, agent_name=CodeAgent.run
+    assert by_sid["sp_llm_tc_1"].metadata["span_name"] == "openai.chat"
+    assert by_sid["sp_llm_tc_1"].metadata["node_name"] == "sql_executor"
+    assert by_sid["sp_llm_tc_1"].metadata["agent_name"] == "CodeAgent.run"
+
+    # Explicit graph.node.name overrides span_name
+    assert by_sid["sp_llm_tc_2"].metadata["span_name"] == "custom_fetcher"
+    assert by_sid["sp_llm_tc_2"].metadata["node_name"] == "fetch_node"
+    assert by_sid["sp_llm_tc_2"].metadata["agent_name"] == "CodeAgent.run"
+
+    # Gap 6: TOOL-span error projection across all 3 matching strategies + truncation + cap at 3
+    code_errs = by_sid["sp_llm_code"].metadata["tool_span_errors"]
+    assert len(code_errs) == 1
+    assert "page_down:" in code_errs[0] and "TypeError" in code_errs[0]
+
+    sql_errs = by_sid["sp_llm_tc_1"].metadata["tool_span_errors"]
+    assert sql_errs == ["run_sql: PermissionError: read-only replica"]
+
+    fetch_errs = by_sid["sp_llm_tc_2"].metadata["tool_span_errors"]
+    assert len(fetch_errs) == 3
+    assert all(len(e) <= 160 for e in fetch_errs)
+    assert fetch_errs[0].startswith("visit_page: ValueError:")
+    assert fetch_errs[0].endswith("...")
+    assert fetch_errs[1:] == ["visit_page: HTTP 501", "visit_page: HTTP 502"]
+
+    # Standalone generic LLM span with no ancestors keeps span_name without polluting node_name,
+    # while non-generic span_name falls back to node_name.
+    standalone_path = tmp_path / "standalone.json"
+    standalone_path.write_text(
+        json.dumps(
+            [
+                {
+                    "trace_id": "tr_sa_1",
+                    "span_id": "sp_gen",
+                    "span_name": "openai.chat",
+                    "attributes": {
+                        "gen_ai.input.messages": [{"role": "user", "content": "hi"}],
+                        "gen_ai.output.messages": [
+                            {"role": "assistant", "content": "hello"}
+                        ],
+                    },
+                },
+                {
+                    "trace_id": "tr_sa_2",
+                    "span_id": "sp_named",
+                    "span_name": "invoice_classifier",
+                    "attributes": {
+                        "gen_ai.input.messages": [{"role": "user", "content": "hi"}],
+                        "gen_ai.output.messages": [
+                            {"role": "assistant", "content": "classified"}
+                        ],
+                    },
+                },
+            ],
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    sa_rep = import_otel_genai(
+        standalone_path, deduplicate=False, include_text_turns=True
+    )
+    sa_by_sid = {c.metadata["span_id"]: c for c in sa_rep.checkpoints}
+    assert sa_by_sid["sp_gen"].metadata["span_name"] == "openai.chat"
+    assert "node_name" not in sa_by_sid["sp_gen"].metadata
+    assert "agent_name" not in sa_by_sid["sp_gen"].metadata
+    assert sa_by_sid["sp_named"].metadata["span_name"] == "invoice_classifier"
+    assert sa_by_sid["sp_named"].metadata["node_name"] == "invoice_classifier"
+    assert "agent_name" not in sa_by_sid["sp_named"].metadata
+
+
+def test_cli_agent_import_preserve_trajectory_and_include_text_turns(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from prompt_prism.cli.main import main as cli_main
+
+    # Two multi-turn pretty-printed OTel traces (each with a text turn + a tool turn)
+    otel_dir = tmp_path / "otel_traces"
+    otel_dir.mkdir()
+    for idx in range(2):
+        doc = {
+            "trace_id": f"tr_cli_{idx}",
+            "spans": [
+                {
+                    "span_id": f"sp_agent_{idx}",
+                    "span_name": "CodeAgent.run",
+                    "timestamp": f"2025-03-19T19:0{idx}:00Z",
+                    "span_attributes": {"openinference.span.kind": "AGENT"},
+                    "child_spans": [
+                        {
+                            "span_id": f"sp_text_{idx}",
+                            "span_name": "LiteLLMModel.__call__",
+                            "timestamp": f"2025-03-19T19:0{idx}:01Z",
+                            "span_attributes": {
+                                "openinference.span.kind": "LLM",
+                                "llm.input_messages.0.message.role": "user",
+                                "llm.input_messages.0.message.content": f"Think {idx}",
+                                "llm.output_messages.0.message.role": "assistant",
+                                "llm.output_messages.0.message.content": f"Plan {idx}",
+                            },
+                        },
+                        {
+                            "span_id": f"sp_tool_{idx}",
+                            "span_name": "LiteLLMModel.__call__",
+                            "timestamp": f"2025-03-19T19:0{idx}:02Z",
+                            "span_attributes": {
+                                "openinference.span.kind": "LLM",
+                                "llm.input_messages.0.message.role": "user",
+                                "llm.input_messages.0.message.content": f"Execute {idx}",
+                                "llm.output_messages.0.message.role": "assistant",
+                                "llm.output_messages.0.message.tool_calls.0.tool_call.id": f"tc_{idx}",
+                                "llm.output_messages.0.message.tool_calls.0.tool_call.function.name": "run_sql",
+                                "llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments": '{"q": "SELECT 1"}',
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        (otel_dir / f"trace_{idx}.json").write_text(
+            json.dumps(doc, indent=2), encoding="utf-8"
+        )
+
+    out_preserve = tmp_path / "splits_preserve"
+    cli_main(
+        [
+            "agent",
+            "import",
+            "--from-otel",
+            str(otel_dir),
+            "--preserve-trajectory",
+            "--out-dir",
+            str(out_preserve),
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["include_text_turns"] is True
+    assert payload["preserve_trajectory"] is True
+    assert payload["deduplicated_count"] == 0
+    assert payload["screen_count"] + payload["holdout_count"] == 4
+    screen_cps = load_checkpoints_jsonl(Path(payload["screen_path"]))
+    holdout_cps = load_checkpoints_jsonl(Path(payload["holdout_path"]))
+    assert {c.session_id for c in screen_cps}.isdisjoint(
+        {c.session_id for c in holdout_cps}
+    )
+    assert len(screen_cps) == 2 and len(holdout_cps) == 2
+
+    # Explicit --include-text-turns without --no-deduplicate still deduplicates (and warns!)
+    out_text_dedup = tmp_path / "splits_text_dedup"
+    cli_main(
+        [
+            "agent",
+            "import",
+            "--from-otel",
+            str(otel_dir),
+            "--include-text-turns",
+            "--out-dir",
+            str(out_text_dedup),
+        ]
+    )
+    payload2 = json.loads(capsys.readouterr().out)
+    assert payload2["ok"] is True
+    assert payload2["include_text_turns"] is True
+    assert payload2["preserve_trajectory"] is False
+    assert payload2["deduplicated_count"] == 2
+    assert payload2["screen_count"] + payload2["holdout_count"] == 2
+    assert any("--preserve-trajectory" in w for w in payload2["warnings"])
+
+    # Adapter forwarding with --preserve-trajectory preserves text turns & multi-turn trajectory
+    out_adapter = tmp_path / "splits_adapter_preserve"
+    cli_main(
+        [
+            "agent",
+            "import",
+            "--from-otel",
+            str(otel_dir),
+            "--adapter",
+            "langgraph",
+            "--preserve-trajectory",
+            "--out-dir",
+            str(out_adapter),
+        ]
+    )
+    payload3 = json.loads(capsys.readouterr().out)
+    assert payload3["ok"] is True
+    assert payload3["source_format"] == "langgraph_otel_genai"
+    assert payload3["include_text_turns"] is True
+    assert payload3["preserve_trajectory"] is True
+    assert payload3["screen_count"] + payload3["holdout_count"] == 4
+
+    # split_screen_holdout(allow_multi_turn_per_slice=True) still fails closed on duplicate checkpoint_id
+    with pytest.raises(AgentHarnessError) as exc_dup_cid:
+        split_screen_holdout(
+            [screen_cps[0], screen_cps[0], holdout_cps[0]],
+            allow_multi_turn_per_slice=True,
+        )
+    assert exc_dup_cid.value.code == ErrorCode.SPLIT_LEAKAGE
