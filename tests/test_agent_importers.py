@@ -2983,3 +2983,193 @@ def test_cli_agent_import_preserve_trajectory_and_include_text_turns(
             allow_multi_turn_per_slice=True,
         )
     assert exc_dup_cid.value.code == ErrorCode.SPLIT_LEAKAGE
+
+
+def test_include_text_turns_parity_for_jsonl_agent_trace_and_tool_name_preservation(
+    tmp_path: Path,
+) -> None:
+    # 1. OpenAI-style JSONL transcript with mixed text-only turns, tool call,
+    #    role="tool" carrying standard "name", and a whitespace-only assistant turn.
+    jsonl_path = tmp_path / "sess_mixed.jsonl"
+    jsonl_lines = [
+        {"role": "system", "content": "You are a data assistant."},
+        {"role": "user", "content": "Analyze quarterly revenue."},
+        {"role": "assistant", "content": "Let me plan the SQL query first."},
+        {"role": "user", "content": "Proceed with the query."},
+        {
+            "role": "assistant",
+            "content": "Running SQL now.",
+            "tool_calls": [
+                {
+                    "id": "call_sql_1",
+                    "type": "function",
+                    "function": {
+                        "name": "run_sql",
+                        "arguments": '{"query": "SELECT 1"}',
+                    },
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_sql_1",
+            "name": "run_sql",
+            "content": '{"rows": [1]}',
+        },
+        {"role": "assistant", "content": "   "},
+        {"role": "assistant", "content": "Quarterly revenue query succeeded."},
+    ]
+    jsonl_path.write_text(
+        "\n".join(json.dumps(line) for line in jsonl_lines) + "\n",
+        encoding="utf-8",
+    )
+
+    # Default include_text_turns=False: backwards-compatible (only tool-calling turn)
+    rep_default = import_jsonl_transcripts([jsonl_path], deduplicate=False)
+    assert len(rep_default.checkpoints) == 1
+    assert rep_default.checkpoints[0].expected_tools == ["run_sql"]
+
+    # include_text_turns=True emits all 3 non-empty assistant turns & links parent_checkpoint_ids
+    rep_full = import_sessions(
+        jsonl_path, deduplicate=False, include_text_turns=True
+    )
+    assert len(rep_full.checkpoints) == 3
+    cp0, cp1, cp2 = rep_full.checkpoints
+    assert cp0.expected_tools == []
+    assert cp0.should_trigger_skill is False
+    assert "parent_checkpoint_ids" not in cp0.metadata
+
+    assert cp1.expected_tools == ["run_sql"]
+    assert cp1.metadata["parent_checkpoint_ids"] == [cp0.checkpoint_id]
+
+    assert cp2.expected_tools == []
+    assert cp2.should_trigger_skill is False
+    assert cp2.metadata["parent_checkpoint_ids"] == [cp1.checkpoint_id]
+    tool_msgs = [m for m in cp2.messages if m.get("role") == "tool"]
+    assert len(tool_msgs) == 1
+    assert tool_msgs[0]["tool_call_id"] == "call_sql_1"
+    assert tool_msgs[0]["name"] == "run_sql"
+
+    # Wrapped {"message": {"role": "tool", ...}} transcript line also preserves name & tool_call_id
+    wrapped_path = tmp_path / "sess_wrapped.jsonl"
+    wrapped_lines = [
+        {"message": {"role": "user", "content": "Check health"}},
+        {
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_ping",
+                        "function": {"name": "ping_service", "arguments": "{}"},
+                    }
+                ],
+            }
+        },
+        {
+            "message": {
+                "role": "tool",
+                "tool_call_id": "call_ping",
+                "name": "ping_service",
+                "content": "ok",
+            }
+        },
+        {"message": {"role": "assistant", "content": "Service is healthy."}},
+    ]
+    wrapped_path.write_text(
+        "\n".join(json.dumps(line) for line in wrapped_lines) + "\n",
+        encoding="utf-8",
+    )
+    rep_wrapped = import_jsonl_transcripts(
+        [wrapped_path], deduplicate=False, include_text_turns=True
+    )
+    assert len(rep_wrapped.checkpoints) == 2
+    wrapped_tool = [
+        m for m in rep_wrapped.checkpoints[1].messages if m.get("role") == "tool"
+    ]
+    assert wrapped_tool[0]["name"] == "ping_service"
+    assert wrapped_tool[0]["tool_call_id"] == "call_ping"
+
+    # 2. agent-trace v1 session with text turns + inline tool_output + tool_result carrying name
+    trace_root = tmp_path / "agent_traces_text"
+    _write_agent_trace_session(
+        trace_root,
+        "sess_trace_text",
+        meta={"session_id": "sess_trace_text"},
+        events=[
+            {"event": "user_prompt", "data": {"prompt": "Start workflow"}},
+            {"event": "assistant_message", "data": {"content": "Step 1 plan."}},
+            {
+                "event": "tool_call",
+                "data": {
+                    "id": "tc_inline",
+                    "tool_name": "calc",
+                    "tool_input": {"expr": "2+2"},
+                    "tool_output": "4",
+                },
+            },
+            {
+                "event": "tool_result",
+                "name": "post_check",
+                "data": {"tool_call_id": "tc_extra", "output": "verified"},
+            },
+            {"event": "assistant_message", "data": {"content": "Final answer: 4."}},
+        ],
+    )
+    rep_at_default = import_agent_traces(trace_root, deduplicate=False)
+    assert len(rep_at_default.checkpoints) == 1
+    assert rep_at_default.checkpoints[0].expected_tools == ["calc"]
+
+    rep_at_full = import_sessions(
+        trace_root, deduplicate=False, include_text_turns=True
+    )
+    assert len(rep_at_full.checkpoints) == 3
+    at0, at1, at2 = rep_at_full.checkpoints
+    assert "parent_checkpoint_ids" not in at0.metadata
+    assert at1.metadata["parent_checkpoint_ids"] == [at0.checkpoint_id]
+    assert at2.metadata["parent_checkpoint_ids"] == [at1.checkpoint_id]
+    at_tools = [m for m in at2.messages if m.get("role") == "tool"]
+    assert [m.get("name") for m in at_tools] == ["calc", "post_check"]
+
+    # 3. OTel GenAI message normalization preserves "name" on role="tool" (flat & parts)
+    otel_path = tmp_path / "otel_tool_name.json"
+    otel_doc = [
+        {
+            "trace_id": "tr_tool_name",
+            "span_id": "sp_1",
+            "attributes": {
+                "gen_ai.input.messages": [
+                    {"role": "user", "content": "Run diagnostics"},
+                    {
+                        "role": "tool",
+                        "tool_call_id": "c_flat",
+                        "name": "diag_tool",
+                        "content": "flat result",
+                    },
+                    {
+                        "role": "tool",
+                        "parts": [
+                            {
+                                "type": "tool_call_response",
+                                "id": "c_part",
+                                "name": "part_tool",
+                                "response": "part result",
+                            }
+                        ],
+                    },
+                ],
+                "gen_ai.output.messages": [
+                    {"role": "assistant", "content": "Diagnostics complete."}
+                ],
+            },
+        }
+    ]
+    otel_path.write_text(json.dumps(otel_doc), encoding="utf-8")
+    rep_otel = import_otel_genai(
+        otel_path, deduplicate=False, include_text_turns=True
+    )
+    assert len(rep_otel.checkpoints) == 1
+    otel_tool_msgs = [
+        m for m in rep_otel.checkpoints[0].messages if m.get("role") == "tool"
+    ]
+    assert [m.get("name") for m in otel_tool_msgs] == ["diag_tool", "part_tool"]

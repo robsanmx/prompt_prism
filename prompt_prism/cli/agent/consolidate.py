@@ -110,9 +110,39 @@ def _load_optional_stability_cert(cert_path_raw: str | None) -> Any:
         ) from exc
 
 
+def _build_distill_config(args: argparse.Namespace) -> Any:
+    from pydantic import ValidationError
+
+    from ...agent.distill import DistillConfig
+    from ...agent.errors import AgentHarnessError, ErrorCode
+
+    raw_patterns = getattr(args, "tool_error_patterns", None)
+    raw_ignored = getattr(args, "ignored_tool_names", None)
+    try:
+        return DistillConfig(
+            max_proposals=int(args.max_proposals),
+            max_proposal_tokens=int(args.max_proposal_tokens),
+            max_total_added_tokens=int(args.max_total_added_tokens),
+            max_total_factors=int(args.max_total_factors),
+            min_cluster_failures=int(args.min_cluster_failures),
+            operations=_parse_operations_arg(getattr(args, "operations", None)),
+            allow_mock_fallback=bool(getattr(args, "allow_mock_fallback", False)),
+            include_tool_output_errors=bool(
+                getattr(args, "include_tool_output_errors", False)
+            ),
+            tool_error_patterns=tuple(raw_patterns) if raw_patterns is not None else (),
+            ignored_tool_names=tuple(raw_ignored) if raw_ignored is not None else (),
+        )
+    except ValidationError as exc:
+        first_msg = exc.errors()[0]["msg"] if exc.errors() else str(exc)
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"Invalid distillation configuration: {first_msg}",
+        ) from exc
+
+
 def _handle_distill(args: argparse.Namespace) -> Tuple[str, int]:
     from ...agent.audit import AgentAudit
-    from ...agent.distill import DistillConfig
 
     camp_path = Path(args.campaign).resolve()
     repo_root = Path(args.repo).resolve()
@@ -126,15 +156,7 @@ def _handle_distill(args: argparse.Namespace) -> Tuple[str, int]:
     )
     use_mock = bool(getattr(args, "mock", False))
     client = None if use_mock else _resolve_client(args.client, use_mock=False)
-    config = DistillConfig(
-        max_proposals=int(args.max_proposals),
-        max_proposal_tokens=int(args.max_proposal_tokens),
-        max_total_added_tokens=int(args.max_total_added_tokens),
-        max_total_factors=int(args.max_total_factors),
-        min_cluster_failures=int(args.min_cluster_failures),
-        operations=_parse_operations_arg(getattr(args, "operations", None)),
-        allow_mock_fallback=bool(getattr(args, "allow_mock_fallback", False)),
-    )
+    config = _build_distill_config(args)
 
     audit = AgentAudit(repo_root=repo_root, campaign=campaign)
     res = audit.distill(
@@ -178,7 +200,6 @@ def _handle_distill(args: argparse.Namespace) -> Tuple[str, int]:
 
 def _handle_consolidate(args: argparse.Namespace) -> Tuple[str, int]:
     from ...agent.audit import AgentAudit
-    from ...agent.distill import DistillConfig
     from ...agent.errors import ErrorCode, exit_code_for
 
     camp_path = Path(args.campaign).resolve()
@@ -227,15 +248,7 @@ def _handle_consolidate(args: argparse.Namespace) -> Tuple[str, int]:
     use_mock = bool(getattr(args, "mock", False))
     client = None if use_mock else _resolve_client(args.client, use_mock=False)
     distill_client = _resolve_optional_client(getattr(args, "distill_client", None))
-    distill_cfg = DistillConfig(
-        max_proposals=int(args.max_proposals),
-        max_proposal_tokens=int(args.max_proposal_tokens),
-        max_total_added_tokens=int(args.max_total_added_tokens),
-        max_total_factors=int(args.max_total_factors),
-        min_cluster_failures=int(args.min_cluster_failures),
-        operations=_parse_operations_arg(getattr(args, "operations", None)),
-        allow_mock_fallback=bool(getattr(args, "allow_mock_fallback", False)),
-    )
+    distill_cfg = _build_distill_config(args)
 
     audit = AgentAudit(repo_root=repo_root, campaign=campaign)
     res = audit.consolidate(
@@ -364,6 +377,28 @@ def _add_distill_limit_args(parser: argparse.ArgumentParser) -> None:
         "--allow-mock-fallback",
         action="store_true",
         help="Permit fallback to deterministic offline mock distiller when live distillation client is omitted",
+    )
+    parser.add_argument(
+        "--include-tool-output-errors",
+        action="store_true",
+        default=False,
+        help="Opt-in scan of role='tool' outputs for conservative built-in crash signals during trajectory RCA",
+    )
+    parser.add_argument(
+        "--tool-error-pattern",
+        dest="tool_error_patterns",
+        action="append",
+        default=None,
+        metavar="REGEX",
+        help="Repeatable ReDoS-safe regex matching custom harness tool-output errors (case-insensitive)",
+    )
+    parser.add_argument(
+        "--ignored-tool",
+        dest="ignored_tool_names",
+        action="append",
+        default=None,
+        metavar="TOOL_NAME",
+        help="Repeatable read-only/lookup tool name excluded from tool-output crash scanning",
     )
 
 

@@ -8,16 +8,23 @@ PromptPrism integrates directly with real coding-agent transcripts, OpenTelemetr
 
 Real coding agents (Claude Code, Codex, Antigravity) rely heavily on generic tools such as `Bash`, `Edit`, and `Read`. Checking only the tool name (`expected_tools: ["Bash"]`) cannot tell a safe `pytest` invocation from a destructive `rm -rf` or `git push --force`.
 
-Use a deterministic YAML or JSON `RubricRuleSet` (`prompt_prism.agent.rubric_rules`) to attach argument-level JSON Schema predicates (`ToolArgsSchemaValid`), `forbidden_tools`, `expected_tools`, `should_trigger_skill`, and `surface_tags` during import—before session-stratified splitting.
+Use a deterministic YAML or JSON `RubricRuleSet` (`prompt_prism.agent.rubric_rules`) to attach argument-level JSON Schema predicates (`ToolArgsSchemaValid`), `forbidden_tools`, `expected_tools`, `should_trigger_skill`, `surface_tags`, and declarative harness tool-error calibration (`tool_error_patterns`, `ignored_tool_names`) during import—before session-stratified splitting.
 
 ### Example `eval_rules.yaml`
 
+Both `RubricRuleSet` (top-level) and individual `RubricRuleSpec` entries accept optional `tool_error_patterns: list[str]` (ReDoS-safe regexes matched case-insensitively against tool outputs) and `ignored_tool_names: list[str]` (read-only/lookup tools excluded from tool-output crash scanning). Patterns declared in `eval_rules.yaml` are persisted onto checkpoint `metadata["tool_error_patterns"]` / `metadata["ignored_tool_names"]` during `import` and evaluated automatically during trajectory RCA and `distill` without requiring `--include-tool-output-errors`:
+
 ```yaml
 schema_version: "1.0.0"
+tool_error_patterns:
+  - "Execution failed\\."
+  - "\\*\\*Exit Code:\\*\\*\\s*[1-9]\\d*"
+ignored_tool_names: ["grep", "read_file", "search_logs"]
 rules:
   - rule_id: global_bash_safety
     match_tools: ["Bash"]
     forbidden_tools: ["delete_database"]
+    tool_error_patterns: ["SandboxTimeoutError:"]
     expected_tool_arg_schemas:
       Bash:
         type: object
@@ -86,10 +93,17 @@ splits = split_screen_holdout(
 
 ### Fail-Closed Rule Guarantees
 
-- **ReDoS safety:** Every `prompt_regex` and every JSON Schema `pattern` / `patternProperties` regex is checked via `compile_safe_regex` before matching.
+- **ReDoS safety:** Every `prompt_regex`, every top-level or per-rule `tool_error_patterns` entry, and every JSON Schema `pattern` / `patternProperties` regex is checked via `compile_safe_regex` before matching.
 - **Conjunctive schema merging:** When multiple rules (or `--tools` + `--rules`) constrain the same tool, schemas are merged via JSON Schema `allOf` so no safety predicate is silently overwritten.
 - **No ground-truth conflicts:** Any overlap between `expected_tools`/`allowed_tools` and `forbidden_tools` fails closed with `ErrorCode.INVALID_SCHEMA`.
 - **Immutability:** `apply_rubric_rules()` never mutates input `CheckpointRecordV1` objects.
+
+### Harness Error-Mapping Calibration (2-Layer Separation)
+
+PromptPrism separates tool-error detection into two layers so unseen agent harnesses never suffer noisy false-positive diagnoses:
+
+1. **Universal Core (conservative by default):** Trajectory RCA always trusts explicit OTel `StatusCode.ERROR` / `metadata["tool_span_errors"]` spans. Opt-in `--include-tool-output-errors` (`include_tool_output_errors=True`) adds conservative built-in crash heuristics (Python tracebacks, non-zero `exit_code`, structured JSON `error`/`isError`) while honoring the explicit passing-session guard whenever a terminal checkpoint declares `session_failed=False` or `is_correct=True`.
+2. **Declarative Harness Patterns (`eval_rules.yaml`):** Before auditing a new agent harness, inspect 2–3 failing tool outputs out-of-band. Map non-standard harness wrappers (such as `Execution failed.`, `**Exit Code:** 1`, or custom sandbox exception headers) via `tool_error_patterns` and exclude read-only/lookup tools that legitimately return text containing `"error"` (such as `grep`, `read_file`, `search_logs`) via `ignored_tool_names` in `eval_rules.yaml`—or pass ad-hoc repeatable `--tool-error-pattern <regex>` and `--ignored-tool <name>` flags on `prism agent distill` / `prism agent consolidate`. Declared `eval_rules.yaml` patterns are stored on checkpoint metadata during `import` and evaluated automatically during RCA/`distill` without requiring `--include-tool-output-errors`.
 
 ---
 
@@ -110,7 +124,7 @@ Supported GenAI & OpenInference v0.1 fields and behaviors:
 - **Messages & tool-response normalization:** `gen_ai.input.messages`, indexed `gen_ai.prompt.*`, and span events (`gen_ai.system.message`, `gen_ai.user.message`, `gen_ai.assistant.message`, `gen_ai.tool.message`) → `messages[]`. Tool response roles (`tool-response`, `tool_response`, `tool_result`) normalize to `"tool"`, and leading `"Call id: <id>"` prefixes are extracted automatically into `tool_call_id`.
 - **Outputs, tools & labels:** `gen_ai.output.messages`, indexed `gen_ai.completion.*`, and `gen_ai.choice` events → `expected_tools`, `allowed_tools`, `expected_skill`; `gen_ai.tool.definitions` (or `gen_ai.request.tools` / `llm.tools` / `--tools`) → normalized OpenAI `tools[]` + `expected_tool_arg_schemas`; explicit attributes or enclosing `AGENT`/`CHAIN` ancestor spans populate `metadata["node_name"]` and `metadata["agent_name"]`.
 - **`TOOL`-span error projection:** Failing `TOOL` spans project up to 3 concise error strings onto the triggering LLM checkpoint's `metadata["tool_span_errors"]` (matched via `tool_call_id`, then `parent_span_id` / direct parent span, then tool name) so Layer 1 diagnostics classify `FailureMode.TOOL_EXECUTION_ERROR`.
-- **Multi-turn trajectory preservation (`--include-text-turns` & `--preserve-trajectory`):** Pass `--include-text-turns` (`include_text_turns=True`) to emit checkpoints for text-only / non-tool LLM turns on OTel imports. Pass `--preserve-trajectory` to enable both `--no-deduplicate` (`deduplicate=False`) and `--include-text-turns` (`include_text_turns=True`), preserving full multi-turn trajectories for downstream trajectory DAG root-cause analysis.
+- **Multi-turn trajectory preservation (`--include-text-turns` & `--preserve-trajectory`):** Pass `--include-text-turns` (`include_text_turns=True`) to emit checkpoints for text-only / non-tool LLM turns. Pass `--preserve-trajectory` to enable both `--no-deduplicate` (`deduplicate=False`) and `--include-text-turns` (`include_text_turns=True`), preserving full multi-turn trajectories for downstream trajectory DAG root-cause analysis. Both flags work consistently across `--from-otel`, `--from-agent-trace`, and `--from-jsonl` (and Python `import_otel_genai`, `import_agent_traces`, `import_jsonl_transcripts`, and `import_sessions`).
 
 ### Additive Parent Lineage Preservation (All 4 Trace Sources)
 
@@ -300,7 +314,7 @@ def build_sandbox_client() -> AgentforceSandboxClient:
 
 Continual offline maintenance combines subtractive pruning (`PRUNE`) with causal rule consolidation (`ADD` / `REPLACE`) under strict holdout hygiene (see [ADR-0002](adr/0002-sleep-time-consolidation-and-adapters.md)):
 
-- **Holdout-firewalled distillation & trajectory RCA (`prism agent distill`):** Runs Layer 1 per-metric diagnostics and Layer 2 cycle-safe trajectory DAG RCA strictly on `screen.jsonl`—failing closed with `ErrorCode.SPLIT_LEAKAGE` on any holdout overlap, holdout partition SHA match, or holdout path—clustering root failures (excluding cascaded downstream symptoms by default and escalating high/critical failures above upstream low/medium faults). Proposes candidate `ADD`/`REPLACE` edits via a compact 5-slot state-machine prompt (`DistillStateTrace` + `safe_add_anchors` hints), deterministically pre-validates every proposal against token caps (`--max-proposals`, `--max-proposal-tokens`, `--max-total-added-tokens`, `--max-total-factors`), procedural hygiene (`reject_debug_logs=True` blocking raw stack traces, timestamped logs, and single-session recaps), `ImmutableSpan` locklists, dry-run splicing, and XXE checks, and emits bounded `<= 4 KB` JSON stdout including `root_failure_count` and `cascaded_symptom_count`.
+- **Holdout-firewalled distillation & trajectory RCA (`prism agent distill`):** Runs Layer 1 per-metric diagnostics and Layer 2 cycle-safe trajectory DAG RCA strictly on `screen.jsonl`—failing closed with `ErrorCode.SPLIT_LEAKAGE` on any holdout overlap, holdout partition SHA match, or holdout path—clustering root failures (excluding cascaded downstream symptoms by default and escalating high/critical failures above upstream low/medium faults). Evaluates any checkpoint `metadata["tool_error_patterns"]` / `metadata["ignored_tool_names"]` populated via `--rules` automatically, and accepts `--include-tool-output-errors`, repeatable `--tool-error-pattern <regex>`, and repeatable `--ignored-tool <name>` on both `prism agent distill` and `prism agent consolidate`. Proposes candidate `ADD`/`REPLACE` edits via a compact 5-slot state-machine prompt (`DistillStateTrace` + `safe_add_anchors` hints), deterministically pre-validates every proposal against token caps (`--max-proposals`, `--max-proposal-tokens`, `--max-total-added-tokens`, `--max-total-factors`), procedural hygiene (`reject_debug_logs=True` blocking raw stack traces, timestamped logs, and single-session recaps), `ImmutableSpan` locklists, dry-run splicing, and XXE checks, and emits bounded `<= 4 KB` JSON stdout including `root_failure_count` and `cascaded_symptom_count`.
 - **Rolling holdout epochs (`prism agent consolidate`):** Executes one full sleep-time epoch end-to-end via `EpochHoldoutManager`:
   1. Deduplicates incoming sessions against all previously seen epochs and splits brand-new sessions into fresh `screen_t` / `holdout_t`.
   2. Demotes retired holdout sessions from prior epochs into `screen_t` (bounded by `--max-replay-sessions`) to guard against catastrophic forgetting.

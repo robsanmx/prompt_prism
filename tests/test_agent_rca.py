@@ -2094,3 +2094,589 @@ def test_silent_terminal_failure_detection_and_warnings() -> None:
     assert dags["sess_sf"].root_failure_ids == []
     assert dags["sess_ic_failed"].root_failure_ids == ["ic1"]
     assert dags["sess_localized"].root_failure_ids == ["loc0"]
+
+
+def test_traceback_exception_line_extraction_skips_trailing_logs() -> None:
+    # 1. Standard traceback followed by trailing status / log lines
+    tb_trailing_logs = (
+        "Traceback (most recent call last):\n"
+        '  File "worker.py", line 14, in run\n'
+        "    return 1 / 0\n"
+        "ZeroDivisionError: division by zero\n"
+        "Execution finished in 0.12s\n"
+        "--- end stderr ---"
+    )
+    err1 = rca_mod._detect_tool_output_error(
+        {"role": "tool", "name": "python", "content": tb_trailing_logs}
+    )
+    assert err1 == "python: Traceback (most recent call last): ZeroDivisionError: division by zero"
+
+    # 2. Traceback followed by non-zero exit code line must preserve exception line
+    tb_with_exit = (
+        "Traceback (most recent call last):\n"
+        '  File "query.py", line 8, in execute\n'
+        "    return row['missing_key']\n"
+        "KeyError: 'missing_key'\n"
+        "exit code: 1"
+    )
+    err2 = rca_mod._detect_tool_output_error(
+        {"role": "tool", "name": "exec", "content": tb_with_exit}
+    )
+    assert err2 == "exec: exitcode 1: Traceback (most recent call last): KeyError: 'missing_key'"
+
+    # 3. Chained traceback selects the final exception, ignoring trailing log line
+    tb_chained = (
+        "Traceback (most recent call last):\n"
+        '  File "a.py", line 2, in parse\n'
+        "    int('bad')\n"
+        "ValueError: invalid literal\n"
+        "\n"
+        "During handling of the above exception, another exception occurred:\n"
+        "\n"
+        "Traceback (most recent call last):\n"
+        '  File "b.py", line 9, in main\n'
+        "    raise RuntimeError('pipeline aborted')\n"
+        "RuntimeError: pipeline aborted\n"
+        "[INFO] cleanup complete"
+    )
+    err3 = rca_mod._detect_tool_output_error(
+        {"role": "tool", "content": tb_chained}
+    )
+    assert err3 == "Traceback (most recent call last): RuntimeError: pipeline aborted"
+
+    # 4. Non-standard exception class (StopIteration) falls back to first non-indented non-File line
+    tb_stop_iter = (
+        "Traceback (most recent call last):\n"
+        '  File "iter.py", line 5, in step\n'
+        "    next(empty_iter)\n"
+        "StopIteration\n"
+        "Runner status: done"
+    )
+    err4 = rca_mod._detect_tool_output_error(
+        {"role": "tool", "content": tb_stop_iter}
+    )
+    assert err4 == "Traceback (most recent call last): StopIteration"
+
+    # 5. Bare Exception line is preferred over trailing generic "Error:" wrapper log line
+    tb_bare_exc = (
+        "Traceback (most recent call last):\n"
+        '  File "app.py", line 3, in run\n'
+        "    raise Exception('bad state')\n"
+        "Exception: bad state\n"
+        "Error: subprocess terminated"
+    )
+    err5 = rca_mod._detect_tool_output_error(
+        {"role": "tool", "content": tb_bare_exc}
+    )
+    assert err5 == "Traceback (most recent call last): Exception: bad state"
+
+    # 6. Truncated traceback with only indented frame lines falls back cleanly to tail_lines[-1]
+    tb_truncated = (
+        "Traceback (most recent call last):\n"
+        '  File "cut.py", line 1, in main\n'
+        "    call_something()"
+    )
+    err6 = rca_mod._detect_tool_output_error(
+        {"role": "tool", "content": tb_truncated}
+    )
+    assert err6 == "Traceback (most recent call last): call_something()"
+
+
+def test_explicit_passing_session_guard_for_include_tool_output_errors() -> None:
+    tb_msg = {
+        "role": "tool",
+        "tool_call_id": "call_rec_1",
+        "name": "python",
+        "content": (
+            "Traceback (most recent call last):\n"
+            '  File "script.py", line 2, in <module>\n'
+            "ZeroDivisionError: division by zero"
+        ),
+    }
+
+    # 1. Multi-turn explicitly passing session (session_failed=False) with mid-run recovered crash
+    s_pass_sf = [
+        _make_cp(
+            "psf0",
+            "sess_pass_sf",
+            turn_index=0,
+            metadata={"emitted_tool_call_ids": ["call_rec_1"]},
+        ),
+        _make_cp(
+            "psf1",
+            "sess_pass_sf",
+            turn_index=1,
+            messages=[{"role": "user", "content": "Run"}, tb_msg],
+            metadata={"session_failed": False},
+        ),
+    ]
+
+    # 2. Multi-turn explicitly passing session (is_correct=True) with mid-run recovered crash
+    s_pass_ic = [
+        _make_cp("pic0", "sess_pass_ic", turn_index=0),
+        _make_cp(
+            "pic1",
+            "sess_pass_ic",
+            turn_index=1,
+            messages=[
+                {"role": "user", "content": "Run"},
+                {"role": "tool", "name": "bash", "content": "exit code: 1\nretryable"},
+            ],
+            metadata={"is_correct": True},
+        ),
+    ]
+
+    # 3. Single-turn explicitly passing session under fallback_all_when_no_metadata=True
+    s_pass_single = [
+        _make_cp(
+            "ps0",
+            "sess_pass_single",
+            turn_index=0,
+            messages=[
+                {"role": "user", "content": "Run"},
+                {"role": "tool", "name": "api", "content": '{"error": "transient"}'},
+            ],
+            metadata={"is_correct": True},
+        )
+    ]
+
+    # Pure passing batch: zero false positives even with fallback_all_when_no_metadata=True
+    rep_passing_only = analyze_session_trajectories(
+        [*s_pass_sf, *s_pass_ic, *s_pass_single],
+        include_tool_output_errors=True,
+        fallback_all_when_no_metadata=True,
+    )
+    assert rep_passing_only.failing_sessions == 0
+    assert rep_passing_only.total_root_failures == 0
+    assert rep_passing_only.root_failure_checkpoint_ids == []
+    assert rep_passing_only.warnings == []
+
+    # 4. Failing session (session_failed=True) IS still localized to root turn via tool output
+    s_fail = [
+        _make_cp(
+            "fl0",
+            "sess_fail_toe",
+            turn_index=0,
+            metadata={"emitted_tool_call_ids": ["call_fail_1"]},
+        ),
+        _make_cp(
+            "fl1",
+            "sess_fail_toe",
+            turn_index=1,
+            messages=[
+                {"role": "user", "content": "Run"},
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_fail_1",
+                    "name": "python",
+                    "content": tb_msg["content"],
+                },
+            ],
+            metadata={"session_failed": True},
+        ),
+    ]
+
+    # 5. Explicitly passing session where turn 0 has explicit tool_span_errors -> still honored
+    s_pass_explicit_step = [
+        _make_cp(
+            "pes0",
+            "sess_pass_explicit_step",
+            turn_index=0,
+            metadata={"tool_span_errors": ["sql: deadlock detected"]},
+        ),
+        _make_cp(
+            "pes1",
+            "sess_pass_explicit_step",
+            turn_index=1,
+            metadata={"is_correct": True},
+        ),
+    ]
+
+    # 6. Contradictory final metadata (session_failed=True AND is_correct=True) -> fail-safe
+    s_conflict = [
+        _make_cp(
+            "cf0",
+            "sess_conflict",
+            turn_index=0,
+            messages=[
+                {"role": "user", "content": "Run"},
+                {"role": "tool", "name": "api", "content": '{"error": "fatal"}'},
+            ],
+            metadata={"session_failed": True, "is_correct": True},
+        )
+    ]
+
+    rep_mixed = analyze_session_trajectories(
+        [*s_pass_sf, *s_pass_ic, *s_fail, *s_pass_explicit_step, *s_conflict],
+        include_tool_output_errors=True,
+    )
+    dags = {s.session_id: s for s in rep_mixed.sessions}
+    assert dags["sess_pass_sf"].root_failure_ids == []
+    assert dags["sess_pass_ic"].root_failure_ids == []
+    assert dags["sess_fail_toe"].root_failure_ids == ["fl0"]
+    assert "sess_fail_toe" not in rep_mixed.silent_terminal_failure_sessions
+    assert dags["sess_pass_explicit_step"].root_failure_ids == ["pes0"]
+    assert dags["sess_conflict"].root_failure_ids == ["cf0"]
+
+    # 7. incumbent_cells is not None is NOT suppressed by the metadata-only guard
+    cp_cell = _make_cp(
+        "c_toe_0",
+        "sess_cell_toe",
+        turn_index=0,
+        expected_tools=["run_sql"],
+        messages=[
+            {"role": "user", "content": "Run"},
+            {"role": "tool", "name": "run_sql", "content": '{"error": "bad query"}'},
+        ],
+        metadata={"is_correct": True},
+    )
+    cell_ok = _make_cell(
+        cp_cell, tool_calls=[{"name": "run_sql", "arguments": {"q": "SELECT 1"}}]
+    )
+    rep_cell = analyze_session_trajectories(
+        [cp_cell],
+        incumbent_cells=[cell_ok],
+        scoring=ScoringPolicy(metric_weights={"ToolSelectionMatch": 1.0}),
+        include_tool_output_errors=True,
+    )
+    assert rep_cell.root_failure_checkpoint_ids == ["c_toe_0"]
+
+
+def test_tool_error_patterns_explicit_and_metadata_with_ignored_tool_names() -> None:
+    # 1. Explicit tool_error_patterns catches custom harness errors even with
+    #    include_tool_output_errors=False and derives tool name from linked emitter.
+    c0 = _make_cp(
+        "c0",
+        "sess_explicit_pat",
+        turn_index=0,
+        expected_tools=["run_exec"],
+        metadata={"emitted_tool_call_ids": ["call_exec_1"]},
+    )
+    c1 = _make_cp(
+        "c1",
+        "sess_explicit_pat",
+        turn_index=1,
+        messages=[
+            {"role": "user", "content": "Run job"},
+            {
+                "role": "tool",
+                "tool_call_id": "call_exec_1",
+                "content": (
+                    "Preparing sandbox...\n"
+                    "Execution failed. Connection refused to upstream worker\n"
+                    "Done."
+                ),
+            },
+        ],
+    )
+    # 2. Per-checkpoint metadata["tool_error_patterns"] propagates via tool_call_id
+    #    (even with include_tool_output_errors=False) + large output bounded safely.
+    m0 = _make_cp(
+        "m0",
+        "sess_meta_pat",
+        turn_index=0,
+        expected_tools=["sandbox_cli"],
+        metadata={
+            "emitted_tool_call_ids": ["call_sb_1"],
+            "tool_error_patterns": [r"\*\*Exit Code:\*\*\s*[1-9]\d*"],
+        },
+    )
+    large_prefix = "ok line\n" * 3000  # > DEFAULT_MAX_REGEX_INPUT_LENGTH (16384)
+    m1 = _make_cp(
+        "m1",
+        "sess_meta_pat",
+        turn_index=1,
+        messages=[
+            {"role": "user", "content": "Run large script"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_sb_1", "function": {"name": "sandbox_cli"}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_sb_1",
+                "content": f"{large_prefix}**Exit Code:** 2\n",
+            },
+        ],
+    )
+    # 3. Read-only lookup tool ignored via explicit ignored_tool_names (case-insensitive)
+    #    and via metadata["ignored_tool_names"], resolving tool name via msg["name"] or
+    #    assistant tool_calls / single expected_tools[0].
+    g0 = _make_cp(
+        "g0",
+        "sess_ignored_explicit",
+        turn_index=0,
+        expected_tools=["Read_File"],
+        metadata={"emitted_tool_call_ids": ["call_rf_1"]},
+    )
+    g1 = _make_cp(
+        "g1",
+        "sess_ignored_explicit",
+        turn_index=1,
+        messages=[
+            {"role": "user", "content": "Inspect fixture file"},
+            {
+                "role": "tool",
+                "tool_call_id": "call_rf_1",
+                "content": (
+                    "Traceback (most recent call last):\n"
+                    '  File "fixture.py", line 1, in <module>\n'
+                    "ValueError: sample\n"
+                    "Execution failed. fixture text"
+                ),
+            },
+        ],
+    )
+    r0 = _make_cp(
+        "r0",
+        "sess_ignored_meta",
+        turn_index=0,
+        expected_tools=["grep_logs"],
+        metadata={
+            "emitted_tool_call_ids": ["call_grep_1"],
+            "ignored_tool_names": ["grep_logs"],
+        },
+    )
+    r1 = _make_cp(
+        "r1",
+        "sess_ignored_meta",
+        turn_index=1,
+        messages=[
+            {"role": "user", "content": "Search logs for past errors"},
+            {
+                "role": "tool",
+                "tool_call_id": "call_grep_1",
+                "name": "grep_logs",
+                "content": "Execution failed. historical log line",
+            },
+        ],
+    )
+    # 4. Explicit OTel tool_span_errors is NOT suppressed by ignored_tool_names
+    sp_cp = _make_cp(
+        "sp0",
+        "sess_span_ignored",
+        turn_index=0,
+        expected_tools=["read_file"],
+        metadata={"tool_span_errors": ["read_file: PermissionError: access denied"]},
+    )
+
+    rep_custom_only = analyze_session_trajectories(
+        [c0, c1, m0, m1, g0, g1, r0, r1, sp_cp],
+        include_tool_output_errors=False,
+        tool_error_patterns=[r"Execution failed\."],
+        ignored_tool_names=["read_file"],
+    )
+    dags = {s.session_id: _nodes_by_id(s) for s in rep_custom_only.sessions}
+
+    # c0 fails with custom pattern + derived tool name run_exec
+    assert dags["sess_explicit_pat"]["c0"].diagnosis.failed is True
+    assert dags["sess_explicit_pat"]["c0"].diagnosis.failure_modes == [
+        FailureMode.TOOL_EXECUTION_ERROR
+    ]
+    assert dags["sess_explicit_pat"]["c0"].diagnosis.tool_execution_errors == [
+        "run_exec: Execution failed. Connection refused to upstream worker"
+    ]
+    assert dags["sess_explicit_pat"]["c1"].diagnosis.failed is False
+
+    # m0 fails via metadata["tool_error_patterns"] even on >16KB output
+    assert dags["sess_meta_pat"]["m0"].diagnosis.failed is True
+    assert dags["sess_meta_pat"]["m0"].diagnosis.tool_execution_errors == [
+        "sandbox_cli: **Exit Code:** 2"
+    ]
+
+    # Ignored read_file and grep_logs produce zero false positives
+    assert dags["sess_ignored_explicit"]["g0"].diagnosis.failed is False
+    assert dags["sess_ignored_explicit"]["g1"].diagnosis.failed is False
+    assert dags["sess_ignored_meta"]["r0"].diagnosis.failed is False
+    assert dags["sess_ignored_meta"]["r1"].diagnosis.failed is False
+
+    # Explicit OTel tool_span_errors stays unaffected by ignored_tool_names
+    assert dags["sess_span_ignored"]["sp0"].diagnosis.failed is True
+    assert dags["sess_span_ignored"]["sp0"].diagnosis.failure_modes == [
+        FailureMode.TOOL_EXECUTION_ERROR
+    ]
+
+    # Built-in heuristics (include_tool_output_errors=True) ALSO respect ignored_tool_names
+    rep_builtin_ignored = analyze_session_trajectories(
+        [g0, g1],
+        include_tool_output_errors=True,
+        ignored_tool_names=["read_file"],
+    )
+    assert rep_builtin_ignored.failing_sessions == 0
+    assert rep_builtin_ignored.total_root_failures == 0
+
+
+def test_passing_session_guard_suppresses_recovered_custom_tool_error_patterns() -> None:
+    pass_sf = [
+        _make_cp(
+            "cp_ps0",
+            "sess_custom_pass_sf",
+            turn_index=0,
+            expected_tools=["run_exec"],
+            metadata={
+                "emitted_tool_call_ids": ["c_p1"],
+                "tool_error_patterns": [r"Execution failed\."],
+            },
+        ),
+        _make_cp(
+            "cp_ps1",
+            "sess_custom_pass_sf",
+            turn_index=1,
+            messages=[
+                {"role": "user", "content": "Run task"},
+                {
+                    "role": "tool",
+                    "tool_call_id": "c_p1",
+                    "name": "run_exec",
+                    "content": "Execution failed. Retrying...",
+                },
+            ],
+            metadata={"session_failed": False},
+        ),
+    ]
+    pass_ic = [
+        _make_cp(
+            "cp_pi0",
+            "sess_custom_pass_ic",
+            turn_index=0,
+            messages=[
+                {"role": "user", "content": "Run task"},
+                {
+                    "role": "tool",
+                    "name": "run_exec",
+                    "content": "Execution failed. Transient error",
+                },
+            ],
+            metadata={"is_correct": True},
+        )
+    ]
+    fail_sf = [
+        _make_cp(
+            "cp_fl0",
+            "sess_custom_fail_sf",
+            turn_index=0,
+            expected_tools=["run_exec"],
+            metadata={"emitted_tool_call_ids": ["c_f1"]},
+        ),
+        _make_cp(
+            "cp_fl1",
+            "sess_custom_fail_sf",
+            turn_index=1,
+            messages=[
+                {"role": "user", "content": "Run task"},
+                {
+                    "role": "tool",
+                    "tool_call_id": "c_f1",
+                    "name": "run_exec",
+                    "content": "Execution failed. Fatal error",
+                },
+            ],
+            metadata={"session_failed": True},
+        ),
+    ]
+
+    rep = analyze_session_trajectories(
+        [*pass_sf, *pass_ic, *fail_sf],
+        tool_error_patterns=[r"Execution failed\."],
+        fallback_all_when_no_metadata=True,
+    )
+    assert rep.failing_sessions == 1
+    assert rep.root_failure_checkpoint_ids == ["cp_fl0"]
+    assert rep.silent_terminal_failure_sessions == []
+
+
+def test_tool_error_patterns_and_ignored_tool_names_fail_closed_validation() -> None:
+    cp_ok = _make_cp("v0", "sess_val", turn_index=0)
+
+    # ReDoS, syntax error, blank, non-string, and bare string fail closed even on empty records
+    for bad_pats in (
+        ["(a+)+$"],
+        ["[unclosed"],
+        ["   "],
+        [123],
+        "Execution failed",
+    ):
+        with pytest.raises(AgentHarnessError) as exc_info:
+            analyze_session_trajectories(
+                [], tool_error_patterns=bad_pats  # type: ignore[arg-type]
+            )
+        assert exc_info.value.code == ErrorCode.INVALID_SCHEMA
+
+    # Unsafe / blank regex inside checkpoint metadata["tool_error_patterns"] fails closed
+    for bad_meta_pat in (["(a+)+$"], [""]):
+        cp_bad_meta = _make_cp(
+            "v_meta",
+            "sess_bad_meta",
+            turn_index=0,
+            metadata={"tool_error_patterns": bad_meta_pat},
+        )
+        with pytest.raises(AgentHarnessError) as exc_meta:
+            analyze_session_trajectories([cp_bad_meta])
+        assert exc_meta.value.code == ErrorCode.INVALID_SCHEMA
+
+    # Invalid ignored_tool_names fails closed
+    for bad_ign in (["  "], [42], "grep"):
+        with pytest.raises(AgentHarnessError) as exc_ign:
+            analyze_session_trajectories(
+                [cp_ok], ignored_tool_names=bad_ign  # type: ignore[arg-type]
+            )
+        assert exc_ign.value.code == ErrorCode.INVALID_SCHEMA
+
+
+def test_observed_assistant_tool_call_name_overrides_rubric_expected_tools() -> None:
+    # cp0 expects run_sql (rubric ground truth), but the agent actually called read_file
+    # under call_actual_read; role="tool" omits "name". Observed assistant.tool_calls
+    # must take precedence over cp0.expected_tools so ignored_tool_names=["read_file"]
+    # suppresses the error and non-ignored errors report "read_file: ...".
+    cp0 = _make_cp(
+        "prec_0",
+        "sess_prec",
+        turn_index=0,
+        expected_tools=["run_sql"],
+        metadata={"emitted_tool_call_ids": ["call_actual_read"]},
+    )
+    cp1 = _make_cp(
+        "prec_1",
+        "sess_prec",
+        turn_index=1,
+        messages=[
+            {"role": "user", "content": "Query orders"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_actual_read",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": '{"path":"a.txt"}'},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_actual_read",
+                "content": "Execution failed. sample error in fixture",
+            },
+        ],
+    )
+
+    rep_ignored = analyze_session_trajectories(
+        [cp0, cp1],
+        tool_error_patterns=[r"Execution failed\."],
+        ignored_tool_names=["read_file"],
+    )
+    assert rep_ignored.failing_sessions == 0
+    assert rep_ignored.root_failure_checkpoint_ids == []
+
+    rep_reported = analyze_session_trajectories(
+        [cp0, cp1],
+        tool_error_patterns=[r"Execution failed\."],
+    )
+    assert rep_reported.root_failure_checkpoint_ids == ["prec_0"]
+    diag0 = _nodes_by_id(rep_reported.sessions[0])["prec_0"].diagnosis
+    assert diag0.tool_execution_errors == [
+        "read_file: Execution failed. sample error in fixture"
+    ]

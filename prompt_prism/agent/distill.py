@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -24,11 +25,13 @@ from xml.sax.saxutils import escape as xml_escape
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from ..core.llm import LLMClient
+from ..core.regex_safety import compile_safe_regex
 from ..core.schema import canonical_json_sha256, validate_schema_version
 from .adapters.agentforce import validate_agentforce_xml
 from .errors import AgentHarnessError, ErrorCode
 from .importers import load_checkpoints_jsonl
 from .models import (
+    BUILTIN_AGENT_METRICS,
     DEFAULT_SCHEMA_VERSION,
     SCHEMA_MAJOR,
     CampaignSpecV1,
@@ -141,6 +144,9 @@ class DistillConfig(BaseModel):
     use_trajectory_rca: bool = True
     include_cascaded_failures: bool = False
     severity_escalation: bool = True
+    include_tool_output_errors: bool = False
+    tool_error_patterns: tuple[str, ...] = ()
+    ignored_tool_names: tuple[str, ...] = ()
 
     @field_validator(
         "use_state_machine_prompt",
@@ -148,6 +154,7 @@ class DistillConfig(BaseModel):
         "use_trajectory_rca",
         "include_cascaded_failures",
         "severity_escalation",
+        "include_tool_output_errors",
         mode="before",
     )
     @classmethod
@@ -178,6 +185,49 @@ class DistillConfig(BaseModel):
         if not value:
             raise ValueError("operations must contain at least one FactorOperation.")
         return tuple(dict.fromkeys(value))
+
+    @field_validator("tool_error_patterns", mode="before")
+    @classmethod
+    def _check_tool_error_patterns(cls, value: Any) -> tuple[str, ...]:
+        if isinstance(value, (str, bytes, bytearray)) or not isinstance(
+            value, Sequence
+        ):
+            raise ValueError(
+                "tool_error_patterns must be a sequence of non-empty regex strings."
+            )
+        cleaned: list[str] = []
+        for raw in value:
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError(
+                    "tool_error_patterns entries must be non-empty strings."
+                )
+            pat = raw.strip()
+            try:
+                compile_safe_regex(pat, flags=re.IGNORECASE)
+            except (ValueError, re.error) as exc:
+                raise ValueError(
+                    f"Invalid or unsafe tool_error_patterns entry {pat!r}: {exc}"
+                ) from exc
+            cleaned.append(pat)
+        return tuple(dict.fromkeys(cleaned))
+
+    @field_validator("ignored_tool_names", mode="before")
+    @classmethod
+    def _check_ignored_tool_names(cls, value: Any) -> tuple[str, ...]:
+        if isinstance(value, (str, bytes, bytearray)) or not isinstance(
+            value, Sequence
+        ):
+            raise ValueError(
+                "ignored_tool_names must be a sequence of non-empty tool-name strings."
+            )
+        cleaned: list[str] = []
+        for raw in value:
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError(
+                    "ignored_tool_names entries must be non-empty strings."
+                )
+            cleaned.append(raw.strip())
+        return tuple(dict.fromkeys(cleaned))
 
 
 class FailureCluster(BaseModel):
@@ -505,6 +555,61 @@ def _make_cluster_id(
     return f"cluster_{slug}_{digest}"
 
 
+def _validate_tool_error_filter_args(
+    tool_error_patterns: Sequence[str] | None,
+    ignored_tool_names: Sequence[str] | None,
+) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
+    """Fail closed on malformed/unsafe tool-error filter arguments even when records are empty or RCA is off."""
+    norm_patterns: tuple[str, ...] | None = None
+    if tool_error_patterns is not None:
+        if isinstance(
+            tool_error_patterns, (str, bytes, bytearray)
+        ) or not isinstance(tool_error_patterns, Sequence):
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                "tool_error_patterns must be a sequence of non-empty regex strings.",
+            )
+        cleaned_pats: list[str] = []
+        for raw in tool_error_patterns:
+            if not isinstance(raw, str) or not raw.strip():
+                raise AgentHarnessError.from_code(
+                    ErrorCode.INVALID_SCHEMA,
+                    f"tool_error_patterns entries must be non-empty strings, got {raw!r}.",
+                )
+            pat = raw.strip()
+            try:
+                compile_safe_regex(pat, flags=re.IGNORECASE)
+            except (ValueError, re.error) as exc:
+                raise AgentHarnessError.from_code(
+                    ErrorCode.INVALID_SCHEMA,
+                    f"Invalid or unsafe tool_error_patterns regex {pat!r}: {exc}",
+                    {"pattern": pat},
+                ) from exc
+            cleaned_pats.append(pat)
+        norm_patterns = tuple(dict.fromkeys(cleaned_pats))
+
+    norm_ignored: tuple[str, ...] | None = None
+    if ignored_tool_names is not None:
+        if isinstance(
+            ignored_tool_names, (str, bytes, bytearray)
+        ) or not isinstance(ignored_tool_names, Sequence):
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                "ignored_tool_names must be a sequence of non-empty tool-name strings.",
+            )
+        cleaned_ign: list[str] = []
+        for raw in ignored_tool_names:
+            if not isinstance(raw, str) or not raw.strip():
+                raise AgentHarnessError.from_code(
+                    ErrorCode.INVALID_SCHEMA,
+                    f"ignored_tool_names entries must be non-empty strings, got {raw!r}.",
+                )
+            cleaned_ign.append(raw.strip())
+        norm_ignored = tuple(dict.fromkeys(cleaned_ign))
+
+    return norm_patterns, norm_ignored
+
+
 def _cluster_records_with_rca(
     records: Sequence[CheckpointRecordV1],
     *,
@@ -523,8 +628,14 @@ def _cluster_records_with_rca(
     use_trajectory_rca: bool = True,
     include_cascaded_failures: bool = False,
     severity_escalation: bool = True,
+    include_tool_output_errors: bool = False,
+    tool_error_patterns: Sequence[str] | None = None,
+    ignored_tool_names: Sequence[str] | None = None,
 ) -> tuple[list[FailureCluster], RootCauseReport | None]:
     """Cluster verified screening checkpoints, optionally via Layer 1+2 trajectory RCA."""
+    norm_patterns, norm_ignored = _validate_tool_error_filter_args(
+        tool_error_patterns, ignored_tool_names
+    )
     if not records:
         return [], None
 
@@ -535,7 +646,7 @@ def _cluster_records_with_rca(
     modes_by_cp: dict[str, set[str]] = {}
     rca_report: RootCauseReport | None = None
     node_by_cp: dict[str, TrajectoryNode] = {}
-    descendant_paths_by_root: dict[str, list[str]] = {}
+    descendant_symptoms_by_root: dict[str, set[str]] = {}
 
     if use_trajectory_rca:
         rca_report = analyze_session_trajectories(
@@ -551,6 +662,9 @@ def _cluster_records_with_rca(
             allow_holdout_filename=allow_holdout_filename,
             fallback_all_when_no_metadata=fallback_all_when_no_metadata,
             severity_escalation=severity_escalation,
+            include_tool_output_errors=include_tool_output_errors,
+            tool_error_patterns=norm_patterns,
+            ignored_tool_names=norm_ignored,
         )
         cp_by_id: dict[str, CheckpointRecordV1] = {}
         for cp in records:
@@ -560,10 +674,11 @@ def _cluster_records_with_rca(
             for node in dag.nodes:
                 node_by_cp[node.diagnosis.checkpoint_id] = node
             for node in dag.nodes:
-                if node.causal_role == CausalRole.CASCADED_SYMPTOM and node.causal_path:
+                if node.causal_role == CausalRole.CASCADED_SYMPTOM:
+                    symptom_cid = node.diagnosis.checkpoint_id
                     for root_id in node.root_cause_ids:
-                        descendant_paths_by_root.setdefault(root_id, []).append(
-                            node.causal_path
+                        descendant_symptoms_by_root.setdefault(root_id, set()).add(
+                            symptom_cid
                         )
 
         selected_ids: list[str]
@@ -583,14 +698,27 @@ def _cluster_records_with_rca(
         cp_by_id_legacy = {cp.checkpoint_id: cp for cp in records}
         ev = None if cell_scorer is not None else _build_default_evaluator(policy)
         obs_by_cp: dict[str, list[tuple[float, bool]]] = {}
+        custom_rubric_failed_cps: set[str] = set()
         for cell in incumbent_cells:
             cp_match = cp_by_id_legacy.get(cell.checkpoint_id)
             if cp_match is None:
                 continue
-            sc, safe, _, _ = score_cell(
+            sc, safe, raw_metrics, _ = score_cell(
                 cell, cp_match, policy, cell_scorer=cell_scorer, evaluator=ev
             )
             obs_by_cp.setdefault(cp_match.checkpoint_id, []).append((sc, safe))
+            if any(
+                not isinstance(m_val, bool)
+                and isinstance(m_val, (int, float))
+                and math.isfinite(float(m_val))
+                and float(m_val) < 1.0
+                for m_key, m_val in raw_metrics.items()
+                if str(m_key) not in BUILTIN_AGENT_METRICS
+            ):
+                modes_by_cp.setdefault(cp_match.checkpoint_id, set()).add(
+                    "rubric_failed"
+                )
+                custom_rubric_failed_cps.add(cp_match.checkpoint_id)
 
             invoked: set[str] = set()
             for tc in cell.response.tool_calls:
@@ -625,7 +753,11 @@ def _cluster_records_with_rca(
             mean_score = sum(sc for sc, _ in obs) / len(obs)
             if mean_score < policy.quality_floor:
                 modes_by_cp.setdefault(cp.checkpoint_id, set()).add("low_quality")
-            if any_unsafe or mean_score < policy.quality_floor:
+            if (
+                any_unsafe
+                or mean_score < policy.quality_floor
+                or cp.checkpoint_id in custom_rubric_failed_cps
+            ):
                 failing_cps.append(cp)
     else:
         explicit = [
@@ -697,18 +829,19 @@ def _cluster_records_with_rca(
                     for m in node_by_cp[cid].diagnosis.failure_modes
                 }
             )
-            root_cause_count = sum(
-                1
+            cluster_root_ids = {
+                cid
                 for cid in cp_ids
                 if cid in node_by_cp
                 and node_by_cp[cid].causal_role == CausalRole.ROOT_FAILURE
-            )
-            cascaded_symptom_count = sum(
-                node_by_cp[cid].downstream_cascade_count
-                for cid in cp_ids
-                if cid in node_by_cp
-                and node_by_cp[cid].causal_role == CausalRole.ROOT_FAILURE
-            )
+            }
+            root_cause_count = len(cluster_root_ids)
+            unique_cascaded_symptoms: set[str] = {
+                scid
+                for root_id in cluster_root_ids
+                for scid in descendant_symptoms_by_root.get(root_id, ())
+            }
+            cascaded_symptom_count = len(unique_cascaded_symptoms)
 
             path_counts: dict[str, int] = {}
             err_counts: dict[str, int] = {}
@@ -718,14 +851,18 @@ def _cluster_records_with_rca(
             seen_excerpts: set[str] = set()
             best_severity: FailureSeverity | None = None
 
+            for scid in sorted(unique_cascaded_symptoms):
+                sc_node = node_by_cp.get(scid)
+                if sc_node is not None and sc_node.causal_path:
+                    path_counts[sc_node.causal_path] = (
+                        path_counts.get(sc_node.causal_path, 0) + 1
+                    )
+
             for cid in cp_ids:
                 traj_node = node_by_cp.get(cid)
                 if traj_node is None:
                     continue
-                if traj_node.causal_role == CausalRole.ROOT_FAILURE:
-                    for cpath in descendant_paths_by_root.get(cid, ()):
-                        path_counts[cpath] = path_counts.get(cpath, 0) + 1
-                if traj_node.causal_path:
+                if traj_node.causal_path and cid not in unique_cascaded_symptoms:
                     path_counts[traj_node.causal_path] = (
                         path_counts.get(traj_node.causal_path, 0) + 1
                     )
@@ -845,6 +982,9 @@ def cluster_screen_failures(
     use_trajectory_rca: bool = True,
     include_cascaded_failures: bool = False,
     severity_escalation: bool = True,
+    include_tool_output_errors: bool = False,
+    tool_error_patterns: Sequence[str] | None = None,
+    ignored_tool_names: Sequence[str] | None = None,
 ) -> list[FailureCluster]:
     """Cluster failing screening checkpoints deterministically by cascade impact and count.
 
@@ -869,6 +1009,9 @@ def cluster_screen_failures(
         forbidden_holdout_session_ids=forbidden_holdout_session_ids,
         forbidden_holdout_sha256=forbidden_holdout_sha256,
         allow_holdout_filename=allow_holdout_filename,
+    )
+    norm_patterns, norm_ignored = _validate_tool_error_filter_args(
+        tool_error_patterns, ignored_tool_names
     )
     if not records:
         return []
@@ -897,6 +1040,9 @@ def cluster_screen_failures(
         use_trajectory_rca=use_trajectory_rca,
         include_cascaded_failures=include_cascaded_failures,
         severity_escalation=severity_escalation,
+        include_tool_output_errors=include_tool_output_errors,
+        tool_error_patterns=norm_patterns,
+        ignored_tool_names=norm_ignored,
     )
     return clusters
 
@@ -2787,6 +2933,9 @@ def distill_candidates(
         use_trajectory_rca=cfg.use_trajectory_rca,
         include_cascaded_failures=cfg.include_cascaded_failures,
         severity_escalation=cfg.severity_escalation,
+        include_tool_output_errors=cfg.include_tool_output_errors,
+        tool_error_patterns=cfg.tool_error_patterns,
+        ignored_tool_names=cfg.ignored_tool_names,
     )
     if rca_report is not None and rca_report.warnings:
         for rca_warn in rca_report.warnings:

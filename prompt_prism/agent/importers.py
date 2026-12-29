@@ -520,6 +520,7 @@ def _build_session_checkpoints(
     default_slice_id: str,
     tools: list[dict[str, Any]] | None,
     meta: dict[str, Any],
+    include_text_turns: bool = False,
 ) -> list[CheckpointRecordV1]:
     history: list[dict[str, Any]] = []
     emitted: list[CheckpointRecordV1] = []
@@ -535,6 +536,8 @@ def _build_session_checkpoints(
         skill_hit: str | None,
         extra_tags: list[str] | None = None,
         tool_call_ids: Sequence[str] | None = None,
+        *,
+        text_only: bool = False,
     ) -> None:
         nonlocal active_skill
         if history:
@@ -569,6 +572,12 @@ def _build_session_checkpoints(
                 )
                 if dedup_cids:
                     rec_meta["emitted_tool_call_ids"] = dedup_cids
+            if skill_hit:
+                should_trigger: bool | None = True
+            elif text_only:
+                should_trigger = False if active_skill is None else None
+            else:
+                should_trigger = None
             emitted.append(
                 CheckpointRecordV1(
                     checkpoint_id=f"{sid}_t{idx}",
@@ -581,7 +590,7 @@ def _build_session_checkpoints(
                     allowed_tools=list(dict.fromkeys(names)),
                     expected_tool_arg_schemas=expected_arg_schemas,
                     expected_skill=skill_hit or active_skill,
-                    should_trigger_skill=True if skill_hit else None,
+                    should_trigger_skill=should_trigger,
                     surface_tags=(extra_tags or []) + [f"tool:{n}" for n in names],
                     metadata=rec_meta,
                 )
@@ -637,14 +646,15 @@ def _build_session_checkpoints(
                 {"role": "assistant", "content": None, "tool_calls": [call_obj]}
             )
             if "tool_output" in data or "result" in data:
-                history.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call_obj["id"],
-                        "content": _text(data.get("tool_output", data.get("result"))),
-                    }
-                )
-        elif kind in ("tool_result", "post_tool_use", "tool_output") or (
+                inline_tool_msg: dict[str, Any] = {
+                    "role": "tool",
+                    "tool_call_id": call_obj["id"],
+                    "content": _text(data.get("tool_output", data.get("result"))),
+                }
+                if name:
+                    inline_tool_msg["name"] = name
+                history.append(inline_tool_msg)
+        elif kind in ("tool", "tool_result", "post_tool_use", "tool_output") or (
             kind in ("", "message") and role == "tool"
         ):
             cid = str(
@@ -653,20 +663,23 @@ def _build_session_checkpoints(
                 or data.get("id")
                 or f"call_{idx}"
             )
-            history.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": cid,
-                    "content": _text(
+            tool_msg: dict[str, Any] = {
+                "role": "tool",
+                "tool_call_id": cid,
+                "content": _text(
+                    data.get(
+                        "tool_output",
                         data.get(
-                            "tool_output",
-                            data.get(
-                                "output", data.get("content", data.get("result", ""))
-                            ),
-                        )
-                    ),
-                }
-            )
+                            "output", data.get("content", data.get("result", ""))
+                        ),
+                    )
+                ),
+            }
+            for cand_name in (data.get("name"), ev.get("name")):
+                if isinstance(cand_name, str) and cand_name.strip():
+                    tool_msg["name"] = cand_name.strip()
+                    break
+            history.append(tool_msg)
         elif kind in ("assistant", "assistant_message", "llm_response") or (
             kind in ("", "message") and role == "assistant"
         ):
@@ -680,6 +693,10 @@ def _build_session_checkpoints(
                         calls.append(obj)
                         names.append(nm)
                         skill_hit = skill_hit or _detect_skill(nm, args)
+            raw_content = data.get("content")
+            if raw_content is None and "text" in data:
+                raw_content = data.get("text")
+            assistant_text = _text(raw_content)
             if names:
                 _emit(
                     idx,
@@ -687,6 +704,8 @@ def _build_session_checkpoints(
                     skill_hit,
                     tool_call_ids=[str(c["id"]) for c in calls if c.get("id")],
                 )
+            elif include_text_turns and history and assistant_text.strip():
+                _emit(idx, [], None, text_only=True)
             elif history and fallback is None:
                 fallback = CheckpointRecordV1(
                     checkpoint_id=f"{sid}_t{idx}",
@@ -701,7 +720,7 @@ def _build_session_checkpoints(
                 )
             msg: dict[str, Any] = {
                 "role": "assistant",
-                "content": _text(data.get("content")),
+                "content": assistant_text,
             }
             if calls:
                 msg["tool_calls"] = calls
@@ -715,6 +734,7 @@ def import_agent_traces(
     *,
     default_slice_id: str = "default",
     deduplicate: bool = True,
+    include_text_turns: bool = False,
     tools_path: Path | None = None,
     tools: Sequence[dict[str, Any]] | None = None,
     rules_path: Path | None = None,
@@ -773,6 +793,7 @@ def import_agent_traces(
             default_slice_id=default_slice_id,
             tools=session_tools,
             meta={k: v for k, v in meta.items() if k != "tools"},
+            include_text_turns=include_text_turns,
         )
         if not recs:
             skipped.append(
@@ -880,17 +901,18 @@ def _normalize_transcript_line(obj: dict[str, Any]) -> list[dict[str, Any]]:
                     if isinstance(b, dict) and b.get("type") in ("tool_result", "text")
                 ]
             )
-        return _attach(
-            [
-                {
-                    "type": role,
-                    "content": content,
-                    "tool_calls": msg.get("tool_calls", []),
-                }
-            ]
-            if role in ("user", "assistant", "system", "tool")
-            else []
-        )
+        if role in ("user", "assistant", "system", "tool"):
+            norm_ev: dict[str, Any] = {
+                "type": role,
+                "content": content,
+                "tool_calls": msg.get("tool_calls", []),
+            }
+            if role == "tool":
+                for tk in ("tool_call_id", "call_id", "id", "name"):
+                    if msg.get(tk) is not None:
+                        norm_ev[tk] = msg[tk]
+            return _attach([norm_ev])
+        return _attach([])
     if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):
         p = obj["payload"]
         pt = str(p.get("type") or "").lower()
@@ -906,26 +928,37 @@ def _normalize_transcript_line(obj: dict[str, Any]) -> list[dict[str, Any]]:
                 ]
             )
         if pt == "function_call_output":
-            return _attach(
-                [
-                    {
-                        "type": "tool_result",
-                        "tool_call_id": p.get("call_id"),
-                        "content": p.get("output", ""),
-                    }
-                ]
-            )
-        return _attach(
-            [{"type": str(p["role"]).lower(), "content": p.get("content", "")}]
-            if pt == "message" and p.get("role")
-            else []
-        )
+            out_ev: dict[str, Any] = {
+                "type": "tool_result",
+                "tool_call_id": p.get("call_id"),
+                "content": p.get("output", ""),
+            }
+            if isinstance(p.get("name"), str) and p["name"].strip():
+                out_ev["name"] = p["name"].strip()
+            return _attach([out_ev])
+        if pt == "message" and p.get("role"):
+            p_role = str(p["role"]).lower()
+            norm_p: dict[str, Any] = {"type": p_role, "content": p.get("content", "")}
+            if p_role == "tool":
+                for tk in ("tool_call_id", "call_id", "id", "name"):
+                    if p.get(tk) is not None:
+                        norm_p[tk] = p[tk]
+            return _attach([norm_p])
+        return _attach([])
     return _attach(
         [obj]
         if (
             obj.get("role")
             or obj.get("type")
-            in ("user", "assistant", "system", "tool_call", "tool_result", "skill")
+            in (
+                "user",
+                "assistant",
+                "system",
+                "tool",
+                "tool_call",
+                "tool_result",
+                "skill",
+            )
         )
         else []
     )
@@ -936,6 +969,7 @@ def import_jsonl_transcripts(
     *,
     default_slice_id: str = "default",
     deduplicate: bool = True,
+    include_text_turns: bool = False,
     tools_path: Path | None = None,
     tools: Sequence[dict[str, Any]] | None = None,
     rules_path: Path | None = None,
@@ -976,6 +1010,7 @@ def import_jsonl_transcripts(
             default_slice_id=default_slice_id,
             tools=attached_tools,
             meta={"source_file": path.name},
+            include_text_turns=include_text_turns,
         )
         if not recs:
             skipped.append(
@@ -1017,6 +1052,7 @@ def import_sessions(
     *,
     default_slice_id: str = "default",
     deduplicate: bool = True,
+    include_text_turns: bool = False,
     tools_path: Path | None = None,
     tools: Sequence[dict[str, Any]] | None = None,
     rules_path: Path | None = None,
@@ -1029,6 +1065,7 @@ def import_sessions(
             [src],
             default_slice_id=default_slice_id,
             deduplicate=deduplicate,
+            include_text_turns=include_text_turns,
             tools_path=tools_path,
             tools=tools,
             rules_path=rules_path,
@@ -1049,6 +1086,7 @@ def import_sessions(
                 src,
                 default_slice_id=default_slice_id,
                 deduplicate=deduplicate,
+                include_text_turns=include_text_turns,
                 tools_path=tools_path,
                 tools=tools,
                 rules_path=rules_path,
@@ -1059,6 +1097,7 @@ def import_sessions(
                 jsonls,
                 default_slice_id=default_slice_id,
                 deduplicate=deduplicate,
+                include_text_turns=include_text_turns,
                 tools_path=tools_path,
                 tools=tools,
                 rules_path=rules_path,
@@ -1382,6 +1421,10 @@ def _normalize_otel_message(
     tool_call_id = (
         raw_msg.get("tool_call_id") or raw_msg.get("call_id") or raw_msg.get("id")
     )
+    tool_name: str | None = None
+    raw_msg_name = raw_msg.get("name")
+    if isinstance(raw_msg_name, str) and raw_msg_name.strip():
+        tool_name = raw_msg_name.strip()
 
     parts = raw_msg.get("parts")
     if isinstance(parts, list):
@@ -1404,6 +1447,10 @@ def _normalize_otel_message(
                     or part.get("tool_call_id")
                     or tool_call_id
                 )
+                if tool_name is None:
+                    part_name = part.get("name")
+                    if isinstance(part_name, str) and part_name.strip():
+                        tool_name = part_name.strip()
                 resp_val = part.get("response", part.get("content", part.get("result")))
                 if resp_val is not None:
                     text_parts.append(_text(resp_val))
@@ -1434,6 +1481,8 @@ def _normalize_otel_message(
                 if extracted_cid:
                     tool_call_id = extracted_cid
         msg["tool_call_id"] = str(tool_call_id or f"call_{idx}")
+        if tool_name is not None:
+            msg["name"] = tool_name
     if parsed_calls:
         msg["tool_calls"] = [c[0] for c in parsed_calls]
     return msg, parsed_calls

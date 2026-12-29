@@ -137,7 +137,7 @@ mgr.record_epoch_outcome(
 
 Screen-only root-cause analysis (`prompt_prism/agent/rca.py`) separates upstream root failures from downstream cascaded symptoms before distillation, enforcing the same fail-closed `ErrorCode.SPLIT_LEAKAGE` holdout firewall:
 
-- **Layer 1 (`NodeFailureDiagnosis`, `FailureMode`, `FailureSeverity`):** Unpacks per-metric deterministic scores into `FailureMode` (`safety_violation`, `wrong_tool_selected`, `missing_expected_tool`, `invalid_tool_args`, `tool_execution_error`, `skill_not_triggered`, `unexpected_skill_trigger`, `rubric_failed`, `low_quality`) and `FailureSeverity` (`low`, `medium`, `high`, `critical`). Extracts bounded failure artifacts: up to 3 `arg_schema_errors` (`<= 160` chars each), up to 3 `tool_execution_errors` (`<= 160` chars each, populated from `metadata["tool_span_errors"]` / explicit metadata, plus opt-in `include_tool_output_errors=True` scanning of `role="tool"` output messages), and `response_excerpt` (`<= 160` chars).
+- **Layer 1 (`NodeFailureDiagnosis`, `FailureMode`, `FailureSeverity`):** Unpacks per-metric deterministic scores into `FailureMode` (`safety_violation`, `wrong_tool_selected`, `missing_expected_tool`, `invalid_tool_args`, `tool_execution_error`, `skill_not_triggered`, `unexpected_skill_trigger`, `rubric_failed`, `low_quality`) and `FailureSeverity` (`low`, `medium`, `high`, `critical`). Extracts bounded failure artifacts: up to 3 `arg_schema_errors` (`<= 160` chars each), up to 3 `tool_execution_errors` (`<= 160` chars each, populated from `metadata["tool_span_errors"]` / explicit metadata, plus opt-in `include_tool_output_errors: bool = False` conservative built-in crash heuristics—Python tracebacks, non-zero `exit_code`, structured JSON `error`/`isError`—respecting the explicit passing-session guard when a terminal checkpoint declares `session_failed=False` or `is_correct=True`), and `response_excerpt` (`<= 160` chars). Optional `tool_error_patterns: Sequence[str] | None = None` (ReDoS-safe regexes matched case-insensitively against tool outputs, evaluated automatically even when `include_tool_output_errors=False`) and `ignored_tool_names: Sequence[str] | None = None` (read-only/lookup tools excluded from tool-output crash scanning) merge with any per-checkpoint `metadata["tool_error_patterns"]` and `metadata["ignored_tool_names"]` attached via `--rules`.
 - **Layer 2 (`SessionTrajectoryDAG`, `TrajectoryNode`, `TrajectoryEdge`, `EdgeKind`, `CausalRole`, `RootCauseReport`):** Reconstructs a cycle-safe DAG per `session_id` via a 3-tier edge hierarchy:
   1. `EdgeKind.EXPLICIT_PARENT`: `parent_checkpoint_ids`, `parent_run_id`/`ancestor_run_ids`, or `parent_span_id`/`ancestor_span_ids`.
   2. `EdgeKind.TOOL_DATAFLOW` / `EdgeKind.AGENT_HANDOFF`: `emitted_tool_call_ids` (or message `tool_calls`) matched to earliest consuming `role="tool"` turns, and `adk_transfer_target` matched to earliest receiving `adk_agent` turns.
@@ -158,7 +158,12 @@ report: RootCauseReport = analyze_session_trajectories(
     incumbent_cells=None,              # or pass screening ReplayCellResult sequence
     forbidden_holdout_session_ids=holdout_sids,
     severity_escalation=True,          # prevent low/medium faults shadowing high/critical
-    include_tool_output_errors=False,  # opt-in scanning of role="tool" outputs
+    include_tool_output_errors=False,  # opt-in conservative built-in crash heuristics
+    tool_error_patterns=(              # merges with checkpoint metadata["tool_error_patterns"]
+        r"Execution failed\.",
+        r"\*\*Exit Code:\*\*\s*[1-9]\d*",
+    ),
+    ignored_tool_names=("grep", "read_file", "search_logs"),  # merges with metadata["ignored_tool_names"]
 )
 print(
     report.total_root_failures,
@@ -185,6 +190,9 @@ cfg = DistillConfig(
     use_trajectory_rca=True,         # localize root failures via analyze_session_trajectories()
     include_cascaded_failures=False, # cluster root failures only (omit cascaded downstream symptoms)
     severity_escalation=True,        # propagate severity escalation into trajectory RCA
+    include_tool_output_errors=False,# opt-in built-in crash heuristics (honors passing-session guard)
+    tool_error_patterns=(),          # tuple[str, ...]; merges with checkpoint metadata["tool_error_patterns"]
+    ignored_tool_names=(),           # tuple[str, ...]; merges with checkpoint metadata["ignored_tool_names"]
 )
 distilled = distill_candidates(
     campaign,
@@ -200,7 +208,50 @@ rca: RootCauseReport | None = distilled.rca_report
 
 - **`DistillStateTrace`** captures bounded reasoning slots (`source_summary`, `known_surface`, `failure_patterns`, `leave_out`) alongside the emitted `proposals` list; for Markdown targets, `_build_distill_messages()` also attaches unique unlocked `safe_add_anchors` hints.
 - **`FailureCluster`** carries RCA-enriched fields (`failure_modes`, `root_cause_count`, `cascaded_symptom_count`, `causal_paths`, `arg_schema_errors`, `tool_execution_errors`, `max_severity`, `metric_failure_counts`, `sample_response_excerpts`), and `DistillResult` attaches both `state_trace` and `rca_report`.
+- **`cluster_screen_failures()`** accepts matching tool-error calibration parameters (`include_tool_output_errors: bool = False`, `tool_error_patterns: Sequence[str] | None = None`, `ignored_tool_names: Sequence[str] | None = None`), merging explicit overrides with per-checkpoint `--rules` metadata.
 - Also exported lazily from `prompt_prism.agent`: `cluster_screen_failures()`, `validate_distilled_proposals()`, `DistillStateTrace`, `DistillResult`, `FailureCluster`, `RejectedProposal`, `FailureMode`, `FailureSeverity`, `EdgeKind`, `CausalRole`, `NodeFailureDiagnosis`, `TrajectoryEdge`, `TrajectoryNode`, `SessionTrajectoryDAG`, `RootCauseReport`, and `analyze_session_trajectories()`.
+
+### Trace Importers & Declarative Rubric Rules (`import_sessions`, `import_agent_traces`, `RubricRuleSet`)
+
+All session importers support full multi-turn trajectory preservation (`deduplicate=False`, `include_text_turns=True`, matching CLI `--preserve-trajectory` / `--include-text-turns` across `--from-otel`, `--from-agent-trace`, and `--from-jsonl`) and declarative enrichment via `RubricRuleSet` / `RubricRuleSpec`:
+
+- **`import_sessions(source_path, *, default_slice_id="default", deduplicate=True, include_text_turns=False, tools_path=None, tools=None, rules_path=None, rules=None) -> ImportReport`** — auto-detects `.agent-traces/` directories or Claude Code / Codex JSONL transcript files.
+- **`import_agent_traces(trace_dir, *, default_slice_id="default", deduplicate=True, include_text_turns=False, tools_path=None, tools=None, rules_path=None, rules=None) -> ImportReport`** — imports `.agent-traces/` v1 session directories with identical `include_text_turns` and `deduplicate` parity to `import_jsonl_transcripts()` and `import_otel_genai()`.
+- **`RubricRuleSet` & `RubricRuleSpec`** (`load_rubric_rules()`, `apply_rubric_rules()`) — accept optional top-level and per-rule `tool_error_patterns: list[str]` (ReDoS-safe regexes matched case-insensitively against tool outputs) and `ignored_tool_names: list[str]` (read-only/lookup tools excluded from tool-output crash scanning). Declared values are persisted on checkpoint `metadata["tool_error_patterns"]` / `metadata["ignored_tool_names"]` during import and evaluated automatically by `analyze_session_trajectories()` and `distill_candidates()` without requiring `include_tool_output_errors=True`.
+
+```python
+from pathlib import Path
+from prompt_prism.agent import (
+    RubricRuleSet,
+    RubricRuleSpec,
+    import_agent_traces,
+    import_sessions,
+)
+
+rules = RubricRuleSet(
+    tool_error_patterns=[r"Execution failed\.", r"\*\*Exit Code:\*\*\s*[1-9]\d*"],
+    ignored_tool_names=["grep", "read_file", "search_logs"],
+    rules=[
+        RubricRuleSpec(
+            rule_id="bash_sandbox",
+            match_tools=["Bash"],
+            tool_error_patterns=[r"SandboxTimeoutError:"],
+        )
+    ],
+)
+report = import_sessions(
+    Path("./transcripts"),
+    deduplicate=False,
+    include_text_turns=True,  # parity across .agent-traces/, JSONL, and OTel
+    rules=rules,
+)
+trace_report = import_agent_traces(
+    Path("./.agent-traces"),
+    deduplicate=False,
+    include_text_turns=True,
+    rules_path=Path("./eval_rules.yaml"),
+)
+```
 
 ### Zero-SDK Framework Adapter Registry (`resolve_trace_adapter` / `resolve_surface_adapter`)
 
@@ -232,6 +283,7 @@ All public result models are strictly typed Pydantic v2 models exported from `pr
 - `AlphaSpendingPolicy`, `EpochRecordV1`, `EpochPlan`
 - `DistillConfig`, `DistillStateTrace`, `FailureCluster`, `RejectedProposal`, `DistillResult`
 - `FailureMode`, `FailureSeverity`, `EdgeKind`, `CausalRole`, `NodeFailureDiagnosis`, `TrajectoryEdge`, `TrajectoryNode`, `SessionTrajectoryDAG`, `RootCauseReport`
+- `ImportReport`, `SplitResult`, `RubricRuleSet`, `RubricRuleSpec`
 - `BusinessImpactReport`, `PortfolioBusinessImpact`, `ClauseBusinessImpact`, `CostProjection`, `RiskProtectionSummary`
 
 Fail-closed violations raise `AgentHarnessError` with a structured `ErrorCode` (for example `SPAN_NOT_FOUND`, `SPAN_AMBIGUOUS`, `LOCKLIST_VIOLATION`, `STALE_BASE_REF`, `ARTIFACT_HASH_MISMATCH`, `SPLIT_LEAKAGE`, `HOLDOUT_BUDGET_EXHAUSTED`, `SAFETY_REGRESSION`, `TIER_BELOW_MINIMUM`) and deterministic CLI `exit_code`.

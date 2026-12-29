@@ -1378,6 +1378,9 @@ def test_wp6_cli_schema_confirm_patch_consolidate_flags_and_compact_json_bound(
         assert "properties" in parsed
         if model_name == "distill_config":
             assert "severity_escalation" in parsed["properties"]
+            assert "include_tool_output_errors" in parsed["properties"]
+            assert "tool_error_patterns" in parsed["properties"]
+            assert "ignored_tool_names" in parsed["properties"]
         elif model_name == "root_cause_report":
             assert {
                 "schema_version",
@@ -2142,3 +2145,401 @@ def test_cli_import_otel_preserve_trajectory_pretty_openinference(
     assert res_d["include_text_turns"] is False
     assert res_d["screen_count"] == 1
     assert res_d["holdout_count"] == 1
+
+
+def test_cli_import_include_text_turns_and_preserve_trajectory_jsonl_and_agent_trace(
+    tmp_path: Path, capsys: Any
+) -> None:
+    """``prism agent import`` forwards ``--include-text-turns`` / ``--preserve-trajectory`` on JSONL and agent-trace imports."""
+    from prompt_prism.agent.importers import load_checkpoints_jsonl
+
+    # 1. Two multi-turn JSONL transcripts (text turn + tool turn + tool name + final text turn)
+    jsonl_dir = tmp_path / "jsonl_sessions"
+    jsonl_dir.mkdir()
+    for idx in range(2):
+        lines = [
+            {"role": "user", "content": f"Task {idx}"},
+            {"role": "assistant", "content": f"Planning task {idx}."},
+            {
+                "role": "assistant",
+                "content": f"Calling tool for {idx}.",
+                "tool_calls": [
+                    {
+                        "id": f"call_{idx}",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup_order",
+                            "arguments": json.dumps({"id": idx}),
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": f"call_{idx}",
+                "name": "lookup_order",
+                "content": f"status_{idx}: ok",
+            },
+            {"role": "assistant", "content": f"Completed task {idx}."},
+        ]
+        (jsonl_dir / f"sess_{idx}.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8"
+        )
+
+    out_jsonl_preserve = tmp_path / "jsonl_preserve"
+    rc_jp, out_jp, err_jp = _run_cli(
+        capsys,
+        [
+            "agent",
+            "import",
+            "--from-jsonl",
+            str(jsonl_dir),
+            "--preserve-trajectory",
+            "--out-dir",
+            str(out_jsonl_preserve),
+        ],
+    )
+    assert rc_jp == int(ExitCode.OK), err_jp
+    res_jp = json.loads(out_jp)
+    assert res_jp["ok"] is True
+    assert res_jp["include_text_turns"] is True
+    assert res_jp["preserve_trajectory"] is True
+    assert res_jp["deduplicated_count"] == 0
+    assert res_jp["screen_count"] + res_jp["holdout_count"] == 6
+    jsonl_cps = [
+        *load_checkpoints_jsonl(Path(res_jp["screen_path"])),
+        *load_checkpoints_jsonl(Path(res_jp["holdout_path"])),
+    ]
+    by_sess: dict[str, list[Any]] = {}
+    for cp in jsonl_cps:
+        by_sess.setdefault(cp.session_id, []).append(cp)
+    for sid, cps in by_sess.items():
+        ordered = sorted(cps, key=lambda c: c.turn_index)
+        assert len(ordered) == 3, sid
+        assert ordered[1].metadata["parent_checkpoint_ids"] == [ordered[0].checkpoint_id]
+        assert ordered[2].metadata["parent_checkpoint_ids"] == [ordered[1].checkpoint_id]
+        tool_msgs = [m for m in ordered[2].messages if m.get("role") == "tool"]
+        assert tool_msgs and tool_msgs[0].get("name") == "lookup_order"
+
+    # Contrast: default JSONL import without --preserve-trajectory keeps only tool turns
+    out_jsonl_default = tmp_path / "jsonl_default"
+    rc_jd, out_jd, err_jd = _run_cli(
+        capsys,
+        [
+            "agent",
+            "import",
+            "--from-jsonl",
+            str(jsonl_dir),
+            "--out-dir",
+            str(out_jsonl_default),
+        ],
+    )
+    assert rc_jd == int(ExitCode.OK), err_jd
+    res_jd = json.loads(out_jd)
+    assert res_jd["include_text_turns"] is False
+    assert res_jd["screen_count"] + res_jd["holdout_count"] == 2
+
+    # 2. Two multi-turn agent-trace v1 sessions with text turns + tool_call
+    trace_dir = tmp_path / "agent_trace_sessions"
+    for idx in range(2):
+        sdir = trace_dir / f"s_{idx}"
+        sdir.mkdir(parents=True)
+        (sdir / "meta.json").write_text(
+            json.dumps({"session_id": f"at_sess_{idx}"}), encoding="utf-8"
+        )
+        evs = [
+            {"event": "user_prompt", "data": {"prompt": f"Run step {idx}"}},
+            {"event": "assistant_message", "data": {"content": f"Draft {idx}"}},
+            {
+                "event": "tool_call",
+                "data": {
+                    "id": f"atc_{idx}",
+                    "tool_name": "run_sql",
+                    "tool_input": {"q": "SELECT 1"},
+                    "tool_output": "1",
+                },
+            },
+            {"event": "assistant_message", "data": {"content": f"Done {idx}"}},
+        ]
+        (sdir / "events.ndjson").write_text(
+            "\n".join(json.dumps(e) for e in evs) + "\n", encoding="utf-8"
+        )
+
+    out_at_preserve = tmp_path / "at_preserve"
+    rc_ap, out_ap, err_ap = _run_cli(
+        capsys,
+        [
+            "agent",
+            "import",
+            "--from-agent-trace",
+            str(trace_dir),
+            "--preserve-trajectory",
+            "--out-dir",
+            str(out_at_preserve),
+        ],
+    )
+    assert rc_ap == int(ExitCode.OK), err_ap
+    res_ap = json.loads(out_ap)
+    assert res_ap["ok"] is True
+    assert res_ap["include_text_turns"] is True
+    assert res_ap["preserve_trajectory"] is True
+    assert res_ap["deduplicated_count"] == 0
+    assert res_ap["screen_count"] + res_ap["holdout_count"] == 6
+
+    out_at_default = tmp_path / "at_default"
+    rc_ad, out_ad, err_ad = _run_cli(
+        capsys,
+        [
+            "agent",
+            "import",
+            "--from-agent-trace",
+            str(trace_dir),
+            "--out-dir",
+            str(out_at_default),
+        ],
+    )
+    assert rc_ad == int(ExitCode.OK), err_ad
+    res_ad = json.loads(out_ad)
+    assert res_ad["include_text_turns"] is False
+    assert res_ad["screen_count"] + res_ad["holdout_count"] == 2
+
+
+def test_cli_distill_and_consolidate_tool_error_flags_and_redos_rejection(
+    tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``prism agent distill`` and ``consolidate`` expose & validate tool-error calibration flags."""
+    from prompt_prism.agent.audit import AgentAudit
+    from prompt_prism.agent.importers import write_checkpoints_jsonl
+    from prompt_prism.agent.mock import scaffold_demo_workspace
+    from prompt_prism.agent.models import CheckpointRecordV1
+
+    # 1. Verify flags are registered on BOTH distill and consolidate subcommands
+    parser = build_parser()
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    agent_p = sub.choices["agent"]
+    agent_sub = next(
+        a for a in agent_p._actions if isinstance(a, argparse._SubParsersAction)
+    )
+    expected_flags = {
+        "--include-tool-output-errors",
+        "--tool-error-pattern",
+        "--ignored-tool",
+    }
+    for subcmd in ("distill", "consolidate"):
+        flags = {
+            opt
+            for a in agent_sub.choices[subcmd]._actions
+            for opt in a.option_strings
+        }
+        assert expected_flags.issubset(flags), subcmd
+
+    repo = scaffold_demo_workspace(tmp_path / "cli_toe_repo")
+    camp_path = tmp_path / "toe_campaign.yaml"
+    rc_init, _, err_init = _run_cli(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(repo),
+            "--artifacts",
+            "SKILL.md",
+            "--out",
+            str(camp_path),
+        ],
+    )
+    assert rc_init == int(ExitCode.OK), err_init
+
+    cps = [
+        CheckpointRecordV1(
+            checkpoint_id="cp_cli_exec0",
+            session_id="sess_cli_exec",
+            slice_id="executor",
+            turn_index=0,
+            messages=[{"role": "user", "content": "Run migration"}],
+            expected_tools=["run_exec"],
+            metadata={"emitted_tool_call_ids": ["call_ex_cli"]},
+        ),
+        CheckpointRecordV1(
+            checkpoint_id="cp_cli_exec1",
+            session_id="sess_cli_exec",
+            slice_id="executor",
+            turn_index=1,
+            messages=[
+                {"role": "user", "content": "Run migration"},
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_ex_cli",
+                    "name": "run_exec",
+                    "content": "Execution failed. Missing permissions",
+                },
+            ],
+            metadata={"parent_checkpoint_ids": ["cp_cli_exec0"]},
+        ),
+        CheckpointRecordV1(
+            checkpoint_id="cp_cli_read0",
+            session_id="sess_cli_read",
+            slice_id="reader",
+            turn_index=0,
+            messages=[{"role": "user", "content": "Inspect docs"}],
+            expected_tools=["read_file"],
+            metadata={"emitted_tool_call_ids": ["call_rd_cli"]},
+        ),
+        CheckpointRecordV1(
+            checkpoint_id="cp_cli_read1",
+            session_id="sess_cli_read",
+            slice_id="reader",
+            turn_index=1,
+            messages=[
+                {"role": "user", "content": "Inspect docs"},
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_rd_cli",
+                    "name": "read_file",
+                    "content": (
+                        "Traceback (most recent call last):\n"
+                        '  File "doc.py", line 1, in <module>\n'
+                        "ValueError: example\n"
+                        "Execution failed. doc example"
+                    ),
+                },
+            ],
+            metadata={"parent_checkpoint_ids": ["cp_cli_read0"]},
+        ),
+    ]
+    screen_file = tmp_path / "toe_screen.jsonl"
+    write_checkpoints_jsonl(screen_file, cps)
+
+    # 2. Without calibration flags: 0 root failures
+    rc_off, out_off, err_off = _run_cli(
+        capsys,
+        [
+            "agent",
+            "distill",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--screen",
+            str(screen_file),
+            "--mock",
+        ],
+    )
+    assert rc_off == int(ExitCode.OK), err_off
+    payload_off = json.loads(out_off)
+    assert payload_off["root_failure_count"] == 0
+    assert payload_off["accepted_count"] == 0
+
+    # 3. With --include-tool-output-errors + --tool-error-pattern + --ignored-tool:
+    #    catches run_exec custom error while ignoring read_file (both traceback and custom pattern)
+    rc_on, out_on, err_on = _run_cli(
+        capsys,
+        [
+            "agent",
+            "distill",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--screen",
+            str(screen_file),
+            "--include-tool-output-errors",
+            "--tool-error-pattern",
+            r"Execution failed\.",
+            "--ignored-tool",
+            "read_file",
+            "--mock",
+        ],
+    )
+    assert rc_on == int(ExitCode.OK), err_on
+    payload_on = json.loads(out_on)
+    assert payload_on["ok"] is True
+    assert payload_on["root_failure_count"] == 1
+    assert payload_on["accepted_count"] == 1
+
+    # 4. Unsafe ReDoS --tool-error-pattern and blank --ignored-tool map cleanly to exit code 2
+    for bad_args in (
+        ["--tool-error-pattern", "(a+)+$"],
+        ["--tool-error-pattern", "[unclosed"],
+        ["--ignored-tool", "   "],
+    ):
+        rc_bad, out_bad, _ = _run_cli(
+            capsys,
+            [
+                "agent",
+                "distill",
+                "--campaign",
+                str(camp_path),
+                "--repo",
+                str(repo),
+                "--screen",
+                str(screen_file),
+                "--mock",
+                *bad_args,
+            ],
+        )
+        assert rc_bad == int(ExitCode.INVALID_SCHEMA)
+        assert json.loads(out_bad)["error"]["code"] == ErrorCode.INVALID_SCHEMA.value
+
+    rc_cbad, out_cbad, _ = _run_cli(
+        capsys,
+        [
+            "agent",
+            "consolidate",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--incoming",
+            str(screen_file),
+            "--out-dir",
+            str(tmp_path / "cons_bad"),
+            "--tool-error-pattern",
+            "(a+)+$",
+            "--mock",
+        ],
+    )
+    assert rc_cbad == int(ExitCode.INVALID_SCHEMA)
+    assert json.loads(out_cbad)["error"]["code"] == ErrorCode.INVALID_SCHEMA.value
+
+    # 5. Consolidate forwards all 3 flags into DistillConfig accurately
+    captured_cfg: dict[str, Any] = {}
+
+    def _spy_consolidate(self: Any, *args: Any, **kwargs: Any) -> Any:
+        captured_cfg["distill_config"] = kwargs.get("distill_config")
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA, "spy_short_circuit"
+        )
+
+    monkeypatch.setattr(AgentAudit, "consolidate", _spy_consolidate)
+    rc_spy, _, _ = _run_cli(
+        capsys,
+        [
+            "agent",
+            "consolidate",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--incoming",
+            str(screen_file),
+            "--out-dir",
+            str(tmp_path / "cons_spy"),
+            "--include-tool-output-errors",
+            "--tool-error-pattern",
+            r"Execution failed\.",
+            "--tool-error-pattern",
+            r"CustomError:",
+            "--ignored-tool",
+            "read_file",
+            "--ignored-tool",
+            "grep",
+            "--mock",
+        ],
+    )
+    assert rc_spy == int(ExitCode.INVALID_SCHEMA)
+    cfg_seen = captured_cfg["distill_config"]
+    assert cfg_seen is not None
+    assert cfg_seen.include_tool_output_errors is True
+    assert cfg_seen.tool_error_patterns == (r"Execution failed\.", r"CustomError:")
+    assert cfg_seen.ignored_tool_names == ("read_file", "grep")

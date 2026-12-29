@@ -42,6 +42,33 @@ def _clean_str_list(values: Sequence[str], *, field_name: str) -> list[str]:
     return list(dict.fromkeys(cleaned))
 
 
+def _validate_str_sequence(values: Any, *, field_name: str) -> list[str]:
+    if isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Sequence):
+        raise ValueError(f"{field_name} must be a sequence of strings.")
+    return _clean_str_list(values, field_name=field_name)
+
+
+def _validate_tool_error_patterns(
+    values: Any, *, field_name: str = "tool_error_patterns"
+) -> list[str]:
+    cleaned = _validate_str_sequence(values, field_name=field_name)
+    for pat in cleaned:
+        try:
+            compile_safe_regex(pat, flags=re.IGNORECASE)
+        except (ValueError, re.error) as exc:
+            raise ValueError(
+                f"Invalid or unsafe {field_name} entry {pat!r}: {exc}"
+            ) from exc
+    return cleaned
+
+
+def _extract_metadata_str_list(metadata: Mapping[str, Any], key: str) -> list[str]:
+    raw = metadata.get(key)
+    if not isinstance(raw, list):
+        return []
+    return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+
+
 def _check_schema_regexes(node: Any, *, tool_name: str) -> None:
     """Recursively verify that JSON Schema ``pattern`` / ``patternProperties`` regexes are ReDoS-safe."""
     if isinstance(node, Mapping):
@@ -167,6 +194,8 @@ class RubricRuleSpec(BaseModel):
     should_trigger_skill: Optional[bool] = None
     add_surface_tags: list[str] = Field(default_factory=list)
     expected_tool_arg_schemas: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    tool_error_patterns: list[str] = Field(default_factory=list)
+    ignored_tool_names: list[str] = Field(default_factory=list)
 
     @field_validator("rule_id")
     @classmethod
@@ -205,10 +234,16 @@ class RubricRuleSpec(BaseModel):
         "add_expected_tools",
         "forbidden_tools",
         "add_surface_tags",
+        "ignored_tool_names",
     )
     @classmethod
     def _check_list_fields(cls, value: list[str], info: ValidationInfo) -> list[str]:
         return _clean_str_list(value, field_name=str(info.field_name))
+
+    @field_validator("tool_error_patterns")
+    @classmethod
+    def _check_tool_error_patterns(cls, value: list[str]) -> list[str]:
+        return _validate_tool_error_patterns(value, field_name="tool_error_patterns")
 
     @field_validator("expected_tools")
     @classmethod
@@ -246,12 +281,24 @@ class RubricRuleSet(BaseModel):
 
     schema_version: str = DEFAULT_RULES_SCHEMA_VERSION
     rules: list[RubricRuleSpec] = Field(default_factory=list)
+    tool_error_patterns: list[str] = Field(default_factory=list)
+    ignored_tool_names: list[str] = Field(default_factory=list)
 
     @field_validator("schema_version")
     @classmethod
     def _check_schema_version(cls, value: str) -> str:
         validate_schema_version(value, RULES_SCHEMA_MAJOR, cls.__name__)
         return value
+
+    @field_validator("tool_error_patterns")
+    @classmethod
+    def _check_tool_error_patterns(cls, value: list[str]) -> list[str]:
+        return _validate_tool_error_patterns(value, field_name="tool_error_patterns")
+
+    @field_validator("ignored_tool_names")
+    @classmethod
+    def _check_ignored_tool_names(cls, value: list[str]) -> list[str]:
+        return _clean_str_list(value, field_name="ignored_tool_names")
 
     @model_validator(mode="after")
     def _check_unique_rule_ids(self) -> RubricRuleSet:
@@ -302,9 +349,30 @@ def apply_rubric_rules(
     rules: RubricRuleSet,
 ) -> tuple[list[CheckpointRecordV1], int]:
     """Enrich checkpoints deterministically without mutating inputs; returns ``(enriched, matched_count)``."""
-    compiled_rules: list[tuple[RubricRuleSpec, Any]] = []
+    # Re-validate defensively so callers bypassing Pydantic via model_construct still fail closed.
+    try:
+        top_error_patterns = _validate_tool_error_patterns(
+            rules.tool_error_patterns, field_name="tool_error_patterns"
+        )
+    except (ValueError, re.error) as exc:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"RubricRuleSet has invalid or unsafe tool_error_patterns: {exc}",
+            {"field": "tool_error_patterns"},
+        ) from exc
+    try:
+        top_ignored_tools = _validate_str_sequence(
+            rules.ignored_tool_names, field_name="ignored_tool_names"
+        )
+    except ValueError as exc:
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"RubricRuleSet has invalid ignored_tool_names: {exc}",
+            {"field": "ignored_tool_names"},
+        ) from exc
+
+    compiled_rules: list[tuple[RubricRuleSpec, Any, list[str], list[str]]] = []
     for rule in rules.rules:
-        # Re-validate defensively so callers bypassing Pydantic via model_construct still fail closed.
         compiled_pat: Any = None
         if rule.prompt_regex is not None:
             try:
@@ -317,6 +385,26 @@ def apply_rubric_rules(
                     f"Rule {rule.rule_id!r} has invalid or unsafe prompt_regex: {exc}",
                     {"rule_id": rule.rule_id},
                 ) from exc
+        try:
+            rule_error_patterns = _validate_tool_error_patterns(
+                rule.tool_error_patterns, field_name="tool_error_patterns"
+            )
+        except (ValueError, re.error) as exc:
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Rule {rule.rule_id!r} has invalid or unsafe tool_error_patterns: {exc}",
+                {"rule_id": rule.rule_id, "field": "tool_error_patterns"},
+            ) from exc
+        try:
+            rule_ignored_tools = _validate_str_sequence(
+                rule.ignored_tool_names, field_name="ignored_tool_names"
+            )
+        except ValueError as exc:
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Rule {rule.rule_id!r} has invalid ignored_tool_names: {exc}",
+                {"rule_id": rule.rule_id, "field": "ignored_tool_names"},
+            ) from exc
         for tool_name, schema in rule.expected_tool_arg_schemas.items():
             try:
                 _validate_tool_arg_schema(tool_name, schema)
@@ -336,8 +424,11 @@ def apply_rubric_rules(
                 f"Rule {rule.rule_id!r} has overlapping expected_tools and forbidden_tools: {rule_overlap}.",
                 {"rule_id": rule.rule_id, "overlap": rule_overlap},
             )
-        compiled_rules.append((rule, compiled_pat))
+        compiled_rules.append(
+            (rule, compiled_pat, rule_error_patterns, rule_ignored_tools)
+        )
 
+    has_top_level_hooks = bool(top_error_patterns or top_ignored_tools)
     enriched: list[CheckpointRecordV1] = []
     matched_count = 0
 
@@ -362,8 +453,15 @@ def apply_rubric_rules(
         expected_tool_arg_schemas = copy.deepcopy(cp.expected_tool_arg_schemas)
         metadata = copy.deepcopy(cp.metadata)
         matched_rule_ids: list[str] = []
+        matched_error_patterns: list[str] = []
+        matched_ignored_tools: list[str] = []
 
-        for rule, compiled_pat in compiled_rules:
+        for (
+            rule,
+            compiled_pat,
+            rule_error_patterns,
+            rule_ignored_tools,
+        ) in compiled_rules:
             if rule.slice_id is not None and cp.slice_id != rule.slice_id:
                 continue
             if rule.match_surface_tags and not (
@@ -409,8 +507,12 @@ def apply_rubric_rules(
                 expected_tool_arg_schemas[tool_name] = _merge_json_schemas(
                     expected_tool_arg_schemas.get(tool_name), schema
                 )
+            if rule_error_patterns:
+                matched_error_patterns.extend(rule_error_patterns)
+            if rule_ignored_tools:
+                matched_ignored_tools.extend(rule_ignored_tools)
 
-        if not matched_rule_ids:
+        if not matched_rule_ids and not has_top_level_hooks:
             enriched.append(cp.model_copy(deep=True))
             continue
 
@@ -428,13 +530,31 @@ def apply_rubric_rules(
                 },
             )
 
-        existing_matched = metadata.get("matched_rules")
-        prior_ids = (
-            [str(x) for x in existing_matched]
-            if isinstance(existing_matched, list)
-            else []
+        if matched_rule_ids:
+            existing_matched = metadata.get("matched_rules")
+            prior_ids = (
+                [str(x) for x in existing_matched]
+                if isinstance(existing_matched, list)
+                else []
+            )
+            metadata["matched_rules"] = list(
+                dict.fromkeys([*prior_ids, *matched_rule_ids])
+            )
+
+        prior_patterns = _extract_metadata_str_list(metadata, "tool_error_patterns")
+        prior_ignored = _extract_metadata_str_list(metadata, "ignored_tool_names")
+        merged_patterns = list(
+            dict.fromkeys(
+                [*prior_patterns, *top_error_patterns, *matched_error_patterns]
+            )
         )
-        metadata["matched_rules"] = list(dict.fromkeys([*prior_ids, *matched_rule_ids]))
+        merged_ignored = list(
+            dict.fromkeys([*prior_ignored, *top_ignored_tools, *matched_ignored_tools])
+        )
+        if merged_patterns:
+            metadata["tool_error_patterns"] = merged_patterns
+        if merged_ignored:
+            metadata["ignored_tool_names"] = merged_ignored
 
         payload = cp.model_dump(mode="python")
         payload.update(

@@ -108,6 +108,7 @@ def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             Path(args.from_agent_trace),
             default_slice_id=args.slice_id,
             deduplicate=dedupe,
+            include_text_turns=include_text_turns,
             tools_path=tools_path,
             rules_path=rules_path,
         )
@@ -127,6 +128,7 @@ def _handle_import(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             Path(args.from_jsonl),
             default_slice_id=args.slice_id,
             deduplicate=dedupe,
+            include_text_turns=include_text_turns,
             tools_path=tools_path,
             rules_path=rules_path,
         )
@@ -346,7 +348,7 @@ def register_import_export_subcommands(agent_sub: Any) -> None:
     p_imp.add_argument(
         "--include-text-turns",
         action="store_true",
-        help="Emit checkpoints for text-only / non-tool LLM turns on OTel imports",
+        help="Emit checkpoints for text-only / non-tool assistant turns (JSONL, agent-trace, and OTel imports)",
     )
     p_imp.add_argument(
         "--preserve-trajectory",

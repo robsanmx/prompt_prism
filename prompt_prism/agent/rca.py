@@ -34,6 +34,11 @@ import jsonschema
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..core.llm import LLMResponse
+from ..core.regex_safety import (
+    DEFAULT_MAX_REGEX_INPUT_LENGTH,
+    compile_safe_regex,
+    safe_regex_search,
+)
 from ..core.schema import validate_schema_version
 from .errors import AgentHarnessError, ErrorCode
 from .importers import load_checkpoints_jsonl
@@ -69,6 +74,10 @@ _HOLDOUT_NEGATION_RE = re.compile(
 _TEST_TEMP_DIR_RE = re.compile(r"^(?:test_|pytest-)", re.IGNORECASE)
 _REQUIRED_PROP_RE = re.compile(r"^'([^']+)' is a required property$")
 _TOOL_TRACEBACK_RE = re.compile(r"Traceback\s+\(most recent call last\):")
+_TOOL_EXCEPTION_LINE_RE = re.compile(
+    r"^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Interrupt|Exit)"
+    r"|Exception|Warning)(?::.*)?$"
+)
 _TOOL_NONZERO_EXIT_RE = re.compile(
     r"(?:^|[\s({\[:,;])exit[_\s-]?code\s*[:=]\s*(-?[1-9]\d{0,4})(?:\b|$)",
     re.IGNORECASE,
@@ -689,6 +698,73 @@ def _has_terminal_failure_marker(cp: CheckpointRecordV1) -> bool:
     return meta.get("session_failed") is True or meta.get("is_correct") is False
 
 
+def _has_terminal_pass_marker(cp: CheckpointRecordV1) -> bool:
+    meta = cp.metadata
+    return meta.get("session_failed") is False or meta.get("is_correct") is True
+
+
+def _session_explicitly_passed(session_cps: Sequence[CheckpointRecordV1]) -> bool:
+    if not session_cps:
+        return False
+    max_turn = max(cp.turn_index for cp in session_cps)
+    final_cps = [cp for cp in session_cps if cp.turn_index == max_turn]
+    if any(_has_terminal_failure_marker(cp) for cp in final_cps):
+        return False
+    return any(_has_terminal_pass_marker(cp) for cp in final_cps)
+
+
+def _extract_traceback_summary(scan_text: str, tb_start: int) -> str:
+    """Extract the Python exception line from a traceback tail without capturing trailing logs."""
+    line_start = scan_text.rfind("\n", 0, tb_start) + 1
+    prefix_before_tb = scan_text[line_start:tb_start]
+    base_indent = len(prefix_before_tb) if prefix_before_tb.isspace() else 0
+
+    raw_lines = [ln for ln in scan_text[tb_start:].splitlines() if ln.strip()]
+    if len(raw_lines) < 2:
+        return raw_lines[0].strip() if raw_lines else "Traceback (most recent call last):"
+
+    last_tb_idx = 0
+    for idx, ln in enumerate(raw_lines):
+        if _TOOL_TRACEBACK_RE.search(ln):
+            last_tb_idx = idx
+    after_raw = raw_lines[last_tb_idx + 1 :] or raw_lines[1:]
+
+    def _indent_of(line: str) -> int:
+        return len(line) - len(line.lstrip(" \t"))
+
+    non_indented_exc = [
+        ln.strip()
+        for ln in after_raw
+        if _indent_of(ln) <= base_indent
+        and _TOOL_EXCEPTION_LINE_RE.match(ln.strip())
+    ]
+    if non_indented_exc:
+        return f"Traceback (most recent call last): {non_indented_exc[-1]}"
+
+    any_exc = [
+        ln.strip()
+        for ln in after_raw
+        if _TOOL_EXCEPTION_LINE_RE.match(ln.strip())
+    ]
+    if any_exc:
+        return f"Traceback (most recent call last): {any_exc[-1]}"
+
+    for ln in after_raw:
+        if _indent_of(ln) > base_indent:
+            continue
+        st = ln.strip()
+        if (
+            st.startswith('File "')
+            or st.startswith("Traceback (")
+            or st.startswith("During handling of the above exception")
+            or st.startswith("The above exception was the direct cause")
+        ):
+            continue
+        return f"Traceback (most recent call last): {st}"
+
+    return f"Traceback (most recent call last): {raw_lines[-1].strip()}"
+
+
 def _format_tool_error_with_name(tool_name: str, detail: str) -> str:
     clean_detail = " ".join(detail.split())
     if tool_name and not clean_detail.startswith(f"{tool_name}:"):
@@ -724,21 +800,70 @@ def _extract_json_tool_error(obj: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _detect_tool_output_error(msg: Mapping[str, Any]) -> str | None:
-    raw_name = msg.get("name")
-    tool_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else ""
-    raw_content = msg.get("content")
+def _validate_and_compile_tool_error_patterns(
+    raw: Any, *, source: str
+) -> list[tuple[str, Any]]:
+    if raw is None:
+        return []
+    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Sequence):
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"{source} must be a sequence of non-empty regex strings.",
+            {"source": source},
+        )
+    compiled: list[tuple[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"{source} entries must be non-empty strings, got {item!r}.",
+                {"source": source},
+            )
+        pat = item.strip()
+        if pat in seen:
+            continue
+        seen.add(pat)
+        try:
+            compiled.append((pat, compile_safe_regex(pat, flags=re.IGNORECASE)))
+        except (ValueError, re.error) as exc:
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"Invalid or unsafe {source} regex {pat!r}: {exc}",
+                {"source": source, "pattern": pat},
+            ) from exc
+    return compiled
+
+
+def _validate_ignored_tool_names(raw: Any, *, source: str) -> frozenset[str]:
+    if raw is None:
+        return frozenset()
+    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Sequence):
+        raise AgentHarnessError.from_code(
+            ErrorCode.INVALID_SCHEMA,
+            f"{source} must be a sequence of non-empty tool-name strings.",
+            {"source": source},
+        )
+    names: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise AgentHarnessError.from_code(
+                ErrorCode.INVALID_SCHEMA,
+                f"{source} entries must be non-empty strings, got {item!r}.",
+                {"source": source},
+            )
+        names.add(item.strip().lower())
+    return frozenset(names)
+
+
+def _extract_tool_message_text(raw_content: Any) -> str | None:
     if raw_content is None:
         return None
-
     if isinstance(raw_content, Mapping):
-        json_err = _extract_json_tool_error(raw_content)
-        if json_err is not None:
-            return _format_tool_error_with_name(tool_name, json_err)
-        text = json.dumps(dict(raw_content), sort_keys=True)
-    elif isinstance(raw_content, str):
-        text = raw_content
-    elif isinstance(raw_content, Sequence) and not isinstance(
+        return json.dumps(dict(raw_content), sort_keys=True)
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, Sequence) and not isinstance(
         raw_content, (bytes, bytearray)
     ):
         parts: list[str] = []
@@ -749,8 +874,83 @@ def _detect_tool_output_error(msg: Mapping[str, Any]) -> str | None:
                 b_txt = block.get("text")
                 if isinstance(b_txt, str):
                     parts.append(b_txt)
-        text = "\n".join(parts)
+        return "\n".join(parts)
+    return None
+
+
+def _extract_matching_line(text: str, match: Any) -> str:
+    start = int(match.start())
+    end = int(match.end())
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end == -1:
+        line_end = len(text)
+    snippet = text[line_start:line_end].strip()
+    if not snippet:
+        snippet = str(match.group(0)).strip()
+    return snippet
+
+
+def _detect_custom_tool_output_error(
+    msg: Mapping[str, Any],
+    compiled_patterns: Sequence[tuple[str, Any]],
+    *,
+    fallback_tool_name: str = "",
+) -> str | None:
+    if not compiled_patterns:
+        return None
+    raw_name = msg.get("name")
+    tool_name = (
+        raw_name.strip()
+        if isinstance(raw_name, str) and raw_name.strip()
+        else fallback_tool_name.strip()
+    )
+    text = _extract_tool_message_text(msg.get("content"))
+    if text is None:
+        return None
+    stripped = text.strip()
+    if not stripped:
+        return None
+
+    max_len = min(_MAX_TOOL_SCAN_CHARS, DEFAULT_MAX_REGEX_INPUT_LENGTH)
+    if len(stripped) > max_len:
+        tail_len = max_len // 2
+        head_len = max_len - tail_len - 1
+        scan_text = stripped[:head_len] + "\n" + stripped[-tail_len:]
     else:
+        scan_text = stripped
+
+    for _, compiled in compiled_patterns:
+        match = safe_regex_search(
+            compiled, scan_text, max_input_length=DEFAULT_MAX_REGEX_INPUT_LENGTH
+        )
+        if match is not None:
+            excerpt = _extract_matching_line(scan_text, match)
+            return _format_tool_error_with_name(tool_name, excerpt)
+    return None
+
+
+def _detect_tool_output_error(
+    msg: Mapping[str, Any],
+    *,
+    fallback_tool_name: str = "",
+) -> str | None:
+    raw_name = msg.get("name")
+    tool_name = (
+        raw_name.strip()
+        if isinstance(raw_name, str) and raw_name.strip()
+        else fallback_tool_name.strip()
+    )
+    raw_content = msg.get("content")
+    if raw_content is None:
+        return None
+
+    if isinstance(raw_content, Mapping):
+        json_err = _extract_json_tool_error(raw_content)
+        if json_err is not None:
+            return _format_tool_error_with_name(tool_name, json_err)
+    text = _extract_tool_message_text(raw_content)
+    if text is None:
         return None
 
     stripped = text.strip()
@@ -776,14 +976,7 @@ def _detect_tool_output_error(msg: Mapping[str, Any]) -> str | None:
     tb_match = _TOOL_TRACEBACK_RE.search(scan_text)
 
     if tb_match is not None:
-        tail_lines = [
-            ln.strip() for ln in scan_text[tb_match.start() :].splitlines() if ln.strip()
-        ]
-        summary = (
-            f"Traceback (most recent call last): {tail_lines[-1]}"
-            if len(tail_lines) >= 2
-            else tail_lines[0]
-        )
+        summary = _extract_traceback_summary(scan_text, tb_match.start())
         if exit_match is not None:
             summary = f"exitcode {exit_match.group(1)}: {summary}"
         return _format_tool_error_with_name(tool_name, summary)
@@ -805,11 +998,21 @@ def _detect_tool_output_error(msg: Mapping[str, Any]) -> str | None:
 
 def _extract_session_tool_output_errors(
     session_cps: Sequence[CheckpointRecordV1],
+    *,
+    include_builtin_heuristics: bool = True,
+    explicit_patterns: Sequence[tuple[str, Any]] = (),
+    explicit_ignored_tools: AbstractSet[str] = frozenset(),
+    cp_patterns_by_id: Mapping[str, Sequence[tuple[str, Any]]] | None = None,
+    cp_ignored_by_id: Mapping[str, AbstractSet[str]] | None = None,
 ) -> dict[str, list[str]]:
     """Scan ``role='tool'`` messages in one session and attribute each crash at most once."""
     ordered_cps = sorted(session_cps, key=lambda c: (c.turn_index, c.checkpoint_id))
+    cp_by_id: dict[str, CheckpointRecordV1] = {
+        cp.checkpoint_id: cp for cp in ordered_cps
+    }
     turn_by_cp: dict[str, int] = {cp.checkpoint_id: cp.turn_index for cp in ordered_cps}
     emitter_by_call_id: dict[str, str] = {}
+    tool_name_by_call_id: dict[str, str] = {}
 
     for cp in ordered_cps:
         for call_id in _extract_clean_str_list(cp.metadata.get("emitted_tool_call_ids")):
@@ -820,9 +1023,40 @@ def _extract_session_tool_output_errors(
         for msg in cp.messages:
             if not isinstance(msg, Mapping):
                 continue
-            for call_id in _extract_message_assistant_tool_call_ids(msg):
-                if call_id not in own_consumed:
-                    emitter_by_call_id.setdefault(call_id, cp.checkpoint_id)
+            if str(msg.get("role", "")).strip().lower() != "assistant":
+                continue
+            raw_calls = msg.get("tool_calls")
+            if isinstance(raw_calls, Sequence) and not isinstance(
+                raw_calls, (str, bytes)
+            ):
+                for tc in raw_calls:
+                    if not isinstance(tc, Mapping):
+                        continue
+                    cid = tc.get("id")
+                    if not isinstance(cid, str) or not cid.strip():
+                        continue
+                    clean_cid = cid.strip()
+                    if clean_cid not in own_consumed:
+                        emitter_by_call_id.setdefault(clean_cid, cp.checkpoint_id)
+                    fn = tc.get("function")
+                    raw_fn_name = (
+                        fn.get("name")
+                        if isinstance(fn, Mapping) and fn.get("name") is not None
+                        else tc.get("name")
+                    )
+                    if isinstance(raw_fn_name, str) and raw_fn_name.strip():
+                        tool_name_by_call_id.setdefault(clean_cid, raw_fn_name.strip())
+
+    # Fallback to rubric expected_tools only when call_id was absent from observed assistant.tool_calls
+    for cp in ordered_cps:
+        emitted_ids = _extract_clean_str_list(cp.metadata.get("emitted_tool_call_ids"))
+        if emitted_ids and len(emitted_ids) == len(cp.expected_tools):
+            for call_id, exp_tool in zip(emitted_ids, cp.expected_tools):
+                if isinstance(exp_tool, str) and exp_tool.strip():
+                    tool_name_by_call_id.setdefault(call_id, exp_tool.strip())
+
+    pat_map = cp_patterns_by_id or {}
+    ign_map = cp_ignored_by_id or {}
 
     attributed_call_ids: set[str] = set()
     seen_unlabeled_fingerprints: set[tuple[str, str]] = set()
@@ -833,7 +1067,11 @@ def _extract_session_tool_output_errors(
         prefix_len = 0
         for prev_msgs in seen_msg_histories:
             plen = len(prev_msgs)
-            if plen > prefix_len and plen <= len(cp.messages) and cp.messages[:plen] == prev_msgs:
+            if (
+                plen > prefix_len
+                and plen <= len(cp.messages)
+                and cp.messages[:plen] == prev_msgs
+            ):
                 prefix_len = plen
 
         for idx, msg in enumerate(cp.messages):
@@ -843,34 +1081,74 @@ def _extract_session_tool_output_errors(
             if role not in _TOOL_MESSAGE_ROLES:
                 continue
             raw_cid = msg.get("tool_call_id") or msg.get("call_id")
-            call_id = raw_cid.strip() if isinstance(raw_cid, str) and raw_cid.strip() else ""
+            call_id = (
+                raw_cid.strip() if isinstance(raw_cid, str) and raw_cid.strip() else ""
+            )
             if call_id:
                 if call_id in attributed_call_ids:
                     continue
             elif idx < prefix_len:
                 continue
 
-            err_str = _detect_tool_output_error(msg)
+            linked_emitter_id: str | None = None
+            if call_id:
+                cand_emitter = emitter_by_call_id.get(call_id)
+                if cand_emitter is not None and turn_by_cp[cand_emitter] <= cp.turn_index:
+                    linked_emitter_id = cand_emitter
+            target_cp_id = linked_emitter_id or cp.checkpoint_id
+
+            raw_msg_name = msg.get("name")
+            if isinstance(raw_msg_name, str) and raw_msg_name.strip():
+                resolved_tool_name = raw_msg_name.strip()
+            elif call_id and call_id in tool_name_by_call_id:
+                resolved_tool_name = tool_name_by_call_id[call_id]
+            elif (
+                linked_emitter_id is not None
+                and linked_emitter_id in cp_by_id
+                and len(cp_by_id[linked_emitter_id].expected_tools) == 1
+                and cp_by_id[linked_emitter_id].expected_tools[0].strip()
+            ):
+                resolved_tool_name = cp_by_id[linked_emitter_id].expected_tools[0].strip()
+            else:
+                resolved_tool_name = ""
+
+            effective_ignored = set(explicit_ignored_tools)
+            effective_ignored.update(ign_map.get(target_cp_id, ()))
+            if resolved_tool_name and resolved_tool_name.lower() in effective_ignored:
+                continue
+
+            cp_pats = pat_map.get(target_cp_id, ())
+            if cp_pats:
+                seen_pat_strs: set[str] = set()
+                effective_patterns: list[tuple[str, Any]] = []
+                for pat_str, pat_re in (*explicit_patterns, *cp_pats):
+                    if pat_str not in seen_pat_strs:
+                        seen_pat_strs.add(pat_str)
+                        effective_patterns.append((pat_str, pat_re))
+            else:
+                effective_patterns = list(explicit_patterns)
+
+            err_str: str | None = None
+            if include_builtin_heuristics:
+                err_str = _detect_tool_output_error(
+                    msg, fallback_tool_name=resolved_tool_name
+                )
+            if err_str is None and effective_patterns:
+                err_str = _detect_custom_tool_output_error(
+                    msg,
+                    effective_patterns,
+                    fallback_tool_name=resolved_tool_name,
+                )
             if err_str is None:
                 continue
 
             if call_id:
                 attributed_call_ids.add(call_id)
-                cand_emitter = emitter_by_call_id.get(call_id)
-                target_cp_id = (
-                    cand_emitter
-                    if cand_emitter is not None
-                    and turn_by_cp[cand_emitter] <= cp.turn_index
-                    else cp.checkpoint_id
-                )
             else:
-                raw_name = msg.get("name")
-                tname = raw_name.strip() if isinstance(raw_name, str) else ""
-                fp = (tname, err_str)
+                fp = (resolved_tool_name, err_str)
                 if prefix_len == 0 and fp in seen_unlabeled_fingerprints:
                     continue
                 seen_unlabeled_fingerprints.add(fp)
-                target_cp_id = cp.checkpoint_id
 
             errors_by_cp.setdefault(target_cp_id, []).append(err_str)
 
@@ -1924,6 +2202,8 @@ def analyze_session_trajectories(
     fallback_all_when_no_metadata: bool = False,
     severity_escalation: bool = True,
     include_tool_output_errors: bool = False,
+    tool_error_patterns: Sequence[str] | None = None,
+    ignored_tool_names: Sequence[str] | None = None,
 ) -> RootCauseReport:
     """Run Layer 1 per-metric diagnostics and Layer 2 per-session trajectory RCA.
 
@@ -1940,6 +2220,12 @@ def analyze_session_trajectories(
         forbidden_holdout_session_ids=forbidden_holdout_session_ids,
         forbidden_holdout_sha256=forbidden_holdout_sha256,
         allow_holdout_filename=allow_holdout_filename,
+    )
+    compiled_explicit_patterns = _validate_and_compile_tool_error_patterns(
+        tool_error_patterns, source="tool_error_patterns"
+    )
+    explicit_ignored_tools = _validate_ignored_tool_names(
+        ignored_tool_names, source="ignored_tool_names"
     )
     if not records:
         return RootCauseReport()
@@ -1962,10 +2248,47 @@ def analyze_session_trajectories(
     for cp in dedup_records:
         by_session.setdefault(cp.session_id, []).append(cp)
 
+    cp_patterns_by_id: dict[str, list[tuple[str, Any]]] = {}
+    cp_ignored_by_id: dict[str, frozenset[str]] = {}
+    for cp in dedup_records:
+        raw_cp_pats = cp.metadata.get("tool_error_patterns")
+        if (
+            isinstance(raw_cp_pats, Sequence)
+            and not isinstance(raw_cp_pats, (str, bytes, bytearray))
+            and raw_cp_pats
+        ):
+            cp_patterns_by_id[cp.checkpoint_id] = (
+                _validate_and_compile_tool_error_patterns(
+                    raw_cp_pats,
+                    source=(
+                        f"checkpoint {cp.checkpoint_id!r} "
+                        "metadata['tool_error_patterns']"
+                    ),
+                )
+            )
+        raw_cp_ignored = cp.metadata.get("ignored_tool_names")
+        if (
+            isinstance(raw_cp_ignored, Sequence)
+            and not isinstance(raw_cp_ignored, (str, bytes, bytearray))
+            and raw_cp_ignored
+        ):
+            cp_ignored_by_id[cp.checkpoint_id] = frozenset(
+                item.strip().lower()
+                for item in raw_cp_ignored
+                if isinstance(item, str) and item.strip()
+            )
+
     tool_output_errors_by_cp: dict[str, list[str]] = {}
-    if include_tool_output_errors:
+    if include_tool_output_errors or compiled_explicit_patterns or cp_patterns_by_id:
         for sid in sorted(by_session.keys()):
-            session_tool_errs = _extract_session_tool_output_errors(by_session[sid])
+            session_tool_errs = _extract_session_tool_output_errors(
+                by_session[sid],
+                include_builtin_heuristics=include_tool_output_errors,
+                explicit_patterns=compiled_explicit_patterns,
+                explicit_ignored_tools=explicit_ignored_tools,
+                cp_patterns_by_id=cp_patterns_by_id,
+                cp_ignored_by_id=cp_ignored_by_id,
+            )
             tool_output_errors_by_cp.update(session_tool_errs)
 
     diagnoses: dict[str, NodeFailureDiagnosis] = {}
@@ -1987,15 +2310,35 @@ def analyze_session_trajectories(
                 ),
             )
     else:
+        explicitly_passing_sessions: set[str] = {
+            sid
+            for sid, cps in by_session.items()
+            if _session_explicitly_passed(cps)
+        }
+        effective_tool_output_errors: dict[str, list[str]] = {}
+        for cp in dedup_records:
+            cp_tool_errs = tool_output_errors_by_cp.get(cp.checkpoint_id)
+            if not cp_tool_errs:
+                continue
+            if (
+                cp.session_id in explicitly_passing_sessions
+                and not _checkpoint_has_explicit_failure_metadata(cp, policy)
+                and not _extract_clean_str_list(cp.metadata.get("tool_span_errors"))
+            ):
+                continue
+            effective_tool_output_errors[cp.checkpoint_id] = cp_tool_errs
+
         has_any_explicit = any(
             _checkpoint_has_explicit_failure_metadata(cp, policy)
-            or bool(tool_output_errors_by_cp.get(cp.checkpoint_id))
+            or bool(effective_tool_output_errors.get(cp.checkpoint_id))
             for cp in dedup_records
         )
         fallback_active = fallback_all_when_no_metadata and not has_any_explicit
         if fallback_active:
             unlabeled_multiturn_sids = sorted(
-                sid for sid, cps in by_session.items() if len(cps) > 1
+                sid
+                for sid, cps in by_session.items()
+                if len(cps) > 1 and sid not in explicitly_passing_sessions
             )
             if unlabeled_multiturn_sids:
                 sample_sids = ", ".join(repr(s) for s in unlabeled_multiturn_sids[:5])
@@ -2012,12 +2355,16 @@ def analyze_session_trajectories(
                     f"to avoid false turn-0 root attribution."
                 )
         for cp in dedup_records:
-            force_failed = fallback_active and len(by_session[cp.session_id]) == 1
+            force_failed = (
+                fallback_active
+                and len(by_session[cp.session_id]) == 1
+                and cp.session_id not in explicitly_passing_sessions
+            )
             diagnoses[cp.checkpoint_id] = _diagnose_from_metadata(
                 cp,
                 policy,
                 force_failed=force_failed,
-                extra_tool_output_errors=tool_output_errors_by_cp.get(
+                extra_tool_output_errors=effective_tool_output_errors.get(
                     cp.checkpoint_id, ()
                 ),
             )

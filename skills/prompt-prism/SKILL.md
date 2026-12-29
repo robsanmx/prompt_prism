@@ -53,7 +53,14 @@ prism agent import --from-agent-trace .agent-traces --tools tools.json --rules e
   --out-dir /tmp/prism_audit/splits --holdout-fraction 0.5 --seed 42
 ```
 
-For Claude Code / Codex JSONL pass `--from-jsonl <path>`, for OTel GenAI / OpenInference v0.1 pass `--from-otel <path>` (optional `--adapter {adk,langgraph,agentforce}`), for Google ADK pass `--from-adk-session <path>`, for LangSmith/LangGraph pass `--from-langsmith <path>`, or for Salesforce Data Cloud STDM pass `--from-agentforce-stdm <path>` (optional: `--tools <path>`, `--rules <path>`, `--slice-id <id>`, `--no-deduplicate`, `--include-text-turns`, `--preserve-trajectory` for full multi-turn RCA lineage). Review any `warnings[]` when `--tools` is omitted or `forbidden_tools` is empty.
+For Claude Code / Codex JSONL pass `--from-jsonl <path>`, for OTel GenAI / OpenInference v0.1 pass `--from-otel <path>` (optional `--adapter {adk,langgraph,agentforce}`), for Google ADK pass `--from-adk-session <path>`, for LangSmith/LangGraph pass `--from-langsmith <path>`, or for Salesforce Data Cloud STDM pass `--from-agentforce-stdm <path>` (optional: `--tools <path>`, `--rules <path>`, `--slice-id <id>`, `--no-deduplicate`; `--include-text-turns` and `--preserve-trajectory` preserve full multi-turn RCA lineage across `--from-otel`, `--from-agent-trace`, and `--from-jsonl`). Review any `warnings[]` when `--tools` is omitted or `forbidden_tools` is empty.
+
+#### Harness Trace & Tool-Error Calibration (Important)
+
+- **Conservative built-in detection:** Built-in tool-error detection uses OTel `StatusCode.ERROR` / `tool_span_errors` (plus opt-in Python tracebacks, non-zero `exit_code`, and structured JSON `error`/`isError`) to keep false positives near zero across unseen harnesses.
+- **Inspect 2–3 failing tool outputs before importing a new harness:** Do this out-of-band without dumping raw logs into chat; non-standard harness error wrappers (e.g., `Execution failed.`, `**Exit Code:** 1`, custom sandbox exceptions, or soft string errors) appear as silent failures unless mapped.
+- **Map harness signals declaratively in `--rules eval_rules.yaml`:** Declare regexes under `tool_error_patterns` (applied automatically during RCA/`distill`, no `--include-tool-output-errors` needed) and exclude read-only/lookup tools that legitimately return text containing `"error"` (e.g., `grep`, `read_file`, `search_logs`) under `ignored_tool_names` — or emit OTel `StatusCode.ERROR` spans upstream. Never patch vague symptom notes onto skills before mapping missing failure signals.
+- **Preserve multi-turn lineage & check diagnostics:** Pass `--preserve-trajectory` (and `--include-text-turns` when failures happen on text turns) across `--from-otel`, `--from-agent-trace`, and `--from-jsonl`, and review `warnings[]` / `silent_terminal_failure_sessions` before distilling.
 
 ### 2. Auto-Slice Target Artifacts (`init`)
 
@@ -157,7 +164,7 @@ prism agent consolidate --campaign /tmp/prism_audit/campaign.yaml --repo . \
   --out-dir /tmp/prism_audit/epoch_01 --base-ref HEAD --alpha-policy fresh_only --holdout-fraction 0.5
 ```
 
-Optional `distill` flags: `--spec <path>`, `--min-cluster-failures <n>`, `--operations <add|replace|prune...>`, `--allow-mock-fallback`, `--client <module:callable>` | `--mock`. Optional `consolidate` flags: `--spec <path>`, `--no-distill`, `--max-reuse-budget <n>`, `--min-holdout-sessions <n>`, `--max-replay-sessions <n>`, `--alpha-policy {fresh_only,bonferroni,geometric}`, `--seed <n>`, `--n-sign-flip`/`--sign-flip <n>`, `--skip-triage`, `--no-verify`, `--client` | `--mock`, `--distill-client`, `--cache-db`, `--max-spend-usd`, `--max-workers`.
+Optional `distill` flags: `--spec <path>`, `--min-cluster-failures <n>`, `--operations <add|replace|prune...>`, `--include-tool-output-errors`, `--tool-error-pattern <regex>` (repeatable), `--ignored-tool <name>` (repeatable), `--allow-mock-fallback`, `--client <module:callable>` | `--mock`. Optional `consolidate` flags: `--spec <path>`, `--no-distill`, `--include-tool-output-errors`, `--tool-error-pattern <regex>` (repeatable), `--ignored-tool <name>` (repeatable), `--max-reuse-budget <n>`, `--min-holdout-sessions <n>`, `--max-replay-sessions <n>`, `--alpha-policy {fresh_only,bonferroni,geometric}`, `--seed <n>`, `--n-sign-flip`/`--sign-flip <n>`, `--skip-triage`, `--no-verify`, `--client` | `--mock`, `--distill-client`, `--cache-db`, `--max-spend-usd`, `--max-workers`.
 
 ### 7. (Optional) Business Impact (`business-impact`), Eval Exports (`export`), and Schemas (`schema`)
 

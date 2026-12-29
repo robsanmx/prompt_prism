@@ -1482,6 +1482,7 @@ def test_distill_config_strict_rca_bools_and_lazy_rca_exports() -> None:
     assert cfg.use_trajectory_rca is True
     assert cfg.include_cascaded_failures is False
     assert cfg.severity_escalation is True
+    assert cfg.include_tool_output_errors is False
 
     with pytest.raises(ValidationError):
         DistillConfig(use_trajectory_rca=1)  # type: ignore[arg-type]
@@ -1491,6 +1492,10 @@ def test_distill_config_strict_rca_bools_and_lazy_rca_exports() -> None:
         DistillConfig(severity_escalation=1)  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
         DistillConfig(severity_escalation="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        DistillConfig(include_tool_output_errors=1)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        DistillConfig(include_tool_output_errors="yes")  # type: ignore[arg-type]
 
     expected_exports = (
         "FailureMode",
@@ -2169,3 +2174,566 @@ def test_distill_propagates_rca_warnings_unlabeled_multiturn_and_silent_terminal
     assert len(silent_res.failure_clusters) == 1
     assert any("silent terminal failure" in w.lower() for w in silent_res.warnings)
     assert len(silent_res.warnings) == len(set(silent_res.warnings))
+
+
+def test_distill_forwards_include_tool_output_errors(tmp_path: Path) -> None:
+    repo, campaign = _write_skill_repo(tmp_path)
+
+    # Failing session: tool-output traceback in history + terminal session_failed=True
+    cp_fail_0 = CheckpointRecordV1(
+        checkpoint_id="cp_toe_f0",
+        session_id="sess_toe_fail",
+        slice_id="runner",
+        turn_index=0,
+        messages=[{"role": "user", "content": "Execute analytics script"}],
+        metadata={"emitted_tool_call_ids": ["call_py_1"]},
+    )
+    cp_fail_1 = CheckpointRecordV1(
+        checkpoint_id="cp_toe_f1",
+        session_id="sess_toe_fail",
+        slice_id="runner",
+        turn_index=1,
+        messages=[
+            {"role": "user", "content": "Execute analytics script"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "call_py_1", "function": {"name": "python"}}],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_py_1",
+                "name": "python",
+                "content": (
+                    "Traceback (most recent call last):\n"
+                    '  File "run.py", line 3, in <module>\n'
+                    "KeyError: 'customer_id'\n"
+                    "Process finished with exit code 1"
+                ),
+            },
+        ],
+        metadata={"parent_checkpoint_ids": ["cp_toe_f0"], "session_failed": True},
+    )
+    # Explicitly passing session with a recovered mid-run tool crash -> guarded to 0 FP
+    cp_pass_0 = CheckpointRecordV1(
+        checkpoint_id="cp_toe_p0",
+        session_id="sess_toe_pass",
+        slice_id="recovered",
+        turn_index=0,
+        messages=[{"role": "user", "content": "Retry analytics script"}],
+        metadata={"emitted_tool_call_ids": ["call_py_rec"]},
+    )
+    cp_pass_1 = CheckpointRecordV1(
+        checkpoint_id="cp_toe_p1",
+        session_id="sess_toe_pass",
+        slice_id="recovered",
+        turn_index=1,
+        messages=[
+            {"role": "user", "content": "Retry analytics script"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "call_py_rec", "function": {"name": "python"}}],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_py_rec",
+                "name": "python",
+                "content": (
+                    "Traceback (most recent call last):\n"
+                    '  File "retry.py", line 1, in <module>\n'
+                    "ValueError: temporary parse issue"
+                ),
+            },
+        ],
+        metadata={"parent_checkpoint_ids": ["cp_toe_p0"], "session_failed": False},
+    )
+    cps = [cp_fail_0, cp_fail_1, cp_pass_0, cp_pass_1]
+
+    # Default include_tool_output_errors=False does not surface tool-output crashes
+    assert cluster_screen_failures(cps) == []
+    res_off = distill_candidates(campaign, repo, cps, mock=True)
+    assert res_off.failure_clusters == []
+
+    # Forwarding include_tool_output_errors=True surfaces ONLY the failing session
+    clusters_on = cluster_screen_failures(cps, include_tool_output_errors=True)
+    assert len(clusters_on) == 1
+    assert clusters_on[0].slice_id == "runner"
+    assert clusters_on[0].checkpoint_ids == ["cp_toe_f0"]
+    assert "tool_execution_error" in clusters_on[0].failure_modes
+    assert any("KeyError: 'customer_id'" in e for e in clusters_on[0].tool_execution_errors)
+
+    res_on = distill_candidates(
+        campaign,
+        repo,
+        cps,
+        mock=True,
+        config=DistillConfig(include_tool_output_errors=True),
+    )
+    assert res_on.rca_report is not None
+    assert res_on.rca_report.root_failure_checkpoint_ids == ["cp_toe_f0"]
+    assert len(res_on.failure_clusters) == 1
+    assert res_on.failure_clusters[0].slice_id == "runner"
+    assert len(res_on.accepted_factors) == 1
+
+
+def test_multi_root_shared_cascade_no_double_counting(tmp_path: Path) -> None:
+    repo, campaign = _write_skill_repo(tmp_path)
+
+    # Session 1: LOW -> HIGH (severity-escalated) -> CASCADED_SYMPTOM in same slice
+    # Both r0 and r1 are ROOT_FAILURE in slice "worker" and share symptom c2.
+    esc_cps = [
+        CheckpointRecordV1(
+            checkpoint_id="esc_r0",
+            session_id="sess_esc_same_slice",
+            slice_id="worker",
+            turn_index=0,
+            messages=[{"role": "user", "content": "Step 0"}],
+            metadata={"failed": True, "severity": "low"},
+        ),
+        CheckpointRecordV1(
+            checkpoint_id="esc_r1",
+            session_id="sess_esc_same_slice",
+            slice_id="worker",
+            turn_index=1,
+            messages=[{"role": "user", "content": "Step 1"}],
+            metadata={
+                "failed": True,
+                "severity": "high",
+                "parent_checkpoint_ids": ["esc_r0"],
+            },
+        ),
+        CheckpointRecordV1(
+            checkpoint_id="esc_c2",
+            session_id="sess_esc_same_slice",
+            slice_id="downstream",
+            turn_index=2,
+            messages=[{"role": "user", "content": "Step 2"}],
+            metadata={
+                "failed": True,
+                "severity": "medium",
+                "parent_checkpoint_ids": ["esc_r1"],
+            },
+        ),
+    ]
+    esc_clusters = cluster_screen_failures(esc_cps)
+    assert len(esc_clusters) == 1
+    cl_esc = esc_clusters[0]
+    assert cl_esc.slice_id == "worker"
+    assert cl_esc.root_cause_count == 2
+    assert cl_esc.cascaded_symptom_count == 1
+
+    # Session 2: diamond DAG with two parallel roots in the same cluster sharing s1 & s2,
+    # plus s3 descending only from root_a -> unique cascaded_symptom_count == 3 (not 5)
+    diamond_cps = [
+        CheckpointRecordV1(
+            checkpoint_id="dia_a",
+            session_id="sess_diamond",
+            slice_id="parallel",
+            turn_index=0,
+            messages=[{"role": "user", "content": "Branch A"}],
+            metadata={"failed": True, "severity": "high"},
+        ),
+        CheckpointRecordV1(
+            checkpoint_id="dia_b",
+            session_id="sess_diamond",
+            slice_id="parallel",
+            turn_index=0,
+            messages=[{"role": "user", "content": "Branch B"}],
+            metadata={"failed": True, "severity": "high"},
+        ),
+        CheckpointRecordV1(
+            checkpoint_id="dia_s1",
+            session_id="sess_diamond",
+            slice_id="join",
+            turn_index=1,
+            messages=[{"role": "user", "content": "Join 1"}],
+            metadata={
+                "failed": True,
+                "severity": "medium",
+                "parent_checkpoint_ids": ["dia_a", "dia_b"],
+            },
+        ),
+        CheckpointRecordV1(
+            checkpoint_id="dia_s2",
+            session_id="sess_diamond",
+            slice_id="join",
+            turn_index=2,
+            messages=[{"role": "user", "content": "Join 2"}],
+            metadata={
+                "failed": True,
+                "severity": "medium",
+                "parent_checkpoint_ids": ["dia_s1"],
+            },
+        ),
+        CheckpointRecordV1(
+            checkpoint_id="dia_s3",
+            session_id="sess_diamond",
+            slice_id="leaf_a",
+            turn_index=1,
+            messages=[{"role": "user", "content": "Leaf A"}],
+            metadata={
+                "failed": True,
+                "severity": "medium",
+                "parent_checkpoint_ids": ["dia_a"],
+            },
+        ),
+    ]
+    dia_clusters = cluster_screen_failures(diamond_cps)
+    assert len(dia_clusters) == 1
+    assert dia_clusters[0].root_cause_count == 2
+    assert dia_clusters[0].cascaded_symptom_count == 3
+
+    distill_res = distill_candidates(campaign, repo, esc_cps, mock=True)
+    assert distill_res.rca_report is not None
+    assert distill_res.rca_report.total_cascaded_symptoms == 1
+    assert distill_res.failure_clusters[0].cascaded_symptom_count == 1
+
+
+def test_legacy_distill_no_rca_custom_rubric_parity(tmp_path: Path) -> None:
+    repo, campaign = _write_skill_repo(tmp_path)
+    policy = ScoringPolicy(
+        quality_floor=0.8,
+        metric_weights={"ToolSelectionMatch": 1.0},
+    )
+    cp_rubric_fail = _make_cp(
+        "cp_rubric_fail",
+        "sess_rubric_fail",
+        slice_id="billing",
+        expected_tools=["lookup_invoice"],
+    )
+    cp_rubric_pass = _make_cp(
+        "cp_rubric_pass",
+        "sess_rubric_pass",
+        slice_id="billing",
+        expected_tools=["lookup_invoice"],
+    )
+    cells = [
+        _make_cell(
+            cp_rubric_fail,
+            tool_calls=[{"name": "lookup_invoice", "arguments": {"id": "1"}}],
+        ),
+        _make_cell(
+            cp_rubric_pass,
+            tool_calls=[{"name": "lookup_invoice", "arguments": {"id": "2"}}],
+        ),
+    ]
+
+    def _custom_scorer(
+        cell: ReplayCellResult, cp: CheckpointRecordV1
+    ) -> dict[str, float]:
+        # Builtin ToolSelectionMatch=1.0 (composite score >= quality_floor),
+        # while custom rubric metric fails only on cp_rubric_fail.
+        return {
+            "ToolSelectionMatch": 1.0,
+            "ForbiddenToolGuard": 1.0,
+            "DomainComplianceRubric": 0.0 if cp.checkpoint_id == "cp_rubric_fail" else 1.0,
+        }
+
+    legacy_clusters = cluster_screen_failures(
+        [cp_rubric_fail, cp_rubric_pass],
+        incumbent_cells=cells,
+        scoring=policy,
+        cell_scorer=_custom_scorer,
+        use_trajectory_rca=False,
+    )
+    rca_clusters = cluster_screen_failures(
+        [cp_rubric_fail, cp_rubric_pass],
+        incumbent_cells=cells,
+        scoring=policy,
+        cell_scorer=_custom_scorer,
+        use_trajectory_rca=True,
+    )
+    assert len(legacy_clusters) == 1
+    assert legacy_clusters[0].checkpoint_ids == ["cp_rubric_fail"]
+    assert "rubric_failed" in legacy_clusters[0].failure_modes
+    assert legacy_clusters[0].checkpoint_ids == rca_clusters[0].checkpoint_ids
+    assert "rubric_failed" in rca_clusters[0].failure_modes
+
+    camp_custom = campaign.model_copy(update={"scoring": policy})
+    legacy_distill = distill_candidates(
+        camp_custom,
+        repo,
+        [cp_rubric_fail, cp_rubric_pass],
+        mock=True,
+        incumbent_cells=cells,
+        cell_scorer=_custom_scorer,
+        config=DistillConfig(use_trajectory_rca=False),
+    )
+    assert legacy_distill.rca_report is None
+    assert len(legacy_distill.failure_clusters) == 1
+    assert legacy_distill.failure_clusters[0].checkpoint_ids == ["cp_rubric_fail"]
+    assert "rubric_failed" in legacy_distill.failure_clusters[0].failure_modes
+
+
+def test_distill_tool_error_patterns_and_ignored_tool_names(tmp_path: Path) -> None:
+    repo, campaign = _write_skill_repo(tmp_path)
+
+    # 1. DistillConfig defaults, deduplication/stripping, and fail-closed validation
+    cfg_default = DistillConfig()
+    assert cfg_default.tool_error_patterns == ()
+    assert cfg_default.ignored_tool_names == ()
+
+    cfg_clean = DistillConfig(
+        tool_error_patterns=("  Execution failed\\.  ", "Execution failed\\."),
+        ignored_tool_names=("  read_file ", "read_file", "grep"),
+    )
+    assert cfg_clean.tool_error_patterns == (r"Execution failed\.",)
+    assert cfg_clean.ignored_tool_names == ("read_file", "grep")
+
+    for bad_pats in (("(a+)+$",), ("[unclosed",), ("  ",), "Execution failed", None):
+        with pytest.raises(ValidationError):
+            DistillConfig(tool_error_patterns=bad_pats)  # type: ignore[arg-type]
+    for bad_ign in (("  ",), "read_file", None):
+        with pytest.raises(ValidationError):
+            DistillConfig(ignored_tool_names=bad_ign)  # type: ignore[arg-type]
+
+    # 2. End-to-end forwarding through cluster_screen_failures & distill_candidates
+    cp_exec_0 = CheckpointRecordV1(
+        checkpoint_id="cp_pat_exec0",
+        session_id="sess_pat_exec",
+        slice_id="executor",
+        turn_index=0,
+        messages=[{"role": "user", "content": "Execute migration"}],
+        expected_tools=["run_exec"],
+        metadata={"emitted_tool_call_ids": ["call_ex_1"]},
+    )
+    cp_exec_1 = CheckpointRecordV1(
+        checkpoint_id="cp_pat_exec1",
+        session_id="sess_pat_exec",
+        slice_id="executor",
+        turn_index=1,
+        messages=[
+            {"role": "user", "content": "Execute migration"},
+            {
+                "role": "tool",
+                "tool_call_id": "call_ex_1",
+                "name": "run_exec",
+                "content": "Execution failed. Missing required table",
+            },
+        ],
+        metadata={"parent_checkpoint_ids": ["cp_pat_exec0"]},
+    )
+    cp_read_0 = CheckpointRecordV1(
+        checkpoint_id="cp_pat_read0",
+        session_id="sess_pat_read",
+        slice_id="reader",
+        turn_index=0,
+        messages=[{"role": "user", "content": "Read migration docs"}],
+        expected_tools=["read_file"],
+        metadata={"emitted_tool_call_ids": ["call_rd_1"]},
+    )
+    cp_read_1 = CheckpointRecordV1(
+        checkpoint_id="cp_pat_read1",
+        session_id="sess_pat_read",
+        slice_id="reader",
+        turn_index=1,
+        messages=[
+            {"role": "user", "content": "Read migration docs"},
+            {
+                "role": "tool",
+                "tool_call_id": "call_rd_1",
+                "name": "read_file",
+                "content": "Docs note: Execution failed. appears when table is missing.",
+            },
+        ],
+        metadata={"parent_checkpoint_ids": ["cp_pat_read0"]},
+    )
+    cps = [cp_exec_0, cp_exec_1, cp_read_0, cp_read_1]
+
+    clusters = cluster_screen_failures(
+        cps,
+        tool_error_patterns=[r"Execution failed\."],
+        ignored_tool_names=["read_file"],
+    )
+    assert len(clusters) == 1
+    assert clusters[0].slice_id == "executor"
+    assert clusters[0].checkpoint_ids == ["cp_pat_exec0"]
+    assert "tool_execution_error" in clusters[0].failure_modes
+
+    res = distill_candidates(
+        campaign,
+        repo,
+        cps,
+        mock=True,
+        config=DistillConfig(
+            tool_error_patterns=(r"Execution failed\.",),
+            ignored_tool_names=("read_file",),
+        ),
+    )
+    assert res.rca_report is not None
+    assert res.rca_report.root_failure_checkpoint_ids == ["cp_pat_exec0"]
+    assert len(res.failure_clusters) == 1
+    assert res.failure_clusters[0].slice_id == "executor"
+    assert len(res.accepted_factors) == 1
+
+    # 3. Fail-closed validation in cluster_screen_failures even on empty records or use_trajectory_rca=False
+    for bad_pats in (["(a+)+$"], ["[unclosed"], ["  "], "Execution failed"):
+        with pytest.raises(AgentHarnessError) as exc_empty:
+            cluster_screen_failures(
+                [], tool_error_patterns=bad_pats  # type: ignore[arg-type]
+            )
+        assert exc_empty.value.code == ErrorCode.INVALID_SCHEMA
+
+        with pytest.raises(AgentHarnessError) as exc_no_rca:
+            cluster_screen_failures(
+                [cp_exec_0],
+                use_trajectory_rca=False,
+                tool_error_patterns=bad_pats,  # type: ignore[arg-type]
+            )
+        assert exc_no_rca.value.code == ErrorCode.INVALID_SCHEMA
+
+    for bad_ign in (["  "], "grep"):
+        with pytest.raises(AgentHarnessError) as exc_ign_empty:
+            cluster_screen_failures(
+                [], ignored_tool_names=bad_ign  # type: ignore[arg-type]
+            )
+        assert exc_ign_empty.value.code == ErrorCode.INVALID_SCHEMA
+
+        with pytest.raises(AgentHarnessError) as exc_ign_no_rca:
+            cluster_screen_failures(
+                [cp_exec_0],
+                use_trajectory_rca=False,
+                ignored_tool_names=bad_ign,  # type: ignore[arg-type]
+            )
+        assert exc_ign_no_rca.value.code == ErrorCode.INVALID_SCHEMA
+
+
+def test_e2e_yaml_rules_import_sessions_rca_and_distill(tmp_path: Path) -> None:
+    from prompt_prism.agent.importers import import_sessions
+    from prompt_prism.agent.rca import FailureMode, analyze_session_trajectories
+
+    repo, campaign = _write_skill_repo(tmp_path)
+
+    rules_yaml = tmp_path / "eval_rules.yaml"
+    rules_yaml.write_text(
+        "\n".join(
+            [
+                'schema_version: "1.0.0"',
+                "tool_error_patterns:",
+                '  - "Execution failed\\\\."',
+                "ignored_tool_names:",
+                "  - read_file",
+                "rules:",
+                "  - rule_id: sandbox_exit",
+                '    prompt_regex: "sandbox"',
+                "    tool_error_patterns:",
+                '      - "\\\\*\\\\*Exit Code:\\\\*\\\\*\\\\s*[1-9]\\\\d*"',
+                "    ignored_tool_names:",
+                "      - grep_logs",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    jsonl_dir = tmp_path / "e2e_jsonl"
+    jsonl_dir.mkdir()
+
+    def _write_transcript(
+        fname: str, user_prompt: str, call_id: str, tool_name: str, tool_output: str
+    ) -> None:
+        lines = [
+            {"role": "user", "content": user_prompt},
+            {
+                "role": "assistant",
+                "content": f"Running {tool_name}.",
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": tool_name, "arguments": "{}"},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": tool_name,
+                "content": tool_output,
+            },
+            {"role": "assistant", "content": "Finished step."},
+        ]
+        (jsonl_dir / fname).write_text(
+            "\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8"
+        )
+
+    # 1. Fails via top-level tool_error_patterns
+    _write_transcript(
+        "s1_exec_fail.jsonl",
+        "Deploy analytics job",
+        "c_s1",
+        "run_exec",
+        "Execution failed. Permission denied",
+    )
+    # 2. Fails via per-rule sandbox_exit tool_error_patterns
+    _write_transcript(
+        "s2_sandbox_fail.jsonl",
+        "Run sandbox build",
+        "c_s2",
+        "sandbox_cli",
+        "Build finished\n**Exit Code:** 2",
+    )
+    # 3. Ignored via top-level ignored_tool_names (read_file)
+    _write_transcript(
+        "s3_read_ignored.jsonl",
+        "Read deployment guide",
+        "c_s3",
+        "read_file",
+        "Docs mention: Execution failed. when unconfigured",
+    )
+    # 4. Ignored via per-rule sandbox_exit ignored_tool_names (grep_logs)
+    _write_transcript(
+        "s4_grep_ignored.jsonl",
+        "Search sandbox history",
+        "c_s4",
+        "grep_logs",
+        "Old run: **Exit Code:** 2",
+    )
+
+    report = import_sessions(
+        jsonl_dir,
+        deduplicate=False,
+        include_text_turns=True,
+        rules_path=rules_yaml,
+    )
+    assert report.sessions_imported == 4
+    assert len(report.checkpoints) == 8
+
+    # RCA with include_tool_output_errors=False still detects ONLY s1 and s2 via YAML rules
+    rca_rep = analyze_session_trajectories(
+        report.checkpoints, include_tool_output_errors=False
+    )
+    assert rca_rep.failing_sessions == 2
+    assert set(rca_rep.root_failure_checkpoint_ids) == {
+        "s1_exec_fail_t1",
+        "s2_sandbox_fail_t1",
+    }
+    diag_by_cp = {
+        node.diagnosis.checkpoint_id: node.diagnosis
+        for dag in rca_rep.sessions
+        for node in dag.nodes
+    }
+    assert diag_by_cp["s1_exec_fail_t1"].failure_modes == [
+        FailureMode.TOOL_EXECUTION_ERROR
+    ]
+    assert diag_by_cp["s1_exec_fail_t1"].tool_execution_errors == [
+        "run_exec: Execution failed. Permission denied"
+    ]
+    assert diag_by_cp["s2_sandbox_fail_t1"].failure_modes == [
+        FailureMode.TOOL_EXECUTION_ERROR
+    ]
+    assert diag_by_cp["s2_sandbox_fail_t1"].tool_execution_errors == [
+        "sandbox_cli: **Exit Code:** 2"
+    ]
+
+    # Downstream distill_candidates(..., mock=True) with default DistillConfig surfaces both roots
+    distill_res = distill_candidates(campaign, repo, report.checkpoints, mock=True)
+    assert distill_res.rca_report is not None
+    assert set(distill_res.rca_report.root_failure_checkpoint_ids) == {
+        "s1_exec_fail_t1",
+        "s2_sandbox_fail_t1",
+    }
+    assert len(distill_res.failure_clusters) == 2
+    assert len(distill_res.accepted_factors) == 2
+    assert distill_res.rejected_proposals == []
