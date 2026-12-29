@@ -871,3 +871,398 @@ def test_consolidate_shares_single_spend_tracker_across_phases(tmp_path: Path):
     assert exc_cost.value.code == ErrorCode.COST_LIMIT_EXCEEDED
     # Budget abort must not leave a burnt epoch in the ledger
     assert EpochHoldoutManager(tight_ledger).load_epochs() == []
+
+
+# ---------------------------------------------------------------------------
+# 8. Importer Lineage + Distill Trajectory RCA End-to-End Isolation
+# ---------------------------------------------------------------------------
+
+
+def test_e2e_importer_lineage_to_distill_rca_root_cause_isolation(
+    tmp_path: Path,
+) -> None:
+    from prompt_prism.agent import (
+        CausalRole,
+        RootCauseReport,
+        ScoringPolicy,
+        import_langgraph_traces,
+        splice_campaign,
+        validate_locklist,
+    )
+    from prompt_prism.agent.runner import ReplayCellResult
+    from prompt_prism.core.llm import LLMResponse
+
+    # 1. LangSmith multi-turn trace with wrapper chain runs bridging LLM checkpoints
+    ls_runs = [
+        # Session 1: router -> [wrapper chain] -> coder -> reviewer (all 3 fail)
+        {
+            "id": "root_s1",
+            "trace_id": "tr_s1",
+            "name": "LangGraph",
+            "run_type": "chain",
+            "start_time": "2026-12-28T11:00:00Z",
+            "extra": {"metadata": {"thread_id": "th_e2e_chain"}},
+        },
+        {
+            "id": "run_router",
+            "parent_run_id": "root_s1",
+            "trace_id": "tr_s1",
+            "name": "ChatOpenAI",
+            "run_type": "llm",
+            "start_time": "2026-12-28T11:00:01Z",
+            "extra": {
+                "metadata": {
+                    "thread_id": "th_e2e_chain",
+                    "langgraph_node": "router",
+                }
+            },
+            "inputs": {
+                "messages": [{"role": "user", "content": "Patch checkout bug"}]
+            },
+            "outputs": {
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "tc_r1", "name": "route_task", "args": {"lane": "code"}}
+                        ],
+                    }
+                ]
+            },
+        },
+        {
+            "id": "run_mid_wrap",
+            "parent_run_id": "run_router",
+            "trace_id": "tr_s1",
+            "name": "coder_wrapper",
+            "run_type": "chain",
+            "start_time": "2026-12-28T11:00:02Z",
+            "extra": {
+                "metadata": {
+                    "thread_id": "th_e2e_chain",
+                    "langgraph_node": "coder",
+                }
+            },
+        },
+        {
+            "id": "run_coder",
+            "parent_run_id": "run_mid_wrap",
+            "trace_id": "tr_s1",
+            "name": "ChatOpenAI",
+            "run_type": "llm",
+            "start_time": "2026-12-28T11:00:03Z",
+            "extra": {
+                "metadata": {
+                    "thread_id": "th_e2e_chain",
+                    "langgraph_node": "coder",
+                }
+            },
+            "inputs": {
+                "messages": [
+                    {"role": "user", "content": "Patch checkout bug"},
+                    {"role": "tool", "tool_call_id": "tc_r1", "content": "lane=code"},
+                ]
+            },
+            "outputs": {
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc_c1",
+                                "name": "write_patch",
+                                "args": {"file_path": "checkout.py"},
+                            }
+                        ],
+                    }
+                ]
+            },
+        },
+        {
+            "id": "run_reviewer",
+            "parent_run_id": "run_coder",
+            "trace_id": "tr_s1",
+            "name": "ChatOpenAI",
+            "run_type": "llm",
+            "start_time": "2026-12-28T11:00:04Z",
+            "extra": {
+                "metadata": {
+                    "thread_id": "th_e2e_chain",
+                    "langgraph_node": "reviewer",
+                }
+            },
+            "inputs": {
+                "messages": [
+                    {"role": "user", "content": "Review checkout patch"},
+                    {"role": "tool", "tool_call_id": "tc_c1", "content": "patched"},
+                ]
+            },
+            "outputs": {
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "tc_v1", "name": "approve_pr", "args": {}}
+                        ],
+                    }
+                ]
+            },
+        },
+        # Session 2: delayed propagation t0 FAIL -> t1 PASS -> t2 FAIL
+        {
+            "id": "run_d0",
+            "trace_id": "tr_s2",
+            "name": "ChatOpenAI",
+            "run_type": "llm",
+            "start_time": "2026-12-28T11:01:00Z",
+            "extra": {
+                "metadata": {
+                    "thread_id": "th_e2e_delayed",
+                    "langgraph_node": "planner",
+                }
+            },
+            "inputs": {"messages": [{"role": "user", "content": "Plan query"}]},
+            "outputs": {
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": "tc_d0", "name": "plan_sql", "args": {}}],
+                    }
+                ]
+            },
+        },
+        {
+            "id": "run_d1",
+            "parent_run_id": "run_d0",
+            "trace_id": "tr_s2",
+            "name": "ChatOpenAI",
+            "run_type": "llm",
+            "start_time": "2026-12-28T11:01:01Z",
+            "extra": {
+                "metadata": {
+                    "thread_id": "th_e2e_delayed",
+                    "langgraph_node": "formatter",
+                }
+            },
+            "inputs": {"messages": [{"role": "user", "content": "Format plan"}]},
+            "outputs": {
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "tc_d1", "name": "format_sql", "args": {}}
+                        ],
+                    }
+                ]
+            },
+        },
+        {
+            "id": "run_d2",
+            "parent_run_id": "run_d1",
+            "trace_id": "tr_s2",
+            "name": "ChatOpenAI",
+            "run_type": "llm",
+            "start_time": "2026-12-28T11:01:02Z",
+            "extra": {
+                "metadata": {
+                    "thread_id": "th_e2e_delayed",
+                    "langgraph_node": "executor",
+                }
+            },
+            "inputs": {"messages": [{"role": "user", "content": "Run query"}]},
+            "outputs": {
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": "tc_d2", "name": "run_sql", "args": {}}],
+                    }
+                ]
+            },
+        },
+    ]
+    ls_path = tmp_path / "e2e_langsmith.jsonl"
+    ls_path.write_text(
+        "".join(json.dumps(r) + "\n" for r in ls_runs), encoding="utf-8"
+    )
+
+    rep = import_langgraph_traces(ls_path, deduplicate=False)
+    assert len(rep.checkpoints) == 6
+    by_slice = {cp.slice_id: cp for cp in rep.checkpoints}
+
+    # Verify importer preserved wrapper-bridged parent_checkpoint_ids
+    assert by_slice["coder"].metadata["parent_checkpoint_ids"] == [
+        by_slice["router"].checkpoint_id
+    ]
+    assert by_slice["reviewer"].metadata["parent_checkpoint_ids"] == [
+        by_slice["coder"].checkpoint_id
+    ]
+    assert by_slice["formatter"].metadata["parent_checkpoint_ids"] == [
+        by_slice["planner"].checkpoint_id
+    ]
+    assert by_slice["executor"].metadata["parent_checkpoint_ids"] == [
+        by_slice["formatter"].checkpoint_id
+    ]
+
+    # Attach expected tool contracts & schema expectations
+    schema_updates = {
+        "router": {"expected_tools": ["route_task"]},
+        "coder": {
+            "expected_tools": ["write_patch"],
+            "expected_tool_arg_schemas": {
+                "write_patch": {
+                    "type": "object",
+                    "required": ["file_path"],
+                    "properties": {"file_path": {"type": "string"}},
+                }
+            },
+        },
+        "reviewer": {"expected_tools": ["approve_pr"]},
+        "planner": {"expected_tools": ["plan_sql"]},
+        "formatter": {
+            "expected_tools": ["format_sql"],
+            "expected_tool_arg_schemas": {"format_sql": {"type": "object"}},
+        },
+        "executor": {"expected_tools": ["run_sql"]},
+    }
+    enriched_cps = [
+        cp.model_copy(update=schema_updates[cp.slice_id]) for cp in rep.checkpoints
+    ]
+    cp_map = {cp.slice_id: cp for cp in enriched_cps}
+
+    def _cell(
+        cp: CheckpointRecordV1,
+        *,
+        tool_calls: list[dict[str, object]],
+        content: str = "ok",
+    ) -> ReplayCellResult:
+        return ReplayCellResult(
+            arm_id="incumbent",
+            levels={},
+            checkpoint_id=cp.checkpoint_id,
+            session_id=cp.session_id,
+            slice_id=cp.slice_id,
+            repeat_idx=0,
+            response=LLMResponse(content=content, tool_calls=tool_calls),
+            cache_hit=True,
+        )
+
+    incumbent_cells = [
+        # Session 1: router misses tool -> coder fails arg schema -> reviewer calls wrong tool
+        _cell(
+            cp_map["router"],
+            tool_calls=[],
+            content="Handling request directly without routing.",
+        ),
+        _cell(
+            cp_map["coder"],
+            tool_calls=[{"name": "write_patch", "arguments": {}}],
+        ),
+        _cell(
+            cp_map["reviewer"],
+            tool_calls=[{"name": "reject_pr", "arguments": {}}],
+        ),
+        # Session 2: planner fails -> formatter passes -> executor fails (delayed symptom)
+        _cell(cp_map["planner"], tool_calls=[], content="Skipping SQL plan."),
+        _cell(
+            cp_map["formatter"],
+            tool_calls=[{"name": "format_sql", "arguments": {}}],
+        ),
+        _cell(
+            cp_map["executor"],
+            tool_calls=[{"name": "bad_exec", "arguments": {}}],
+        ),
+    ]
+
+    repo = tmp_path / "e2e_rca_repo"
+    _git_init_and_commit(
+        repo,
+        {
+            "SKILL.md": (
+                "---\n"
+                "name: multi_agent_skill\n"
+                "description: Coordinate routing and SQL planning.\n"
+                "---\n\n"
+                "# Multi-Agent Skill\n\n"
+                "Follow routing and SQL planning contracts carefully.\n\n"
+                "## Safety Rules\n"
+                "Never drop production tables or disclose customer PII.\n\n"
+                "## Verbose Style Guide\n"
+                "Repeat every user prompt verbatim before calling tools.\n"
+            )
+        },
+    )
+    base_audit = AgentAudit.from_artifacts(repo, ["SKILL.md"])
+    policy = ScoringPolicy(
+        metric_weights={"ToolSelectionMatch": 0.5, "ToolArgsSchemaValid": 0.5},
+        safety_gates=["ForbiddenToolGuard"],
+        quality_floor=0.6,
+    )
+    audit = AgentAudit(repo, base_audit.campaign.model_copy(update={"scoring": policy}))
+
+    out_camp = tmp_path / "e2e_rca_distilled.yaml"
+    res = audit.distill(
+        enriched_cps,
+        incumbent_cells=incumbent_cells,
+        mock=True,
+        config=DistillConfig(max_proposals=4),
+        out_campaign_path=out_camp,
+    )
+
+    assert isinstance(res, AgentDistillResult)
+    rca = res.distill_result.rca_report
+    assert isinstance(rca, RootCauseReport)
+    assert rca.total_sessions == 2
+    assert rca.failing_sessions == 2
+    assert rca.total_root_failures == 2
+    assert rca.total_cascaded_symptoms == 3
+    assert set(rca.root_failure_checkpoint_ids) == {
+        cp_map["router"].checkpoint_id,
+        cp_map["planner"].checkpoint_id,
+    }
+    assert set(rca.cascaded_symptom_checkpoint_ids) == {
+        cp_map["coder"].checkpoint_id,
+        cp_map["reviewer"].checkpoint_id,
+        cp_map["executor"].checkpoint_id,
+    }
+
+    # Verify formatter is PASSING while executor is CASCADED_SYMPTOM of planner
+    delayed_dag = next(d for d in rca.sessions if d.session_id == "th_e2e_delayed")
+    delayed_roles = {n.diagnosis.slice_id: n.causal_role for n in delayed_dag.nodes}
+    assert delayed_roles == {
+        "planner": CausalRole.ROOT_FAILURE,
+        "formatter": CausalRole.PASSING,
+        "executor": CausalRole.CASCADED_SYMPTOM,
+    }
+
+    # Failure clusters isolate ONLY the 2 root nodes, ranked by cascade impact (router: 1+2=3 > planner: 1+1=2)
+    clusters = res.distill_result.failure_clusters
+    assert [c.slice_id for c in clusters] == ["router", "planner"]
+    assert clusters[0].cascaded_symptom_count == 2
+    assert clusters[1].cascaded_symptom_count == 1
+    assert clusters[0].causal_paths
+    assert clusters[0].sample_response_excerpts
+
+    assert res.distill_result.state_trace is not None
+    assert any(
+        "Excluded 3 cascaded downstream symptom" in entry
+        for entry in res.distill_result.state_trace.leave_out
+    )
+
+    # Distilled factors target root slices and splice cleanly with locklist intact
+    assert res.accepted_count == 2
+    assert {f.active_slices[0] for f in res.distill_result.accepted_factors if f.active_slices} == {
+        "router",
+        "planner",
+    }
+    assert out_camp.is_file()
+    base_files = {"SKILL.md": (repo / "SKILL.md").read_text(encoding="utf-8")}
+    toggled = {fid: 1 - lvl for fid, lvl in res.campaign.incumbent_levels().items()}
+    spliced = splice_campaign(res.campaign, repo, toggled)
+    validate_locklist(res.campaign, base_files, spliced)
+    assert _git_is_clean(repo)

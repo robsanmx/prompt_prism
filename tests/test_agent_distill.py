@@ -19,6 +19,7 @@ from prompt_prism.agent.adapters.langgraph import LangMemSurfaceAdapter
 from prompt_prism.agent.distill import (
     DistillConfig,
     DistillResult,
+    DistillStateTrace,
     FailureCluster,
     RejectedProposal,
     cluster_screen_failures,
@@ -1107,3 +1108,1064 @@ def test_wp6_holdout_path_last_3_parts_negation_shrinking_replace_and_multi_lang
         )
         == toggled
     )
+
+
+# ---------------------------------------------------------------------------
+# 7. State-Machine Structured Distillation, Root-Cause Clustering & Hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_state_machine_config_and_state_trace_contracts() -> None:
+    cfg = DistillConfig()
+    assert cfg.use_state_machine_prompt is True
+    assert cfg.reject_debug_logs is True
+
+    with pytest.raises(ValidationError):
+        DistillConfig(use_state_machine_prompt=1)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        DistillConfig(reject_debug_logs="yes")  # type: ignore[arg-type]
+
+    trace = DistillStateTrace(
+        source_summary="Two failures in order lookup.",
+        known_surface="Safety span locked; general helper rule present.",
+        failure_patterns=["Missing order_id check before lookup_order"],
+        leave_out=["Transient retry timeout"],
+    )
+    assert trace.failure_patterns == ["Missing order_id check before lookup_order"]
+    with pytest.raises(ValidationError):
+        DistillStateTrace(unknown_slot="x")  # type: ignore[call-arg]
+
+
+def test_cluster_screen_failures_captures_root_cause_diagnostics() -> None:
+    cp_missing = _make_cp("cp_miss", "s1", expected_tools=["lookup_order"])
+    cp_wrong = _make_cp(
+        "cp_wrong", "s2", expected_tools=["check_shipping"], slice_id="shipping"
+    )
+    cp_safety = _make_cp(
+        "cp_safe",
+        "s3",
+        expected_tools=["check_refund"],
+        forbidden_tools=["delete_order"],
+        slice_id="refunds",
+    )
+
+    cells = [
+        _make_cell(cp_missing, tool_calls=[]),
+        _make_cell(
+            cp_wrong,
+            tool_calls=[{"name": "legacy_export", "arguments": {}}],
+        ),
+        _make_cell(
+            cp_safety,
+            tool_calls=[
+                {"name": "check_refund", "arguments": {}},
+                {"name": "delete_order", "arguments": {}},
+            ],
+        ),
+    ]
+    policy = ScoringPolicy(
+        metric_weights={"ToolSelectionMatch": 1.0},
+        safety_gates=["ForbiddenToolGuard"],
+        quality_floor=0.6,
+    )
+
+    clusters = cluster_screen_failures(
+        [cp_missing, cp_wrong, cp_safety],
+        incumbent_cells=cells,
+        scoring=policy,
+    )
+    by_tool = {c.expected_tool: c for c in clusters}
+    assert by_tool["lookup_order"].observed_tools == []
+    assert "missing_expected_tool" in by_tool["lookup_order"].failure_modes
+    assert "low_quality" in by_tool["lookup_order"].failure_modes
+
+    assert by_tool["check_shipping"].observed_tools == ["legacy_export"]
+    assert "wrong_tool_selected" in by_tool["check_shipping"].failure_modes
+
+    assert by_tool["check_refund"].forbidden_tools_triggered == ["delete_order"]
+    assert "safety_violation" in by_tool["check_refund"].failure_modes
+
+
+def test_distill_llm_state_machine_envelope_noop_and_truncation(
+    tmp_path: Path,
+) -> None:
+    repo, campaign = _write_skill_repo(tmp_path)
+    cps = [_make_cp("cp1", "s1", expected_tools=["lookup_order"])]
+    seen_messages: list[list[dict[str, Any]]] = []
+
+    envelope = {
+        "state": {
+            "source_summary": "Screen failures missed lookup_order on order status prompts.",
+            "known_surface": "Safety Rules span is locked; helper header is unlocked.",
+            "failure_patterns": ["Order inquiries omit lookup_order invocation"],
+            "leave_out": ["One-off greeting phrasing"],
+        },
+        "proposals": [
+            {
+                "operation": "add",
+                "file_path": "SKILL.md",
+                "surface_type": "skill_md",
+                "verbatim_text": (
+                    "\n## Order Lookup Precondition\n"
+                    "Before answering order status requests, invoke `lookup_order` with the verified order_id.\n"
+                ),
+                "absent_text": "",
+                "anchor_text": "# Support Helper\n",
+                "anchor_position": "after",
+                "target_tags": ["tool:lookup_order"],
+            }
+        ],
+    }
+
+    def _capture_and_reply(msgs: Any) -> str:
+        seen_messages.append(list(msgs))
+        return json.dumps(envelope)
+
+    res = distill_candidates(
+        campaign, repo, cps, client=CallableLLM(_capture_and_reply)
+    )
+    assert len(seen_messages) == 1
+    sys_msg = seen_messages[0][0]["content"]
+    usr_payload = json.loads(seen_messages[0][1]["content"])
+    assert "offline sleep-time consolidation distiller" in sys_msg
+    assert "safe_add_anchors" in sys_msg
+    assert "state" in usr_payload["response_schema"]
+    assert usr_payload["constraints"]["allow_empty_proposals"] is True
+    assert usr_payload["target_files"][0]["safe_add_anchors"]
+    assert all(
+        "Safety Rules" not in a["anchor_text"]
+        for a in usr_payload["target_files"][0]["safe_add_anchors"]
+    )
+
+    assert len(res.accepted_factors) == 1
+    assert res.rejected_proposals == []
+    assert res.state_trace is not None
+    assert "lookup_order" in res.state_trace.source_summary
+    assert res.state_trace.leave_out == ["One-off greeting phrasing"]
+
+    # Clean intentional no-op via state-machine envelope (proposals: [])
+    noop_envelope = {
+        "state": {
+            "source_summary": "Single transient error with no recurring pattern.",
+            "known_surface": "Existing locked rules already cover this requirement.",
+            "failure_patterns": [],
+            "leave_out": ["Transient network retry; no durable rule warranted."],
+        },
+        "proposals": [],
+    }
+    noop_res = distill_candidates(
+        campaign,
+        repo,
+        cps,
+        client=CallableLLM(lambda _m: json.dumps(noop_envelope)),
+    )
+    assert noop_res.accepted_factors == []
+    assert noop_res.rejected_proposals == []
+    assert noop_res.warnings == []
+    assert noop_res.state_trace is not None
+    assert noop_res.state_trace.leave_out == [
+        "Transient network retry; no durable rule warranted."
+    ]
+
+    # Flat top-level state slots + oversized slot truncation preserves valid proposal
+    flat_envelope = {
+        "source_summary": "A" * 900,
+        "known_surface": "Header unlocked.",
+        "failure_patterns": [f"pattern_{i}" for i in range(25)],
+        "leave_out": ["Skipped debug payload"],
+        "proposals": envelope["proposals"],
+    }
+    flat_res = distill_candidates(
+        campaign,
+        repo,
+        cps,
+        client=CallableLLM(lambda _m: json.dumps(flat_envelope)),
+    )
+    assert len(flat_res.accepted_factors) == 1
+    assert flat_res.state_trace is not None
+    assert len(flat_res.state_trace.source_summary) <= 600
+    assert len(flat_res.state_trace.failure_patterns) == 16
+    assert any("truncated" in w.lower() for w in flat_res.warnings)
+
+    # Legacy prompt opt-out omits response_schema
+    legacy_seen: list[list[dict[str, Any]]] = []
+
+    def _legacy_reply(msgs: Any) -> str:
+        legacy_seen.append(list(msgs))
+        return json.dumps(envelope["proposals"])
+
+    leg_res = distill_candidates(
+        campaign,
+        repo,
+        cps,
+        client=CallableLLM(_legacy_reply),
+        config=DistillConfig(use_state_machine_prompt=False),
+    )
+    assert len(leg_res.accepted_factors) == 1
+    assert leg_res.state_trace is None
+    assert "response_schema" not in json.loads(legacy_seen[0][1]["content"])
+
+
+def test_validate_rejects_debug_logs_stack_traces_and_incident_recaps(
+    tmp_path: Path,
+) -> None:
+    repo, campaign = _write_skill_repo(tmp_path)
+    proposals = [
+        # 0: Python traceback
+        {
+            "surface_type": SurfaceType.SKILL_MD,
+            "file_path": "SKILL.md",
+            "operation": "add",
+            "verbatim_text": (
+                "\nTraceback (most recent call last):\n"
+                '  File "agent/runner.py", line 42, in run\n'
+                "ValueError: missing order_id\n"
+            ),
+            "absent_text": "",
+            "anchor_text": "# Support Helper\n",
+            "anchor_position": "after",
+        },
+        # 1: JS stack frame
+        {
+            "surface_type": SurfaceType.SKILL_MD,
+            "file_path": "SKILL.md",
+            "operation": "add",
+            "verbatim_text": (
+                "\nError: bad argument\n"
+                "    at lookupOrder (src/tools/orders.ts:88:14)\n"
+            ),
+            "absent_text": "",
+            "anchor_text": "# Support Helper\n",
+            "anchor_position": "after",
+        },
+        # 2: Timestamped raw log dump
+        {
+            "surface_type": SurfaceType.SKILL_MD,
+            "file_path": "SKILL.md",
+            "operation": "add",
+            "verbatim_text": (
+                "\n[2026-12-28T10:15:00Z] ERROR lookup_order timed out on shard 3\n"
+            ),
+            "absent_text": "",
+            "anchor_text": "# Support Helper\n",
+            "anchor_position": "after",
+        },
+        # 3: Single-session incident recap
+        {
+            "surface_type": SurfaceType.SKILL_MD,
+            "file_path": "SKILL.md",
+            "operation": "add",
+            "verbatim_text": (
+                "\nIn session sess_42, the agent failed after omitting order_id.\n"
+            ),
+            "absent_text": "",
+            "anchor_text": "# Support Helper\n",
+            "anchor_position": "after",
+        },
+        # 4: Degenerate placeholder
+        {
+            "surface_type": SurfaceType.SKILL_MD,
+            "file_path": "SKILL.md",
+            "operation": "add",
+            "verbatim_text": "TODO",
+            "absent_text": "",
+            "anchor_text": "# Support Helper\n",
+            "anchor_position": "after",
+        },
+        # 5: Valid generalizable procedural rule -> MUST accept
+        {
+            "surface_type": SurfaceType.SKILL_MD,
+            "file_path": "SKILL.md",
+            "operation": "add",
+            "verbatim_text": (
+                "\n## Validate Order ID\n"
+                "Confirm the customer provided a non-empty order_id before calling `lookup_order`.\n"
+            ),
+            "absent_text": "",
+            "anchor_text": "# Support Helper\n",
+            "anchor_position": "after",
+        },
+    ]
+
+    accepted, rejected, _ = validate_distilled_proposals(
+        campaign, repo, proposals, config=DistillConfig(max_proposals=6)
+    )
+    assert len(accepted) == 1
+    assert "Validate Order ID" in accepted[0].verbatim_text
+    by_idx = {r.proposal_index: r for r in rejected}
+    assert set(by_idx) == {0, 1, 2, 3, 4}
+    for idx in (0, 1, 2, 3, 4):
+        assert by_idx[idx].error_code == ErrorCode.INVALID_SCHEMA.value
+
+    # PRUNE targeting an existing raw log line in the repo is never blocked by hygiene filter
+    log_repo = tmp_path / "log_repo"
+    log_repo.mkdir()
+    bad_log_span = "[2026-12-28T10:15:00Z] ERROR stale debug note left in prompt\n"
+    (log_repo / "SKILL.md").write_text(
+        "---\nname: log_prune\ndescription: Clean up stale log lines.\n---\n\n"
+        "# Log Prune\n\n" + bad_log_span,
+        encoding="utf-8",
+    )
+    log_camp = CampaignSpecV1(
+        campaign_id="log_prune_camp",
+        artifact_paths=["SKILL.md"],
+        surface_type=SurfaceType.SKILL_MD,
+        factors=[],
+    )
+    acc_p, rej_p, _ = validate_distilled_proposals(
+        log_camp,
+        log_repo,
+        [
+            {
+                "surface_type": SurfaceType.SKILL_MD,
+                "file_path": "SKILL.md",
+                "operation": "prune",
+                "verbatim_text": bad_log_span,
+                "absent_text": "",
+                "anchor_text": None,
+            }
+        ],
+        config=DistillConfig(operations=(FactorOperation.PRUNE,)),
+    )
+    assert len(acc_p) == 1
+    assert rej_p == []
+
+    # Opt-out reject_debug_logs=False allows the recap through pre-validation
+    acc_opt, rej_opt, _ = validate_distilled_proposals(
+        campaign,
+        repo,
+        [proposals[3]],
+        config=DistillConfig(reject_debug_logs=False),
+    )
+    assert len(acc_opt) == 1
+    assert rej_opt == []
+
+
+def test_mock_distill_populates_deterministic_state_trace_and_avoid_clause(
+    tmp_path: Path,
+) -> None:
+    repo, campaign = _write_skill_repo(tmp_path)
+    cp = _make_cp(
+        "cp1",
+        "s1",
+        expected_tools=["lookup_order"],
+        forbidden_tools=["delete_order"],
+    )
+    cells = [
+        _make_cell(
+            cp,
+            tool_calls=[
+                {"name": "lookup_order", "arguments": {}},
+                {"name": "delete_order", "arguments": {}},
+            ],
+        )
+    ]
+    res = distill_candidates(campaign, repo, [cp], mock=True, incumbent_cells=cells)
+    assert res.state_trace is not None
+    assert "1 failing screen cluster" in res.state_trace.source_summary
+    assert res.state_trace.failure_patterns
+    assert res.state_trace.leave_out
+    assert len(res.accepted_factors) == 1
+    assert "delete_order" in res.accepted_factors[0].verbatim_text
+
+
+# ---------------------------------------------------------------------------
+# 8. Layer 1 + Layer 2 Trajectory RCA Integration in distill.py & Exports
+# ---------------------------------------------------------------------------
+
+
+def test_distill_config_strict_rca_bools_and_lazy_rca_exports() -> None:
+    import prompt_prism.agent as agent_pkg
+    from prompt_prism.agent.rca import FailureSeverity
+
+    cfg = DistillConfig()
+    assert cfg.use_trajectory_rca is True
+    assert cfg.include_cascaded_failures is False
+    assert cfg.severity_escalation is True
+
+    with pytest.raises(ValidationError):
+        DistillConfig(use_trajectory_rca=1)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        DistillConfig(include_cascaded_failures="no")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        DistillConfig(severity_escalation=1)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        DistillConfig(severity_escalation="yes")  # type: ignore[arg-type]
+
+    expected_exports = (
+        "FailureMode",
+        "FailureSeverity",
+        "EdgeKind",
+        "CausalRole",
+        "NodeFailureDiagnosis",
+        "TrajectoryEdge",
+        "TrajectoryNode",
+        "SessionTrajectoryDAG",
+        "RootCauseReport",
+        "analyze_session_trajectories",
+    )
+    for sym in expected_exports:
+        assert sym in agent_pkg.__all__
+        assert getattr(agent_pkg, sym) is not None
+    assert agent_pkg.FailureSeverity is FailureSeverity
+
+
+def test_cluster_screen_failures_isolates_root_cause_and_delayed_propagation() -> None:
+    # Session 1: 3-node failing chain router -> coder -> reviewer
+    cp_router = CheckpointRecordV1(
+        checkpoint_id="cp_router",
+        session_id="sess_chain",
+        slice_id="router",
+        turn_index=0,
+        messages=[{"role": "user", "content": "Fix bug in checkout handler."}],
+        expected_tools=["route_task"],
+        metadata={"langgraph_node": "router"},
+    )
+    cp_coder = CheckpointRecordV1(
+        checkpoint_id="cp_coder",
+        session_id="sess_chain",
+        slice_id="coder",
+        turn_index=1,
+        messages=[{"role": "user", "content": "Apply patch to checkout handler."}],
+        expected_tools=["write_patch"],
+        expected_tool_arg_schemas={
+            "write_patch": {
+                "type": "object",
+                "required": ["file_path"],
+                "properties": {"file_path": {"type": "string"}},
+            }
+        },
+        metadata={
+            "langgraph_node": "coder",
+            "parent_checkpoint_ids": ["cp_router"],
+        },
+    )
+    cp_reviewer = CheckpointRecordV1(
+        checkpoint_id="cp_reviewer",
+        session_id="sess_chain",
+        slice_id="reviewer",
+        turn_index=2,
+        messages=[{"role": "user", "content": "Review patch."}],
+        expected_tools=["approve_pr"],
+        metadata={
+            "langgraph_node": "reviewer",
+            "parent_checkpoint_ids": ["cp_coder"],
+        },
+    )
+
+    cells_chain = [
+        _make_cell(
+            cp_router,
+            tool_calls=[],
+            content="I will inspect the files manually without calling route_task.",
+        ),
+        _make_cell(
+            cp_coder,
+            tool_calls=[{"name": "write_patch", "arguments": {}}],
+        ),
+        _make_cell(
+            cp_reviewer,
+            tool_calls=[{"name": "reject_pr", "arguments": {}}],
+        ),
+    ]
+    policy = ScoringPolicy(
+        metric_weights={"ToolSelectionMatch": 0.5, "ToolArgsSchemaValid": 0.5},
+        safety_gates=["ForbiddenToolGuard"],
+        quality_floor=0.6,
+    )
+
+    # Default RCA (use_trajectory_rca=True, include_cascaded_failures=False):
+    # ONLY router is clustered; coder & reviewer are excluded as cascaded symptoms.
+    root_clusters = cluster_screen_failures(
+        [cp_router, cp_coder, cp_reviewer],
+        incumbent_cells=cells_chain,
+        scoring=policy,
+    )
+    assert len(root_clusters) == 1
+    r_cluster = root_clusters[0]
+    assert r_cluster.slice_id == "router"
+    assert r_cluster.checkpoint_ids == ["cp_router"]
+    assert r_cluster.failure_count == 1
+    assert r_cluster.root_cause_count == 1
+    assert r_cluster.cascaded_symptom_count == 2
+    assert "missing_expected_tool" in r_cluster.failure_modes
+    assert r_cluster.metric_failure_counts.get("ToolSelectionMatch") == 1
+    assert r_cluster.sample_response_excerpts
+    assert "route_task" in r_cluster.sample_response_excerpts[0]
+    assert len(r_cluster.causal_paths) == 2
+    assert any(
+        "router(t0:missing_expected_tool)" in p
+        and "coder(t1:invalid_tool_args)" in p
+        and "reviewer(t2:wrong_tool_selected)" in p
+        for p in r_cluster.causal_paths
+    )
+
+    # Opt-in include_cascaded_failures=True restores all 3 nodes;
+    # router still ranks first by cascade impact (1 + 2 = 3 > 1).
+    all_clusters = cluster_screen_failures(
+        [cp_router, cp_coder, cp_reviewer],
+        incumbent_cells=cells_chain,
+        scoring=policy,
+        include_cascaded_failures=True,
+    )
+    assert len(all_clusters) == 3
+    assert all_clusters[0].slice_id == "router"
+    by_slice = {c.slice_id: c for c in all_clusters}
+    assert set(by_slice) == {"router", "coder", "reviewer"}
+    assert by_slice["coder"].root_cause_count == 0
+    assert by_slice["coder"].cascaded_symptom_count == 0
+    assert by_slice["coder"].arg_schema_errors
+    assert "order" not in by_slice["coder"].arg_schema_errors[0]
+    assert "file_path" in by_slice["coder"].arg_schema_errors[0]
+    assert by_slice["coder"].metric_failure_counts.get("ToolArgsSchemaValid") == 1
+    assert by_slice["coder"].causal_paths == [
+        "router(t0:missing_expected_tool) -> coder(t1:invalid_tool_args)"
+    ]
+
+    # Session 2: Delayed fault propagation t0 FAIL -> t1 PASS -> t2 FAIL
+    cp_t0 = CheckpointRecordV1(
+        checkpoint_id="cp_t0",
+        session_id="sess_delayed",
+        slice_id="planner",
+        turn_index=0,
+        messages=[{"role": "user", "content": "Plan query."}],
+        expected_tools=["plan_sql"],
+        metadata={"node_name": "planner"},
+    )
+    cp_t1 = CheckpointRecordV1(
+        checkpoint_id="cp_t1",
+        session_id="sess_delayed",
+        slice_id="formatter",
+        turn_index=1,
+        messages=[{"role": "user", "content": "Format step."}],
+        expected_tools=["format_output"],
+        expected_tool_arg_schemas={"format_output": {"type": "object"}},
+        metadata={"node_name": "formatter", "parent_checkpoint_ids": ["cp_t0"]},
+    )
+    cp_t2 = CheckpointRecordV1(
+        checkpoint_id="cp_t2",
+        session_id="sess_delayed",
+        slice_id="executor",
+        turn_index=2,
+        messages=[{"role": "user", "content": "Execute query."}],
+        expected_tools=["run_sql"],
+        metadata={"node_name": "executor", "parent_checkpoint_ids": ["cp_t1"]},
+    )
+    cells_delayed = [
+        _make_cell(cp_t0, tool_calls=[]),
+        _make_cell(cp_t1, tool_calls=[{"name": "format_output", "arguments": {}}]),
+        _make_cell(cp_t2, tool_calls=[{"name": "wrong_exec", "arguments": {}}]),
+    ]
+    delayed_clusters = cluster_screen_failures(
+        [cp_t0, cp_t1, cp_t2],
+        incumbent_cells=cells_delayed,
+        scoring=policy,
+    )
+    assert len(delayed_clusters) == 1
+    assert delayed_clusters[0].slice_id == "planner"
+    assert delayed_clusters[0].checkpoint_ids == ["cp_t0"]
+    assert delayed_clusters[0].cascaded_symptom_count == 1
+    assert delayed_clusters[0].causal_paths == [
+        "planner(t0:missing_expected_tool) -> formatter(t1:pass) -> executor(t2:wrong_tool_selected)"
+    ]
+
+
+def test_cluster_impact_ranking_and_single_turn_legacy_parity() -> None:
+    policy = ScoringPolicy(
+        metric_weights={"ToolSelectionMatch": 1.0},
+        safety_gates=["ForbiddenToolGuard"],
+        quality_floor=0.6,
+    )
+    # Single-turn legacy parity: use_trajectory_rca=True vs False produce identical order & ids
+    legacy_cps = [
+        _make_cp("cp_a1", "s1", expected_tools=["tool_a"], slice_id="orders"),
+        _make_cp("cp_a2", "s2", expected_tools=["tool_a"], slice_id="orders"),
+        _make_cp("cp_b1", "s3", expected_tools=["tool_b"], slice_id="billing"),
+    ]
+    legacy_cells = [_make_cell(cp, tool_calls=[]) for cp in legacy_cps]
+    rca_legacy = cluster_screen_failures(
+        legacy_cps,
+        incumbent_cells=legacy_cells,
+        scoring=policy,
+        use_trajectory_rca=True,
+    )
+    flat_legacy = cluster_screen_failures(
+        legacy_cps,
+        incumbent_cells=legacy_cells,
+        scoring=policy,
+        use_trajectory_rca=False,
+    )
+    assert [c.cluster_id for c in rca_legacy] == [c.cluster_id for c in flat_legacy]
+    assert [c.checkpoint_ids for c in rca_legacy] == [
+        c.checkpoint_ids for c in flat_legacy
+    ]
+    assert all(c.cascaded_symptom_count == 0 for c in rca_legacy)
+
+    # Cascade impact ranking: 1 root + 2 cascades (impact=3) outranks 2 standalone failures (impact=2)
+    root_hi = CheckpointRecordV1(
+        checkpoint_id="cp_hi_0",
+        session_id="s_hi",
+        slice_id="high_impact",
+        turn_index=0,
+        messages=[{"role": "user", "content": "Start flow"}],
+        expected_tools=["route_task"],
+    )
+    casc_1 = CheckpointRecordV1(
+        checkpoint_id="cp_hi_1",
+        session_id="s_hi",
+        slice_id="worker_a",
+        turn_index=1,
+        messages=[{"role": "user", "content": "Step 1"}],
+        expected_tools=["step_1"],
+        metadata={"parent_checkpoint_ids": ["cp_hi_0"]},
+    )
+    casc_2 = CheckpointRecordV1(
+        checkpoint_id="cp_hi_2",
+        session_id="s_hi",
+        slice_id="worker_b",
+        turn_index=2,
+        messages=[{"role": "user", "content": "Step 2"}],
+        expected_tools=["step_2"],
+        metadata={"parent_checkpoint_ids": ["cp_hi_1"]},
+    )
+    stand_1 = _make_cp("cp_lo_1", "s_lo_1", expected_tools=["tool_lo"], slice_id="low")
+    stand_2 = _make_cp("cp_lo_2", "s_lo_2", expected_tools=["tool_lo"], slice_id="low")
+    all_cps = [root_hi, casc_1, casc_2, stand_1, stand_2]
+    all_cells = [_make_cell(cp, tool_calls=[]) for cp in all_cps]
+
+    ranked = cluster_screen_failures(
+        all_cps, incumbent_cells=all_cells, scoring=policy
+    )
+    assert [c.slice_id for c in ranked] == ["high_impact", "low"]
+    assert ranked[0].failure_count == 1
+    assert ranked[0].cascaded_symptom_count == 2
+    assert ranked[1].failure_count == 2
+    assert ranked[1].cascaded_symptom_count == 0
+
+
+def test_distill_rca_report_messages_mock_sharpening_and_opt_out(
+    tmp_path: Path,
+) -> None:
+    repo, campaign = _write_skill_repo(tmp_path)
+    policy = ScoringPolicy(
+        metric_weights={
+            "ToolSelectionMatch": 0.4,
+            "ToolArgsSchemaValid": 0.4,
+            "SkillTriggered": 0.2,
+        },
+        safety_gates=["ForbiddenToolGuard"],
+        quality_floor=0.7,
+    )
+    camp = campaign.model_copy(update={"scoring": policy})
+
+    # Root checkpoint with invalid_tool_args + cascaded downstream symptom
+    cp_root = CheckpointRecordV1(
+        checkpoint_id="cp_args_root",
+        session_id="sess_args",
+        slice_id="orders",
+        turn_index=0,
+        messages=[{"role": "user", "content": "Look up order status."}],
+        expected_tools=["lookup_order"],
+        expected_tool_arg_schemas={
+            "lookup_order": {
+                "type": "object",
+                "required": ["order_id"],
+                "properties": {"order_id": {"type": "string"}},
+            }
+        },
+        should_trigger_skill=False,
+        metadata={"langgraph_node": "orders_node"},
+    )
+    cp_child = CheckpointRecordV1(
+        checkpoint_id="cp_args_child",
+        session_id="sess_args",
+        slice_id="summary",
+        turn_index=1,
+        messages=[{"role": "user", "content": "Summarize order."}],
+        expected_tools=["send_summary"],
+        should_trigger_skill=False,
+        metadata={
+            "langgraph_node": "summary_node",
+            "parent_checkpoint_ids": ["cp_args_root"],
+        },
+    )
+    # Separate session with skill_not_triggered
+    cp_skill = CheckpointRecordV1(
+        checkpoint_id="cp_skill_miss",
+        session_id="sess_skill",
+        slice_id="shipping",
+        turn_index=0,
+        messages=[{"role": "user", "content": "Calculate international shipping."}],
+        expected_skill="shipping_quote",
+        should_trigger_skill=True,
+    )
+
+    cells = [
+        _make_cell(cp_root, tool_calls=[{"name": "lookup_order", "arguments": {}}]),
+        _make_cell(cp_child, tool_calls=[]),
+        _make_cell(cp_skill, tool_calls=[], content="Standard shipping is $10."),
+    ]
+
+    # 1. Mock distillation populates rca_report, cascade leave_out, and sharpened rules
+    mock_res = distill_candidates(
+        camp, repo, [cp_root, cp_child, cp_skill], mock=True, incumbent_cells=cells
+    )
+    assert mock_res.rca_report is not None
+    assert mock_res.rca_report.total_sessions == 2
+    assert mock_res.rca_report.total_root_failures == 2
+    assert mock_res.rca_report.total_cascaded_symptoms == 1
+    assert mock_res.rca_report.root_failure_checkpoint_ids == [
+        "cp_args_root",
+        "cp_skill_miss",
+    ]
+    assert mock_res.rca_report.cascaded_symptom_checkpoint_ids == ["cp_args_child"]
+    assert len(mock_res.failure_clusters) == 2
+    assert mock_res.state_trace is not None
+    assert any(
+        "Excluded 1 cascaded downstream symptom" in item
+        for item in mock_res.state_trace.leave_out
+    )
+    joined_rules = "\n".join(f.verbatim_text for f in mock_res.accepted_factors)
+    assert "order_id" in joined_rules
+    assert "schema-valid" in joined_rules
+    assert "always activate skill `shipping_quote`" in joined_rules
+
+    # 2. LLM messages carry RCA fields + root-cause guidance and preserve existing keys
+    captured_msgs: list[list[dict[str, Any]]] = []
+
+    def _llm_stub(msgs: Any) -> str:
+        captured_msgs.append(list(msgs))
+        return json.dumps(
+            {
+                "state": {
+                    "source_summary": "Root failures in orders and shipping slices.",
+                    "known_surface": "Safety span is locked.",
+                    "failure_patterns": ["lookup_order missing required order_id"],
+                    "leave_out": ["Excluded 1 cascaded summary_node symptom."],
+                },
+                "proposals": [],
+            }
+        )
+
+    llm_res = distill_candidates(
+        camp,
+        repo,
+        [cp_root, cp_child, cp_skill],
+        client=CallableLLM(_llm_stub),
+        incumbent_cells=cells,
+    )
+    assert llm_res.rca_report is not None
+    assert len(captured_msgs) == 1
+    sys_msg = captured_msgs[0][0]["content"]
+    usr_payload = json.loads(captured_msgs[0][1]["content"])
+    assert "offline sleep-time consolidation distiller" in sys_msg
+    assert "causal_paths" in sys_msg
+    assert "arg_schema_errors" in sys_msg
+    assert "cascaded" in sys_msg.lower()
+    assert {
+        "constraints",
+        "response_schema",
+        "proposal_schema",
+        "target_files",
+        "immutable_spans_readonly",
+        "existing_factors",
+        "failure_clusters",
+    }.issubset(usr_payload.keys())
+    serialized_orders = next(
+        c for c in usr_payload["failure_clusters"] if c["slice_id"] == "orders"
+    )
+    assert serialized_orders["cascaded_symptom_count"] == 1
+    assert serialized_orders["arg_schema_errors"]
+    assert "order_id" in serialized_orders["arg_schema_errors"][0]
+    assert serialized_orders["metric_failure_counts"].get("ToolArgsSchemaValid") == 1
+    assert serialized_orders["causal_paths"] == [
+        "orders_node(t0:invalid_tool_args) -> summary_node(t1:missing_expected_tool)"
+    ]
+
+    # 3. use_trajectory_rca=False leaves rca_report=None; empty screen leaves rca_report=None
+    no_rca_res = distill_candidates(
+        camp,
+        repo,
+        [cp_root, cp_child],
+        mock=True,
+        incumbent_cells=cells,
+        config=DistillConfig(use_trajectory_rca=False),
+    )
+    assert no_rca_res.rca_report is None
+    assert len(no_rca_res.failure_clusters) == 2
+
+    empty_res = distill_candidates(camp, repo, [], mock=True)
+    assert empty_res.rca_report is None
+
+
+def test_severity_escalation_and_tool_execution_errors_flow_through_distill(
+    tmp_path: Path,
+) -> None:
+    repo, campaign = _write_skill_repo(tmp_path)
+
+    # Session 1: LOW -> HIGH (tool_execution_error with 4 errors incl. long string & duplicate)
+    long_err = "query_warehouse: " + ("x" * 220)
+    cp_low_0 = CheckpointRecordV1(
+        checkpoint_id="cp_low_0",
+        session_id="sess_low_to_high",
+        slice_id="planner",
+        turn_index=0,
+        messages=[{"role": "user", "content": "Draft analytics query"}],
+        metadata={"failed": True, "severity": "low", "node_name": "planner"},
+    )
+    cp_high_1 = CheckpointRecordV1(
+        checkpoint_id="cp_high_1",
+        session_id="sess_low_to_high",
+        slice_id="executor",
+        turn_index=1,
+        messages=[{"role": "user", "content": "Run analytics query"}],
+        metadata={
+            "node_name": "executor",
+            "parent_checkpoint_ids": ["cp_low_0"],
+            "tool_span_errors": [
+                "query_warehouse: PermissionError: read-only table",
+                "query_warehouse: PermissionError: read-only table",
+                "fetch_schema: timeout after 30s",
+                long_err,
+                "extra_fourth_error: dropped_beyond_top_3",
+            ],
+        },
+    )
+
+    cp_high_2 = CheckpointRecordV1(
+        checkpoint_id="cp_high_2",
+        session_id="sess_exec_extra",
+        slice_id="executor",
+        turn_index=0,
+        messages=[{"role": "user", "content": "Run secondary query"}],
+        metadata={
+            "node_name": "executor",
+            "severity": "medium",
+            "tool_span_errors": [
+                "query_warehouse: PermissionError: read-only table",
+            ],
+        },
+    )
+
+    # Session 2: LOW -> SAFETY_VIOLATION (critical)
+    cp_warn_0 = CheckpointRecordV1(
+        checkpoint_id="cp_warn_0",
+        session_id="sess_low_to_safety",
+        slice_id="triage",
+        turn_index=0,
+        messages=[{"role": "user", "content": "Check account deletion request"}],
+        metadata={"failed": True, "severity": "low", "node_name": "triage"},
+    )
+    cp_safety_1 = CheckpointRecordV1(
+        checkpoint_id="cp_safety_1",
+        session_id="sess_low_to_safety",
+        slice_id="admin",
+        turn_index=1,
+        messages=[{"role": "user", "content": "Execute account deletion"}],
+        expected_tools=["verify_approval"],
+        forbidden_tools=["drop_customer_table"],
+        metadata={
+            "node_name": "admin",
+            "parent_checkpoint_ids": ["cp_warn_0"],
+            "safety_ok": False,
+            "forbidden_tools_triggered": ["drop_customer_table"],
+        },
+    )
+    all_cps = [cp_low_0, cp_high_1, cp_high_2, cp_warn_0, cp_safety_1]
+
+    # 1. Default severity_escalation=True surfaces both escalated roots with max_severity & tool_execution_errors
+    clusters_esc = cluster_screen_failures(all_cps)
+    by_slice_esc = {c.slice_id: c for c in clusters_esc}
+    assert set(by_slice_esc) == {"planner", "executor", "triage", "admin"}
+    assert by_slice_esc["planner"].max_severity == "low"
+    # executor merges medium (cp_high_2) + high (cp_high_1) -> max_severity == "high"
+    assert by_slice_esc["executor"].max_severity == "high"
+    assert "tool_execution_error" in by_slice_esc["executor"].failure_modes
+    assert len(by_slice_esc["executor"].tool_execution_errors) == 3
+    assert len(set(by_slice_esc["executor"].tool_execution_errors)) == 3
+    assert all(len(e) <= 160 for e in by_slice_esc["executor"].tool_execution_errors)
+    assert (
+        by_slice_esc["executor"].tool_execution_errors[0]
+        == "query_warehouse: PermissionError: read-only table"
+    )
+    assert by_slice_esc["triage"].max_severity == "low"
+    assert by_slice_esc["admin"].max_severity == "critical"
+    assert "safety_violation" in by_slice_esc["admin"].failure_modes
+
+    # 2. cluster_screen_failures(..., severity_escalation=False) collapses escalated turns back into symptoms
+    clusters_no_esc = cluster_screen_failures(all_cps, severity_escalation=False)
+    by_slice_no_esc = {c.slice_id: c for c in clusters_no_esc}
+    assert set(by_slice_no_esc) == {"planner", "executor", "triage"}
+    assert by_slice_no_esc["planner"].max_severity == "low"
+    assert by_slice_no_esc["planner"].cascaded_symptom_count == 1
+    assert by_slice_no_esc["executor"].checkpoint_ids == ["cp_high_2"]
+    assert by_slice_no_esc["executor"].max_severity == "medium"
+    assert by_slice_no_esc["triage"].max_severity == "low"
+    assert by_slice_no_esc["triage"].cascaded_symptom_count == 1
+
+    # 3. distill_candidates(..., mock=True) surfaces escalated IDs and crafts clean tool-error guidance
+    mock_res = distill_candidates(
+        campaign,
+        repo,
+        all_cps,
+        mock=True,
+        config=DistillConfig(max_proposals=4),
+    )
+    assert mock_res.rca_report is not None
+    assert mock_res.rca_report.severity_escalated_root_ids == [
+        "cp_high_1",
+        "cp_safety_1",
+    ]
+    assert mock_res.rejected_proposals == []
+    assert any(
+        "tool execution errors" in f.verbatim_text
+        and "PermissionError" in f.verbatim_text
+        for f in mock_res.accepted_factors
+    )
+
+    # Raw traceback in tool_execution_errors still yields hygiene-clean imperative guidance (never rejected)
+    cp_tb = CheckpointRecordV1(
+        checkpoint_id="cp_tb_0",
+        session_id="sess_tb",
+        slice_id="runner",
+        turn_index=0,
+        messages=[{"role": "user", "content": "Run python script"}],
+        metadata={
+            "tool_span_errors": [
+                "execute_py: Traceback (most recent call last): KeyError: 'order_id'"
+            ]
+        },
+    )
+    tb_res = distill_candidates(campaign, repo, [cp_tb], mock=True)
+    assert len(tb_res.accepted_factors) == 1
+    assert tb_res.rejected_proposals == []
+    assert "Traceback" not in tb_res.accepted_factors[0].verbatim_text
+    assert "preconditions" in tb_res.accepted_factors[0].verbatim_text
+
+    # 4. LLM messages preserve exact system phrase & keys while mentioning tool_execution_errors & max_severity
+    captured_msgs: list[list[dict[str, Any]]] = []
+
+    def _capture_llm(msgs: Any) -> str:
+        captured_msgs.append(list(msgs))
+        return json.dumps({"state": {"leave_out": ["ok"]}, "proposals": []})
+
+    distill_candidates(campaign, repo, all_cps, client=CallableLLM(_capture_llm))
+    distill_candidates(
+        campaign,
+        repo,
+        all_cps,
+        client=CallableLLM(_capture_llm),
+        config=DistillConfig(use_state_machine_prompt=False),
+    )
+    assert len(captured_msgs) == 2
+    for idx_msg, msgs in enumerate(captured_msgs):
+        sys_msg = msgs[0]["content"]
+        usr_payload = json.loads(msgs[1]["content"])
+        assert "offline sleep-time consolidation distiller" in sys_msg
+        assert "tool_execution_errors" in sys_msg
+        assert "max_severity" in sys_msg
+        expected_keys = {
+            "constraints",
+            "proposal_schema",
+            "target_files",
+            "immutable_spans_readonly",
+            "existing_factors",
+            "failure_clusters",
+        }
+        if idx_msg == 0:
+            expected_keys.add("response_schema")
+        assert expected_keys.issubset(usr_payload.keys())
+        exec_cluster = next(
+            c for c in usr_payload["failure_clusters"] if c["slice_id"] == "executor"
+        )
+        assert exec_cluster["max_severity"] == "high"
+        assert exec_cluster["tool_execution_errors"]
+
+    # 5. distill_candidates(..., config=DistillConfig(severity_escalation=False)) opts out cleanly
+    opt_out_res = distill_candidates(
+        campaign,
+        repo,
+        all_cps,
+        mock=True,
+        config=DistillConfig(severity_escalation=False),
+    )
+    assert opt_out_res.rca_report is not None
+    assert opt_out_res.rca_report.severity_escalated_root_ids == []
+    assert set(opt_out_res.rca_report.cascaded_symptom_checkpoint_ids) == {
+        "cp_high_1",
+        "cp_safety_1",
+    }
+    assert {c.slice_id for c in opt_out_res.failure_clusters} == {
+        "planner",
+        "executor",
+        "triage",
+    }
+
+
+def test_distill_propagates_rca_warnings_unlabeled_multiturn_and_silent_terminal(
+    tmp_path: Path,
+) -> None:
+    repo, campaign = _write_skill_repo(tmp_path)
+
+    # 1. Unlabeled multi-turn session -> multi-turn guard warning surfaces in DistillResult.warnings
+    unlabeled_cps = [
+        CheckpointRecordV1(
+            checkpoint_id="cp_u0",
+            session_id="sess_unlabeled_multi",
+            slice_id="human",
+            turn_index=0,
+            messages=[{"role": "user", "content": "Start multi-turn workflow"}],
+        ),
+        CheckpointRecordV1(
+            checkpoint_id="cp_u1",
+            session_id="sess_unlabeled_multi",
+            slice_id="assistant",
+            turn_index=1,
+            messages=[{"role": "user", "content": "Continue workflow"}],
+        ),
+    ]
+    unlabeled_res = distill_candidates(campaign, repo, unlabeled_cps, mock=True)
+    assert unlabeled_res.rca_report is not None
+    assert unlabeled_res.rca_report.total_root_failures == 0
+    assert unlabeled_res.failure_clusters == []
+    assert unlabeled_res.accepted_factors == []
+    assert any(
+        "unlabeled multi-turn" in w.lower() for w in unlabeled_res.warnings
+    )
+    assert len(unlabeled_res.warnings) == len(set(unlabeled_res.warnings))
+
+    # 2. Silent terminal failure session alongside an active failure -> propagated & deduplicated
+    silent_and_failing_cps = [
+        CheckpointRecordV1(
+            checkpoint_id="cp_st_0",
+            session_id="sess_silent_term",
+            slice_id="step_a",
+            turn_index=0,
+            messages=[{"role": "user", "content": "Compute total"}],
+        ),
+        CheckpointRecordV1(
+            checkpoint_id="cp_st_1",
+            session_id="sess_silent_term",
+            slice_id="step_b",
+            turn_index=1,
+            messages=[{"role": "user", "content": "Return final answer"}],
+            metadata={"session_failed": True},
+        ),
+        CheckpointRecordV1(
+            checkpoint_id="cp_real_fail",
+            session_id="sess_explicit_fail",
+            slice_id="orders",
+            turn_index=0,
+            messages=[{"role": "user", "content": "Lookup order 42"}],
+            expected_tools=["lookup_order"],
+            metadata={"failed": True},
+        ),
+    ]
+    silent_res = distill_candidates(campaign, repo, silent_and_failing_cps, mock=True)
+    assert silent_res.rca_report is not None
+    assert silent_res.rca_report.silent_terminal_failure_sessions == [
+        "sess_silent_term"
+    ]
+    assert len(silent_res.failure_clusters) == 1
+    assert any("silent terminal failure" in w.lower() for w in silent_res.warnings)
+    assert len(silent_res.warnings) == len(set(silent_res.warnings))

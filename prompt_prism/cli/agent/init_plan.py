@@ -217,6 +217,7 @@ def _handle_schema(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         RoundSummaryV1,
         VerdictV1,
     )
+    from ...agent.rca import RootCauseReport
 
     model_map: Dict[str, Any] = {
         "campaign": CampaignSpecV1,
@@ -229,6 +230,7 @@ def _handle_schema(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         "epoch_plan": EpochPlan,
         "distill_config": DistillConfig,
         "distill_result": DistillResult,
+        "root_cause_report": RootCauseReport,
     }
     model_cls = model_map[args.model]
     raw_schema: Dict[str, Any] = model_cls.model_json_schema()
@@ -432,11 +434,13 @@ def register_init_plan_subcommands(
             "epoch_plan",
             "distill_config",
             "distill_result",
+            "root_cause_report",
         ),
         help=(
             "Agent contract model name to emit JSON Schema for "
             "(choices: campaign, checkpoint, round_summary, verdict, business_impact, "
-            "business_portfolio, epoch_record, epoch_plan, distill_config, distill_result)"
+            "business_portfolio, epoch_record, epoch_plan, distill_config, "
+            "distill_result, root_cause_report)"
         ),
     )
     p_schema.set_defaults(_handler=lambda a: _run_handler(_handle_schema, a))

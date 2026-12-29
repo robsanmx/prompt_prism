@@ -1158,6 +1158,14 @@ def test_cli_distill_and_consolidate_mock_e2e_and_exit_codes(
     d_payload = json.loads(out_d)
     assert d_payload["ok"] is True and d_payload["command"] == "distill"
     assert d_payload["accepted_count"] >= 1
+    assert isinstance(d_payload["root_failure_count"], int) and not isinstance(
+        d_payload["root_failure_count"], bool
+    )
+    assert isinstance(d_payload["cascaded_symptom_count"], int) and not isinstance(
+        d_payload["cascaded_symptom_count"], bool
+    )
+    assert d_payload["root_failure_count"] >= 1
+    assert d_payload["cascaded_symptom_count"] == 0
     assert distilled_camp.is_file()
 
     # 2. `agent distill --screen holdout.jsonl` blocked by holdout firewall -> ExitCode.SPLIT_OR_DATA_ERROR (3)
@@ -1355,13 +1363,53 @@ def test_wp6_cli_schema_confirm_patch_consolidate_flags_and_compact_json_bound(
     from prompt_prism.agent.mock import scaffold_demo_workspace
     from prompt_prism.cli.agent.consolidate import _compact_bounded_json
 
-    # 1. `prism agent schema` emits Draft 2020-12 JSON Schema for all 4 new consolidation models
-    for model_name in ("epoch_record", "epoch_plan", "distill_config", "distill_result"):
+    # 1. `prism agent schema` emits Draft 2020-12 JSON Schema for consolidation & RCA models
+    for model_name in (
+        "epoch_record",
+        "epoch_plan",
+        "distill_config",
+        "distill_result",
+        "root_cause_report",
+    ):
         rc_s, out_s, err_s = _run_cli(capsys, ["agent", "schema", model_name])
         assert rc_s == int(ExitCode.OK), err_s
         parsed = json.loads(out_s)
         assert parsed["$schema"] == "https://json-schema.org/draft/2020-12/schema"
         assert "properties" in parsed
+        if model_name == "distill_config":
+            assert "severity_escalation" in parsed["properties"]
+        elif model_name == "root_cause_report":
+            assert {
+                "schema_version",
+                "sessions",
+                "root_failure_checkpoint_ids",
+                "cascaded_symptom_checkpoint_ids",
+                "severity_escalated_root_ids",
+                "silent_terminal_failure_sessions",
+                "total_root_failures",
+                "total_cascaded_symptoms",
+            }.issubset(parsed["properties"].keys())
+            defs = parsed.get("$defs", {})
+            assert "FailureSeverity" in defs
+            assert defs["FailureSeverity"]["enum"] == [
+                "low",
+                "medium",
+                "high",
+                "critical",
+            ]
+            diag_props = defs["NodeFailureDiagnosis"]["properties"]
+            assert {"severity", "tool_execution_errors"}.issubset(diag_props.keys())
+        elif model_name == "distill_result":
+            assert "rca_report" in parsed["properties"]
+            defs = parsed.get("$defs", {})
+            assert "FailureSeverity" in defs
+            assert {
+                "severity_escalated_root_ids",
+                "silent_terminal_failure_sessions",
+            }.issubset(defs["RootCauseReport"]["properties"].keys())
+            assert {"tool_execution_errors", "max_severity"}.issubset(
+                defs["FailureCluster"]["properties"].keys()
+            )
 
     # 2. `_compact_bounded_json` trims `accepted_factor_ids` and fails closed if still > max_bytes
     big_ids = [f"f_distill_{i:04d}" for i in range(500)]
@@ -1843,3 +1891,254 @@ def test_cli_prompt_cache_and_max_heading_level_flags_and_e2e(
     )
     assert rc_mc == int(ExitCode.OK), err_mc
     assert json.loads(out_mc)["ok"] is True
+
+
+def test_cli_distill_rca_counts_on_multi_turn_cascade(
+    tmp_path: Path, capsys: Any
+) -> None:
+    """``prism agent distill --mock`` reports exact RCA counts in bounded <=4KB JSON."""
+    from prompt_prism.agent.importers import write_checkpoints_jsonl
+    from prompt_prism.agent.mock import scaffold_demo_workspace
+    from prompt_prism.agent.models import CheckpointRecordV1
+
+    repo = scaffold_demo_workspace(tmp_path / "cli_rca_repo")
+    camp_path = tmp_path / "rca_campaign.yaml"
+    rc_init, _, err_init = _run_cli(
+        capsys,
+        [
+            "agent",
+            "init",
+            "--repo",
+            str(repo),
+            "--artifacts",
+            "SKILL.md",
+            "--out",
+            str(camp_path),
+        ],
+    )
+    assert rc_init == int(ExitCode.OK), err_init
+
+    multi_turn_cps = [
+        CheckpointRecordV1(
+            checkpoint_id="cp_r0",
+            session_id="sess_cascade_1",
+            slice_id="router",
+            turn_index=0,
+            messages=[{"role": "user", "content": "Route analytics query"}],
+            expected_tools=["route_task"],
+            metadata={"failed": True, "langgraph_node": "router"},
+        ),
+        CheckpointRecordV1(
+            checkpoint_id="cp_c1",
+            session_id="sess_cascade_1",
+            slice_id="coder",
+            turn_index=1,
+            messages=[{"role": "user", "content": "Generate SQL"}],
+            expected_tools=["query_warehouse"],
+            metadata={
+                "failed": True,
+                "langgraph_node": "coder",
+                "parent_checkpoint_ids": ["cp_r0"],
+            },
+        ),
+        CheckpointRecordV1(
+            checkpoint_id="cp_v2",
+            session_id="sess_cascade_1",
+            slice_id="reviewer",
+            turn_index=2,
+            messages=[{"role": "user", "content": "Validate output"}],
+            expected_tools=["approve_query"],
+            metadata={
+                "failed": True,
+                "langgraph_node": "reviewer",
+                "parent_checkpoint_ids": ["cp_c1"],
+            },
+        ),
+    ]
+    screen_file = tmp_path / "cascade_screen.jsonl"
+    write_checkpoints_jsonl(screen_file, multi_turn_cps)
+
+    rc_d, out_d, err_d = _run_cli(
+        capsys,
+        [
+            "agent",
+            "distill",
+            "--campaign",
+            str(camp_path),
+            "--repo",
+            str(repo),
+            "--screen",
+            str(screen_file),
+            "--mock",
+        ],
+    )
+    assert rc_d == int(ExitCode.OK), err_d
+    assert len(out_d.encode("utf-8")) <= 4096
+    payload = json.loads(out_d)
+    assert payload["ok"] is True
+    assert payload["command"] == "distill"
+    assert payload["root_failure_count"] == 1
+    assert payload["cascaded_symptom_count"] == 2
+    assert payload["accepted_count"] == 1
+
+
+def test_cli_import_otel_preserve_trajectory_pretty_openinference(
+    tmp_path: Path, capsys: Any
+) -> None:
+    """``prism agent import --from-otel <pretty.json> --preserve-trajectory`` preserves multi-turn text + tool turns and tool_span_errors."""
+    from prompt_prism.agent.importers import load_checkpoints_jsonl
+
+    parser = build_parser()
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    agent_p = sub.choices["agent"]
+    agent_sub = next(
+        a for a in agent_p._actions if isinstance(a, argparse._SubParsersAction)
+    )
+    imp_flags = {
+        opt for a in agent_sub.choices["import"]._actions for opt in a.option_strings
+    }
+    assert {"--include-text-turns", "--preserve-trajectory"}.issubset(imp_flags)
+
+    def _build_trace(idx: int) -> dict[str, Any]:
+        tid = f"otel_trace_{idx:02d}"
+        call_id = f"call_{idx:02d}"
+        return {
+            "trace_id": tid,
+            "span_id": f"root_{idx:02d}",
+            "name": "order_agent",
+            "timestamp": f"2026-12-28T10:0{idx}:00Z",
+            "span_attributes": {
+                "openinference.span.kind": "AGENT",
+                "session.id": tid,
+            },
+            "child_spans": [
+                {
+                    "trace_id": tid,
+                    "span_id": f"llm_tool_{idx:02d}",
+                    "name": "LiteLLMModel.__call__",
+                    "timestamp": f"2026-12-28T10:0{idx}:01Z",
+                    "span_attributes": {
+                        "openinference.span.kind": "LLM",
+                        "llm.model_name": "gpt-4o-mini",
+                        "llm.input_messages.0.message.role": "user",
+                        "llm.input_messages.0.message.content": f"Check order {idx}",
+                        "llm.output_messages.0.message.role": "assistant",
+                        "llm.output_messages.0.message.tool_calls.0.tool_call.id": call_id,
+                        "llm.output_messages.0.message.tool_calls.0.tool_call.function.name": "lookup_order",
+                        "llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments": json.dumps(
+                            {"order_id": str(idx)}
+                        ),
+                    },
+                },
+                {
+                    "trace_id": tid,
+                    "span_id": f"tool_err_{idx:02d}",
+                    "name": "lookup_order",
+                    "timestamp": f"2026-12-28T10:0{idx}:02Z",
+                    "status_code": "ERROR",
+                    "status_message": "PermissionError: table locked",
+                    "span_attributes": {
+                        "openinference.span.kind": "TOOL",
+                        "tool.name": "lookup_order",
+                        "tool.call_id": call_id,
+                    },
+                },
+                {
+                    "trace_id": tid,
+                    "span_id": f"llm_text_{idx:02d}",
+                    "name": "LiteLLMModel.__call__",
+                    "timestamp": f"2026-12-28T10:0{idx}:03Z",
+                    "span_attributes": {
+                        "openinference.span.kind": "LLM",
+                        "llm.model_name": "gpt-4o-mini",
+                        "llm.input_messages.0.message.role": "user",
+                        "llm.input_messages.0.message.content": f"Check order {idx}",
+                        "llm.input_messages.1.message.role": "tool-response",
+                        "llm.input_messages.1.message.content": (
+                            f"Call id: {call_id}\nPermissionError: table locked"
+                        ),
+                        "llm.output_messages.0.message.role": "assistant",
+                        "llm.output_messages.0.message.content": (
+                            f"Order {idx} lookup failed due to table lock."
+                        ),
+                    },
+                },
+            ],
+        }
+
+    pretty_otel = tmp_path / "pretty_openinference.json"
+    pretty_otel.write_text(
+        json.dumps([_build_trace(1), _build_trace(2)], indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    out_preserve = tmp_path / "otel_preserve"
+    rc_p, out_p, err_p = _run_cli(
+        capsys,
+        [
+            "agent",
+            "import",
+            "--from-otel",
+            str(pretty_otel),
+            "--preserve-trajectory",
+            "--out-dir",
+            str(out_preserve),
+        ],
+    )
+    assert rc_p == int(ExitCode.OK), err_p
+    res_p = json.loads(out_p)
+    assert res_p["ok"] is True
+    assert res_p["preserve_trajectory"] is True
+    assert res_p["include_text_turns"] is True
+    assert res_p["sessions_imported"] == 2
+    assert res_p["deduplicated_count"] == 0
+    assert res_p["screen_count"] == 2
+    assert res_p["holdout_count"] == 2
+
+    all_cps = [
+        *load_checkpoints_jsonl(Path(res_p["screen_path"])),
+        *load_checkpoints_jsonl(Path(res_p["holdout_path"])),
+    ]
+    assert len(all_cps) == 4
+    by_session: dict[str, list[Any]] = {}
+    for cp in all_cps:
+        by_session.setdefault(cp.session_id, []).append(cp)
+    assert set(by_session) == {"otel_trace_01", "otel_trace_02"}
+
+    for sid, cps in by_session.items():
+        ordered = sorted(cps, key=lambda c: c.turn_index)
+        assert len(ordered) == 2, sid
+        assert ordered[0].turn_index < ordered[1].turn_index, sid
+        tool_turn, text_turn = ordered
+        assert tool_turn.expected_tools == ["lookup_order"]
+        assert tool_turn.metadata.get("node_name") == "order_agent"
+        tool_errs = tool_turn.metadata.get("tool_span_errors")
+        assert isinstance(tool_errs, list) and tool_errs
+        assert any("PermissionError" in e for e in tool_errs)
+
+        # Text-only second turn preserved with normalized tool-response message
+        assert text_turn.expected_tools == []
+        assert text_turn.metadata.get("node_name") == "order_agent"
+        tool_msgs = [m for m in text_turn.messages if m.get("role") == "tool"]
+        assert len(tool_msgs) == 1
+        assert tool_msgs[0].get("tool_call_id") in {"call_01", "call_02"}
+
+    # Contrast: default import (without --preserve-trajectory) keeps only tool-calling turns
+    out_default = tmp_path / "otel_default"
+    rc_d, out_d, err_d = _run_cli(
+        capsys,
+        [
+            "agent",
+            "import",
+            "--from-otel",
+            str(pretty_otel),
+            "--out-dir",
+            str(out_default),
+        ],
+    )
+    assert rc_d == int(ExitCode.OK), err_d
+    res_d = json.loads(out_d)
+    assert res_d["preserve_trajectory"] is False
+    assert res_d["include_text_turns"] is False
+    assert res_d["screen_count"] == 1
+    assert res_d["holdout_count"] == 1

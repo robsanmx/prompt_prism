@@ -144,9 +144,17 @@ def _handle_distill(args: argparse.Namespace) -> Tuple[str, int]:
         config=config,
         out_campaign_path=args.out,
     )
+    rca_report = res.distill_result.rca_report
+    root_failure_count = (
+        rca_report.total_root_failures if rca_report is not None else 0
+    )
+    cascaded_symptom_count = (
+        rca_report.total_cascaded_symptoms if rca_report is not None else 0
+    )
     _log(
         f"Distill complete: accepted={res.accepted_count}, rejected={res.rejected_count}, "
-        f"added_tokens={res.estimated_added_tokens}, campaign={res.campaign_path}."
+        f"added_tokens={res.estimated_added_tokens}, root_failures={root_failure_count}, "
+        f"cascaded_symptoms={cascaded_symptom_count}, campaign={res.campaign_path}."
     )
     payload: Dict[str, Any] = {
         "ok": True,
@@ -158,6 +166,8 @@ def _handle_distill(args: argparse.Namespace) -> Tuple[str, int]:
         "rejected_count": res.rejected_count,
         "estimated_added_tokens": res.estimated_added_tokens,
         "total_factors": len(res.campaign.factors),
+        "root_failure_count": root_failure_count,
+        "cascaded_symptom_count": cascaded_symptom_count,
         "accepted_factor_ids": [
             f.factor_id for f in res.distill_result.accepted_factors
         ],

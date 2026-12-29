@@ -92,12 +92,24 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "EpochHoldoutManager": (".epochs", "EpochHoldoutManager"),
     # distill.py
     "DistillConfig": (".distill", "DistillConfig"),
+    "DistillStateTrace": (".distill", "DistillStateTrace"),
     "FailureCluster": (".distill", "FailureCluster"),
     "RejectedProposal": (".distill", "RejectedProposal"),
     "DistillResult": (".distill", "DistillResult"),
     "cluster_screen_failures": (".distill", "cluster_screen_failures"),
     "validate_distilled_proposals": (".distill", "validate_distilled_proposals"),
     "distill_candidates": (".distill", "distill_candidates"),
+    # rca.py
+    "FailureMode": (".rca", "FailureMode"),
+    "FailureSeverity": (".rca", "FailureSeverity"),
+    "EdgeKind": (".rca", "EdgeKind"),
+    "CausalRole": (".rca", "CausalRole"),
+    "NodeFailureDiagnosis": (".rca", "NodeFailureDiagnosis"),
+    "TrajectoryEdge": (".rca", "TrajectoryEdge"),
+    "TrajectoryNode": (".rca", "TrajectoryNode"),
+    "SessionTrajectoryDAG": (".rca", "SessionTrajectoryDAG"),
+    "RootCauseReport": (".rca", "RootCauseReport"),
+    "analyze_session_trajectories": (".rca", "analyze_session_trajectories"),
     # adapters/base.py
     "TraceAdapter": (".adapters.base", "TraceAdapter"),
     "SurfaceAdapter": (".adapters.base", "SurfaceAdapter"),
@@ -231,6 +243,7 @@ if TYPE_CHECKING:
     from .distill import (
         DistillConfig,
         DistillResult,
+        DistillStateTrace,
         FailureCluster,
         RejectedProposal,
         cluster_screen_failures,
@@ -261,6 +274,18 @@ if TYPE_CHECKING:
         ClauseAwareMockClient,
         get_warehouse_query_fixture_dir,
         scaffold_demo_workspace,
+    )
+    from .rca import (
+        CausalRole,
+        EdgeKind,
+        FailureMode,
+        FailureSeverity,
+        NodeFailureDiagnosis,
+        RootCauseReport,
+        SessionTrajectoryDAG,
+        TrajectoryEdge,
+        TrajectoryNode,
+        analyze_session_trajectories,
     )
     from .rubric_rules import (
         RubricRuleSet,
@@ -400,12 +425,24 @@ __all__ = [
     "EpochHoldoutManager",
     # distill.py
     "DistillConfig",
+    "DistillStateTrace",
     "FailureCluster",
     "RejectedProposal",
     "DistillResult",
     "cluster_screen_failures",
     "validate_distilled_proposals",
     "distill_candidates",
+    # rca.py
+    "FailureMode",
+    "FailureSeverity",
+    "EdgeKind",
+    "CausalRole",
+    "NodeFailureDiagnosis",
+    "TrajectoryEdge",
+    "TrajectoryNode",
+    "SessionTrajectoryDAG",
+    "RootCauseReport",
+    "analyze_session_trajectories",
     # adapters/base.py
     "TraceAdapter",
     "SurfaceAdapter",
