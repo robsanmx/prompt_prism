@@ -53,7 +53,7 @@ prism agent import --from-agent-trace .agent-traces --tools tools.json --rules e
   --out-dir /tmp/prism_audit/splits --holdout-fraction 0.5 --seed 42
 ```
 
-For Claude Code / Codex JSONL pass `--from-jsonl <path>`, for OTel GenAI pass `--from-otel <path>` (optional `--adapter {adk,langgraph,agentforce}`), for Google ADK pass `--from-adk-session <path>`, for LangSmith/LangGraph pass `--from-langsmith <path>`, or for Salesforce Data Cloud STDM pass `--from-agentforce-stdm <path>` (optional: `--tools <path>`, `--rules <path>`, `--slice-id <id>`, `--no-deduplicate`). Review any `warnings[]` when `--tools` is omitted or `forbidden_tools` is empty.
+For Claude Code / Codex JSONL pass `--from-jsonl <path>`, for OTel GenAI / OpenInference v0.1 pass `--from-otel <path>` (optional `--adapter {adk,langgraph,agentforce}`), for Google ADK pass `--from-adk-session <path>`, for LangSmith/LangGraph pass `--from-langsmith <path>`, or for Salesforce Data Cloud STDM pass `--from-agentforce-stdm <path>` (optional: `--tools <path>`, `--rules <path>`, `--slice-id <id>`, `--no-deduplicate`, `--include-text-turns`, `--preserve-trajectory` for full multi-turn RCA lineage). Review any `warnings[]` when `--tools` is omitted or `forbidden_tools` is empty.
 
 ### 2. Auto-Slice Target Artifacts (`init`)
 
@@ -145,7 +145,7 @@ prism agent verify-promotion \
 
 ### 6. (Optional) Sleep-Time Consolidation (`distill` & `consolidate`)
 
-Propose and verify candidate `ADD`/`REPLACE` rules alongside `PRUNE` factors without mutating live repo files. `distill` reads **only** `screen.jsonl` (fails closed with `SPLIT_LEAKAGE` on holdout overlap/paths) and pre-validates proposals against token caps and `immutable_spans`. `consolidate` runs one rolling holdout epoch (`EpochHoldoutManager` -> optional `distill` -> DoE `screen` with asymmetric selection -> `confirm` -> offline `verify-promotion`) and emits bounded `<= 4,096`-byte JSON on stdout:
+Propose and verify candidate `ADD`/`REPLACE` rules alongside `PRUNE` factors without mutating live repo files. `distill` reads **only** `screen.jsonl` (fails closed with `SPLIT_LEAKAGE` on holdout overlap/paths), runs cycle-safe trajectory DAG RCA (isolating root failures from cascaded symptoms with severity escalation) plus a compact 5-slot state machine (`DistillStateTrace`), pre-validates proposals against token caps, procedural hygiene (`reject_debug_logs`), and `immutable_spans`, and emits bounded `<= 4,096`-byte JSON (`root_failure_count`, `cascaded_symptom_count`). `consolidate` runs one rolling holdout epoch (`EpochHoldoutManager` -> optional `distill` -> DoE `screen` with asymmetric selection -> `confirm` -> offline `verify-promotion`) with bounded `<= 4,096`-byte JSON stdout:
 
 ```bash
 prism agent distill --campaign /tmp/prism_audit/campaign.yaml --repo . \
@@ -157,11 +157,11 @@ prism agent consolidate --campaign /tmp/prism_audit/campaign.yaml --repo . \
   --out-dir /tmp/prism_audit/epoch_01 --base-ref HEAD --alpha-policy fresh_only --holdout-fraction 0.5
 ```
 
-Optional `distill` flags: `--spec <path>`, `--min-cluster-failures <n>`, `--client <module:callable>` | `--mock`. Optional `consolidate` flags: `--spec <path>`, `--no-distill`, `--max-reuse-budget <n>`, `--min-holdout-sessions <n>`, `--max-replay-sessions <n>`, `--alpha-policy {fresh_only,bonferroni,geometric}`, `--seed <n>`, `--n-sign-flip`/`--sign-flip <n>`, `--skip-triage`, `--no-verify`, `--client` | `--mock`, `--distill-client`, `--cache-db`, `--max-spend-usd`, `--max-workers`.
+Optional `distill` flags: `--spec <path>`, `--min-cluster-failures <n>`, `--operations <add|replace|prune...>`, `--allow-mock-fallback`, `--client <module:callable>` | `--mock`. Optional `consolidate` flags: `--spec <path>`, `--no-distill`, `--max-reuse-budget <n>`, `--min-holdout-sessions <n>`, `--max-replay-sessions <n>`, `--alpha-policy {fresh_only,bonferroni,geometric}`, `--seed <n>`, `--n-sign-flip`/`--sign-flip <n>`, `--skip-triage`, `--no-verify`, `--client` | `--mock`, `--distill-client`, `--cache-db`, `--max-spend-usd`, `--max-workers`.
 
 ### 7. (Optional) Business Impact (`business-impact`), Eval Exports (`export`), and Schemas (`schema`)
 
-Generate ROI/risk reports (`verdict.json` or `--results-dir`), export 2-arm Promptfoo / `skills eval` / Agentforce Testing Center bundles (`--format {promptfoo,skills-eval,agentforce-test}`, `--surface {skill_md,instructions_md,mcp_tools,adk_memory_json,langmem_store_json,agentforce_xml}`), or emit Draft 2020-12 JSON Schema (`campaign`, `checkpoint`, `round_summary`, `verdict`, `business_impact`, `business_portfolio`):
+Generate ROI/risk reports (`verdict.json` or `--results-dir`), export 2-arm Promptfoo / `skills eval` / Agentforce Testing Center bundles (`--format {promptfoo,skills-eval,agentforce-test}`, `--surface {skill_md,instructions_md,mcp_tools,adk_memory_json,langmem_store_json,agentforce_xml}`), or emit Draft 2020-12 JSON Schema (`campaign`, `checkpoint`, `round_summary`, `verdict`, `business_impact`, `business_portfolio`, `epoch_record`, `epoch_plan`, `distill_config`, `distill_result`, `root_cause_report`):
 
 ```bash
 prism agent business-impact --verdict /tmp/prism_audit/verdict.json \

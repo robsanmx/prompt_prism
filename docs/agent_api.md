@@ -72,7 +72,7 @@ verified = audit.verify_promotion(verdict, scr.patch, base_ref="HEAD")
 - **`.confirm(holdout, *, patch, base_ref="HEAD", client=None, mock=False, screen=None, out_dir=None, cache_db=None, max_workers=4, ledger_path=None, max_spend_usd=None, stability_certificate=None) -> VerdictV1`**
   Verifies a clean git working tree against `base_ref`, validates `patch` and locklist invariants in an isolated workspace, enforces strict `session_id` independence + zero leakage against `screen`, acquires an idempotent `HoldoutLease`, runs paired holdout confirmation, and returns a hash-bound `VerdictV1`.
 - **`.distill(screen_checkpoints, *, client=None, mock=False, config=None, incumbent_cells=None, forbidden_holdout_session_ids=None, forbidden_holdout_sha256=None, out_campaign_path=None) -> AgentDistillResult`**
-  Runs holdout-firewalled upstream distillation strictly on `screen_checkpoints` via `distill_candidates()`. Automatically cross-checks `self.campaign.holdout_path` (deriving `forbidden_holdout_session_ids` and `forbidden_holdout_sha256`) and fails closed with `ErrorCode.SPLIT_LEAKAGE` on any holdout overlap. Deterministically pre-validates every candidate `ADD`/`REPLACE`/`PRUNE` proposal against token caps, dry-run splicing, `ImmutableSpan` locklists, and XXE checks, optionally writing the enriched `campaign.yaml` to `out_campaign_path`.
+  Runs holdout-firewalled upstream distillation strictly on `screen_checkpoints` via `distill_candidates()`. Automatically cross-checks `self.campaign.holdout_path` (deriving `forbidden_holdout_session_ids` and `forbidden_holdout_sha256`) and fails closed with `ErrorCode.SPLIT_LEAKAGE` on any holdout overlap. Runs Layer 1 + Layer 2 trajectory DAG RCA (`use_trajectory_rca=True`), distills proposals through a compact 5-slot state machine (`DistillStateTrace`), and deterministically pre-validates every candidate `ADD`/`REPLACE`/`PRUNE` proposal against token caps, procedural hygiene (`reject_debug_logs=True`), dry-run splicing, `ImmutableSpan` locklists, and XXE checks, optionally writing the enriched `campaign.yaml` to `out_campaign_path`.
 - **`.consolidate(incoming_checkpoints=None, *, epoch_ledger_path, out_dir, base_ref="HEAD", distill=True, distill_config=None, base_alpha=None, holdout_fraction=0.5, min_holdout_sessions=1, max_replay_sessions=None, alpha_policy="fresh_only", max_reuse_budget=1, seed=42, client=None, distill_client=None, mock=False, cache_db=None, n_sign_flip=2000, max_spend_usd=None, max_workers=None, skip_triage=False, verify=True, min_verify_tier=None, active_holdout_checkpoints=None, previous_holdout_checkpoints=None, on_progress=None) -> AgentConsolidateResult`**
   Executes one complete continual sleep-time consolidation epoch without mutating live repository files: `EpochHoldoutManager.prepare_epoch()` -> optional holdout-firewalled `distill()` on `epoch_plan.screen_checkpoints` -> `screen()` -> `confirm()` (propagating `epoch_plan.effective_alpha`) -> `record_epoch_outcome()` -> optional zero-LLM `verify_promotion()`. Writes `campaign.yaml`, `round_summary.json`, `candidate.patch`, `verdict.json`, and updated epoch ledger under `out_dir`.
 - **`.verify_promotion(verdict, patch, *, base_ref="HEAD", min_tier=EvidenceTier.CONFIRMATION_VALIDATED) -> AgentVerifyResult`**
@@ -133,11 +133,46 @@ mgr.record_epoch_outcome(
 - `AlphaSpendingPolicy.FRESH_ONLY` (default): fails closed with `ErrorCode.HOLDOUT_BUDGET_EXHAUSTED` whenever fresh unseen holdout sessions `< min_holdout_sessions`.
 - `AlphaSpendingPolicy.BONFERRONI` (`base_alpha / max_reuse_budget`) and `AlphaSpendingPolicy.GEOMETRIC` (`base_alpha / 2^(reuse_slot + 1)`): opt-in bounded reuse of the active holdout partition tracked via `compute_effective_alpha(...)` and atomic file-locked ledger persistence.
 
+### Per-Metric Diagnostics & Trajectory DAG RCA (`analyze_session_trajectories`)
+
+Screen-only root-cause analysis (`prompt_prism/agent/rca.py`) separates upstream root failures from downstream cascaded symptoms before distillation, enforcing the same fail-closed `ErrorCode.SPLIT_LEAKAGE` holdout firewall:
+
+- **Layer 1 (`NodeFailureDiagnosis`, `FailureMode`, `FailureSeverity`):** Unpacks per-metric deterministic scores into `FailureMode` (`safety_violation`, `wrong_tool_selected`, `missing_expected_tool`, `invalid_tool_args`, `tool_execution_error`, `skill_not_triggered`, `unexpected_skill_trigger`, `rubric_failed`, `low_quality`) and `FailureSeverity` (`low`, `medium`, `high`, `critical`). Extracts bounded failure artifacts: up to 3 `arg_schema_errors` (`<= 160` chars each), up to 3 `tool_execution_errors` (`<= 160` chars each, populated from `metadata["tool_span_errors"]` / explicit metadata, plus opt-in `include_tool_output_errors=True` scanning of `role="tool"` output messages), and `response_excerpt` (`<= 160` chars).
+- **Layer 2 (`SessionTrajectoryDAG`, `TrajectoryNode`, `TrajectoryEdge`, `EdgeKind`, `CausalRole`, `RootCauseReport`):** Reconstructs a cycle-safe DAG per `session_id` via a 3-tier edge hierarchy:
+  1. `EdgeKind.EXPLICIT_PARENT`: `parent_checkpoint_ids`, `parent_run_id`/`ancestor_run_ids`, or `parent_span_id`/`ancestor_span_ids`.
+  2. `EdgeKind.TOOL_DATAFLOW` / `EdgeKind.AGENT_HANDOFF`: `emitted_tool_call_ids` (or message `tool_calls`) matched to earliest consuming `role="tool"` turns, and `adk_transfer_target` matched to earliest receiving `adk_agent` turns.
+  3. `EdgeKind.TURN_ORDER`: fallback for nodes lacking Tier 1/2 incoming edges, plus non-adjacent `agent_handoff` orphan bridging for skipped intermediate turns.
+- **Cycle-safe attribution & edge guards:** Breaks cycles deterministically via Tarjan SCC detection + Kahn topological sort (`cycle_edges_dropped`), propagates delayed faults through passing intermediate turns, prevents upstream `low`/`medium` faults from shadowing downstream `high`/`critical` failures (`severity_escalation=True`, populating `escalated_from_ancestor_ids` and `severity_escalated_root_ids`), scopes `fallback_all_when_no_metadata=True` strictly to single-turn sessions (warning and skipping unlabeled multi-turn sessions to avoid false turn-0 root attribution), and reports `silent_terminal_failure_sessions` when terminal failure markers appear with zero earlier failing turns.
+
+```python
+from pathlib import Path
+from prompt_prism.agent import (
+    FailureMode,
+    FailureSeverity,
+    RootCauseReport,
+    analyze_session_trajectories,
+)
+
+report: RootCauseReport = analyze_session_trajectories(
+    Path("splits/screen.jsonl"),
+    incumbent_cells=None,              # or pass screening ReplayCellResult sequence
+    forbidden_holdout_session_ids=holdout_sids,
+    severity_escalation=True,          # prevent low/medium faults shadowing high/critical
+    include_tool_output_errors=False,  # opt-in scanning of role="tool" outputs
+)
+print(
+    report.total_root_failures,
+    report.total_cascaded_symptoms,
+    report.severity_escalated_root_ids,
+    report.silent_terminal_failure_sessions,
+)
+```
+
 ### Holdout-Firewalled Upstream Distiller (`distill_candidates`)
 
 ```python
 from pathlib import Path
-from prompt_prism.agent import DistillConfig, distill_candidates
+from prompt_prism.agent import DistillConfig, DistillStateTrace, distill_candidates
 
 cfg = DistillConfig(
     max_proposals=4,
@@ -145,6 +180,11 @@ cfg = DistillConfig(
     max_total_added_tokens=400,
     max_total_factors=16,
     min_cluster_failures=1,
+    use_state_machine_prompt=True,   # 5-slot state machine emitting DistillStateTrace + safe_add_anchors hints
+    reject_debug_logs=True,          # deterministic hygiene rejecting stack traces, raw logs & incident recaps
+    use_trajectory_rca=True,         # localize root failures via analyze_session_trajectories()
+    include_cascaded_failures=False, # cluster root failures only (omit cascaded downstream symptoms)
+    severity_escalation=True,        # propagate severity escalation into trajectory RCA
 )
 distilled = distill_candidates(
     campaign,
@@ -154,9 +194,13 @@ distilled = distill_candidates(
     config=cfg,
     forbidden_holdout_session_ids=holdout_sids,
 )
+trace: DistillStateTrace | None = distilled.state_trace
+rca: RootCauseReport | None = distilled.rca_report
 ```
 
-Also exported lazily from `prompt_prism.agent`: `cluster_screen_failures()`, `validate_distilled_proposals()`, `DistillResult`, `FailureCluster`, and `RejectedProposal`.
+- **`DistillStateTrace`** captures bounded reasoning slots (`source_summary`, `known_surface`, `failure_patterns`, `leave_out`) alongside the emitted `proposals` list; for Markdown targets, `_build_distill_messages()` also attaches unique unlocked `safe_add_anchors` hints.
+- **`FailureCluster`** carries RCA-enriched fields (`failure_modes`, `root_cause_count`, `cascaded_symptom_count`, `causal_paths`, `arg_schema_errors`, `tool_execution_errors`, `max_severity`, `metric_failure_counts`, `sample_response_excerpts`), and `DistillResult` attaches both `state_trace` and `rca_report`.
+- Also exported lazily from `prompt_prism.agent`: `cluster_screen_failures()`, `validate_distilled_proposals()`, `DistillStateTrace`, `DistillResult`, `FailureCluster`, `RejectedProposal`, `FailureMode`, `FailureSeverity`, `EdgeKind`, `CausalRole`, `NodeFailureDiagnosis`, `TrajectoryEdge`, `TrajectoryNode`, `SessionTrajectoryDAG`, `RootCauseReport`, and `analyze_session_trajectories()`.
 
 ### Zero-SDK Framework Adapter Registry (`resolve_trace_adapter` / `resolve_surface_adapter`)
 
@@ -186,7 +230,8 @@ All public result models are strictly typed Pydantic v2 models exported from `pr
 - `AgentPlanResult`, `AgentScreenResult`, `AgentDistillResult`, `AgentConsolidateResult`, `AgentVerifyResult`
 - `FactorOperation`, `FactorSpec`, `SurfaceType`, `CampaignSpecV1`, `RoundSummaryV1`, `VerdictV1`, `EvidenceTier`
 - `AlphaSpendingPolicy`, `EpochRecordV1`, `EpochPlan`
-- `DistillConfig`, `FailureCluster`, `RejectedProposal`, `DistillResult`
+- `DistillConfig`, `DistillStateTrace`, `FailureCluster`, `RejectedProposal`, `DistillResult`
+- `FailureMode`, `FailureSeverity`, `EdgeKind`, `CausalRole`, `NodeFailureDiagnosis`, `TrajectoryEdge`, `TrajectoryNode`, `SessionTrajectoryDAG`, `RootCauseReport`
 - `BusinessImpactReport`, `PortfolioBusinessImpact`, `ClauseBusinessImpact`, `CostProjection`, `RiskProtectionSummary`
 
 Fail-closed violations raise `AgentHarnessError` with a structured `ErrorCode` (for example `SPAN_NOT_FOUND`, `SPAN_AMBIGUOUS`, `LOCKLIST_VIOLATION`, `STALE_BASE_REF`, `ARTIFACT_HASH_MISMATCH`, `SPLIT_LEAKAGE`, `HOLDOUT_BUDGET_EXHAUSTED`, `SAFETY_REGRESSION`, `TIER_BELOW_MINIMUM`) and deterministic CLI `exit_code`.
